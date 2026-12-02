@@ -39,11 +39,19 @@ export interface StockQuote {
   low?: number;
 }
 
+/** Tradable instrument kind. Search excludes mutual funds, indices and crypto, so only these two exist. */
+export type AssetType = 'stock' | 'etf';
+
 /** A single result from the symbol autocomplete endpoint. */
 export interface StockSearchResult {
   symbol: string;
   /** Human-readable company or fund name. */
   name: string;
+  /**
+   * Instrument kind, when the provider reports one (Yahoo does; Alpaca and mock
+   * do not). Undefined means unknown — the UI then shows no ETF badge.
+   */
+  assetType?: AssetType;
   /**
    * Percentage change since previous close, when the active provider supplies a
    * quote for this row. Optional and best-effort: undefined when the provider

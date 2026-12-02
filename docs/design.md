@@ -32,7 +32,7 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Joining is rejected once the game has ended
 
 ### 4. Trade
-- Search for a stock ticker (e.g. "AAPL")
+- Search for a stock or ETF ticker (e.g. "AAPL", "QQQ"). Yahoo search keeps quote types `EQUITY` and `ETF` only (mutual funds price once a day at NAV, indices are not tradable, crypto trades outside market hours), and the dropdowns mark ETF rows with an ETF badge (`assetType` on `StockSearchResult`). Discover movers stay equities only
 - Enter quantity, choose Buy or Sell
 - Server fetches current price, validates (enough cash to buy, enough shares to sell), executes immediately
 - Balance and portfolio updated atomically

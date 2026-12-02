@@ -3,6 +3,7 @@ import { Search } from 'lucide-react';
 import { useStockSearch } from '@/api/stocks';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn, formatPct } from '@/lib/utils';
+import { EtfBadge } from './EtfBadge';
 
 export interface SymbolSearchProps {
   /** Called with the canonical (uppercase) symbol when a result is chosen. */
@@ -144,6 +145,7 @@ export function SymbolSearch({
                 )}
               >
                 <span className="font-mono text-accent">{r.symbol}</span>
+                <EtfBadge assetType={r.assetType} />
                 <span className="text-muted">{r.name}</span>
                 <span
                   className={cn(

@@ -10,6 +10,7 @@ import { extractApiMessage } from '@/lib/extractApiMessage';
 import { cn, formatPct, formatUSD, SYMBOL_RE } from '@/lib/utils';
 import { projectAllocation, projectPositionAfter, type PositionSnapshot } from '@/lib/positionMath';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { EtfBadge } from '@/components/search/EtfBadge';
 import { capture } from '@/lib/posthog';
 import type { OrderType, PlaceTradeRequest, TradeDirection } from '@markettrader/shared';
 
@@ -440,6 +441,7 @@ export function TradeOrderDialog({
                         onClick={() => handlePickSymbol(r.symbol)}
                       >
                         <span className="font-medium">{r.symbol}</span>
+                        <EtfBadge assetType={r.assetType} className="ml-1.5" />
                         <span className="ml-2 text-muted-foreground">{r.name}</span>
                         <span
                           className={cn(

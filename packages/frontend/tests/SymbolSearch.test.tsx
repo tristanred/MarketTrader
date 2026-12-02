@@ -20,8 +20,9 @@ vi.mock('@/api/stocks', () => ({
   useStockSearch: (query: string) => ({
     data: query
       ? [
-          { symbol: 'AAPL', name: 'Apple Inc.', changePercent: 1.23 },
+          { symbol: 'AAPL', name: 'Apple Inc.', changePercent: 1.23, assetType: 'stock' },
           { symbol: 'NVDA', name: 'Nvidia Corp.', changePercent: -0.5 },
+          { symbol: 'QQQ', name: 'Invesco QQQ Trust', changePercent: 0.4, assetType: 'etf' },
           { symbol: 'TSLA', name: 'Tesla Inc.' },
         ]
       : [],
@@ -55,6 +56,16 @@ describe('SymbolSearch', () => {
     await user.type(screen.getByRole('searchbox'), 'AA');
     expect(await screen.findByText('AAPL')).toBeInTheDocument();
     expect(screen.getByText('NVDA')).toBeInTheDocument();
+  });
+
+  it('badges ETF rows only, not stocks or rows of unknown type', async () => {
+    const user = userEvent.setup();
+    render(wrap(<SymbolSearch onSelect={() => {}} />));
+    await user.type(screen.getByRole('searchbox'), 'Q');
+    const qqqRow = (await screen.findByText('QQQ')).closest('button');
+    expect(qqqRow).toHaveTextContent('ETF');
+    expect(screen.getAllByText('ETF')).toHaveLength(1);
+    expect(screen.getByTitle('Exchange-traded fund')).toBeInTheDocument();
   });
 
   it('calls onSelect with the chosen symbol when a result is clicked', async () => {

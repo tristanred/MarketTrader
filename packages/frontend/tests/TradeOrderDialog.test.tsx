@@ -157,6 +157,24 @@ function sharesInput() {
 }
 
 describe('TradeOrderDialog', () => {
+  it('badges ETF rows in the symbol suggestions', async () => {
+    vi.mocked(useStockSearch).mockReturnValue({
+      data: [
+        { symbol: 'QQQ', name: 'Invesco QQQ Trust', assetType: 'etf' },
+        { symbol: 'QCOM', name: 'Qualcomm', assetType: 'stock' },
+      ],
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useStockSearch>);
+    const user = userEvent.setup();
+    render(wrap(<TradeOrderDialog {...baseProps} initialSymbol={null} />));
+
+    await user.type(screen.getByPlaceholderText('Enter Company or Symbol'), 'q');
+
+    expect((await screen.findByText('QQQ')).closest('button')).toHaveTextContent('ETF');
+    expect(screen.getByText('QCOM').closest('button')).not.toHaveTextContent('ETF');
+  });
+
   it('enables the submit button for a default MARKET buy', () => {
     render(wrap(<TradeOrderDialog {...baseProps} />));
     expect(submitBtn()).toBeEnabled();

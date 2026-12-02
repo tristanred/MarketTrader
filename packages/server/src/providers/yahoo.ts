@@ -1,5 +1,6 @@
 import YahooFinance from 'yahoo-finance2';
 import type {
+  AssetType,
   DiscoverItem,
   MarketMoverKind,
   MarketState,
@@ -40,6 +41,18 @@ const SCREENER_IDS = {
  * with odd tickers, futures and crypto, which are filtered out afterwards.
  */
 const MOVERS_OVERFETCH = 3;
+
+/**
+ * Yahoo quote types that symbol search keeps, and the asset type each maps to.
+ * Mutual funds price once a day at NAV (no immediate fill at a live price),
+ * indices are not tradable, and crypto trades outside market hours — all excluded.
+ */
+const SEARCHABLE_QUOTE_TYPES = {
+  EQUITY: 'stock',
+  ETF: 'etf',
+} as const satisfies Record<string, AssetType>;
+
+type SearchableQuoteType = keyof typeof SEARCHABLE_QUOTE_TYPES;
 
 const FUNDAMENTALS_MODULES = [
   'summaryDetail',
@@ -107,7 +120,7 @@ function recoverYahooValidationResult(err: unknown): unknown {
  *   2. Records a per-instance backoff deadline so subsequent calls inside the
  *      window fail fast without re-hitting Yahoo, avoiding rate-limit escalation.
  *
- * `searchSymbols` filters results to EQUITY quote types only, so funds and
+ * `searchSymbols` keeps stocks and ETFs only, so mutual funds, indices and
  * crypto are excluded from autocomplete suggestions.
  */
 export class YahooProvider implements StockProvider {
@@ -387,24 +400,30 @@ export class YahooProvider implements StockProvider {
       result = recovered as { quotes?: unknown };
     }
 
-    interface EquityQuote {
+    interface SearchableQuote {
       isYahooFinance: true;
-      quoteType: 'EQUITY';
+      quoteType: SearchableQuoteType;
       symbol: string;
       shortname?: string;
       longname?: string;
     }
-    const isEquity = (q: unknown): q is EquityQuote =>
-      typeof q === 'object' &&
-      q !== null &&
-      (q as { isYahooFinance?: unknown }).isYahooFinance === true &&
-      (q as { quoteType?: unknown }).quoteType === 'EQUITY' &&
-      typeof (q as { symbol?: unknown }).symbol === 'string';
+    const isSearchableQuote = (q: unknown): q is SearchableQuote => {
+      if (typeof q !== 'object' || q === null) return false;
+      const { isYahooFinance, quoteType, symbol } = q as Record<string, unknown>;
+      return (
+        isYahooFinance === true &&
+        typeof quoteType === 'string' &&
+        // hasOwn, not `in`: a quoteType like "toString" must not match the prototype.
+        Object.hasOwn(SEARCHABLE_QUOTE_TYPES, quoteType) &&
+        typeof symbol === 'string'
+      );
+    };
 
     const quotes = Array.isArray(result?.quotes) ? (result.quotes as unknown[]) : [];
-    return quotes.filter(isEquity).map((q) => ({
+    return quotes.filter(isSearchableQuote).map((q) => ({
       symbol: q.symbol,
       name: q.shortname ?? q.longname ?? q.symbol,
+      assetType: SEARCHABLE_QUOTE_TYPES[q.quoteType],
     }));
   }
 

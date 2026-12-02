@@ -41,7 +41,7 @@ export interface StockProvider {
    * "no quote" and degrade gracefully.
    */
   getQuotes?(symbols: string[]): Promise<Map<string, StockQuote>>;
-  /** Returns matching equity symbols for an autocomplete query. */
+  /** Returns matching stock and ETF symbols for an autocomplete query. */
   searchSymbols(query: string): Promise<StockSearchResult[]>;
   /**
    * Returns historical bars for the symbol covering the given range, sorted by

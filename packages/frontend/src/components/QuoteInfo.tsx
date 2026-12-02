@@ -12,6 +12,7 @@ import { useStockAnalysis } from '@/components/analysis/useStockAnalysis';
 import { capture } from '@/lib/posthog';
 import { ChartCanvas, RANGES } from '@/components/StockChart';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { EtfBadge } from '@/components/search/EtfBadge';
 import { cn, formatCompactNumber, formatPct, formatUSD, tradingViewUrl } from '@/lib/utils';
 import type { StockHistoryRange } from '@markettrader/shared';
 
@@ -116,6 +117,7 @@ export function QuoteInfo({
                     onClick={() => handlePick(r.symbol)}
                   >
                     <span className="font-medium">{r.symbol}</span>
+                    <EtfBadge assetType={r.assetType} className="ml-1.5" />
                     <span className="ml-2 text-muted-foreground">{r.name}</span>
                     <span
                       className={cn(

@@ -331,6 +331,22 @@ describe('CachedProvider', () => {
       expect(results.find((r) => r.symbol === 'MSFT')?.changePercent).toBe(-0.5);
     });
 
+    it('keeps the inner provider assetType through caching and enrichment', async () => {
+      inner.nextSearch = [
+        { symbol: 'QQQ', name: 'Invesco QQQ Trust', assetType: 'etf' },
+        { symbol: 'AAPL', name: 'Apple', assetType: 'stock' },
+      ];
+      inner.getQuotesImpl = async () => new Map([['QQQ', quoteFor('QQQ', 0.7)]]);
+
+      const expected = [
+        { symbol: 'QQQ', name: 'Invesco QQQ Trust', assetType: 'etf', changePercent: 0.7 },
+        { symbol: 'AAPL', name: 'Apple', assetType: 'stock' },
+      ];
+      expect(await provider.searchSymbols('q')).toEqual(expected);
+      expect(await provider.searchSymbols('q')).toEqual(expected); // served from the search cache
+      expect(inner.searchCalls).toBe(1);
+    });
+
     it('does not freeze the % into the search cache (symbol/name cached, % refreshed via quote path)', async () => {
       inner.nextSearch = [{ symbol: 'AAPL', name: 'Apple' }];
       inner.getQuotesImpl = async () => new Map([['AAPL', quoteFor('AAPL', 1)]]);

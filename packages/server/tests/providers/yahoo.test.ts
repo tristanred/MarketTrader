@@ -122,7 +122,38 @@ describe('YahooProvider rate-limit handling', () => {
     stubClient(provider, { search: vi.fn().mockRejectedValue(validationErr) });
 
     const results = await provider.searchSymbols('AAPL');
-    expect(results).toEqual([{ symbol: 'AAPL', name: 'Apple Inc.' }]);
+    expect(results).toEqual([
+      { symbol: 'AAPL', name: 'Apple Inc.', assetType: 'stock' },
+      { symbol: 'SPY', name: 'SPDR S&P 500', assetType: 'etf' },
+    ]);
+  });
+
+  it('keeps stocks and ETFs in search results and drops every other quote type', async () => {
+    const row = (symbol: string, quoteType: string) => ({
+      isYahooFinance: true,
+      quoteType,
+      symbol,
+      shortname: `${symbol} name`,
+    });
+    stubClient(provider, {
+      search: vi.fn().mockResolvedValue({
+        quotes: [
+          row('QQQ', 'ETF'),
+          row('NVDA', 'EQUITY'),
+          row('VFIAX', 'MUTUALFUND'),
+          row('^NDX', 'INDEX'),
+          row('BTC-USD', 'CRYPTOCURRENCY'),
+          row('QQQ261218C00600000', 'OPTION'),
+          { isYahooFinance: false, quoteType: 'ETF', symbol: 'NEWS' },
+        ],
+      }),
+    });
+
+    const results = await provider.searchSymbols('q');
+    expect(results).toEqual([
+      { symbol: 'QQQ', name: 'QQQ name', assetType: 'etf' },
+      { symbol: 'NVDA', name: 'NVDA name', assetType: 'stock' },
+    ]);
   });
 
   it('maps a validation error without a recoverable result to PROVIDER_ERROR', async () => {

@@ -72,7 +72,16 @@ async function replayExecutedTrades(db: Db, gamePlayerId: string, symbol: string
       if (t.executedAt == null || t.price == null) {
         throw new BackfillReconciliationError(gamePlayerId, symbol, `executed trade ${t.id} has no price or fill time`);
       }
-      return { ...t, executedAt: t.executedAt, price: Number(t.price) };
+      // Field by field, not `{ ...t }`: a spread row still reads as one whose
+      // `price` is the raw decimal column (a string on Postgres).
+      return {
+        id: t.id,
+        direction: t.direction,
+        quantity: t.quantity,
+        placedAt: t.placedAt,
+        executedAt: t.executedAt,
+        price: Number(t.price),
+      };
     })
     .sort(
       (a, b) =>

@@ -52,3 +52,11 @@ export async function settleAfterRecompute(db: any) {
 export async function openSymbols(db: any) {
   return db.selectDistinct({ symbol: trades.symbol }).from(trades).where(eq(games.status, 'active'));
 }
+
+declare function fillOpenOrder(db: any, row: unknown, price: number): Promise<void>;
+
+// POSITIVE: fills through fillOpenOrder, the helper every resting fill uses.
+export async function evaluateOpenOrders(db: any) {
+  const rows = await db.select().from(trades).where(and(eq(trades.status, 'working'), eq(games.status, 'active')));
+  for (const row of rows) await fillOpenOrder(db, row, 1);
+}

@@ -38,20 +38,7 @@ export async function runPendingOrdersTick(deps: {
   logger?: FastifyBaseLogger;
 }): Promise<void> {
   const { db, provider, marketStatusProvider, registry, bus, logger } = deps;
-  const { gamePlayers, portfolios } = schema;
-
-  // Synthesize an ExecuteTradeResult for settle-path fills (which don't go
-  // through executeTrade) so emitTradeEvents has the shape it expects. P&L
-  // and hold-duration are zeroed because the cost basis was lost when the
-  // sell was queued — see docs/design.md "Known gap: resting-sell realized
-  // P&L". The isResting flag at the call site suppresses position.closed.
-  async function countDistinctSymbols(gamePlayerId: string): Promise<number> {
-    const rows = await db
-      .select({ id: portfolios.id })
-      .from(portfolios)
-      .where(eq(portfolios.gamePlayerId, gamePlayerId));
-    return rows.length;
-  }
+  const { gamePlayers } = schema;
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.
   let expired: { cancelledIds: string[] } = { cancelledIds: [] };
@@ -73,6 +60,14 @@ export async function runPendingOrdersTick(deps: {
 
   const settleOutcomes = marketOpen ? await settlePendingTrades(db, provider) : [];
   const triggerOutcomes = marketOpen ? await evaluateTriggers(db, provider) : [];
+
+  // Before the early return below: an order that cannot settle must be
+  // reported even when nothing is listening for broadcasts.
+  for (const o of settleOutcomes) {
+    if (o.kind === 'failed') {
+      logger?.error({ err: o.error, tradeId: o.pendingId }, 'pending order failed to settle; left pending');
+    }
+  }
 
   if (!registry && !bus) return;
 
@@ -126,7 +121,6 @@ export async function runPendingOrdersTick(deps: {
         .from(gamePlayers)
         .where(eq(gamePlayers.id, o.trade.gamePlayerId))
         .limit(1);
-      const distinctSymbols = await countDistinctSymbols(o.trade.gamePlayerId);
       void emitTradeEvents({
         bus,
         db,
@@ -137,14 +131,7 @@ export async function runPendingOrdersTick(deps: {
         symbol: o.trade.symbol,
         direction: o.trade.direction as 'buy' | 'sell',
         quantity: o.trade.quantity,
-        result: {
-          trade: o.trade,
-          realizedPnl: 0,
-          realizedPnlPct: 0,
-          holdDurationMs: 0,
-          fullyClosed: false,
-          distinctSymbols,
-        },
+        result: o.result,
         executedAt: o.trade.executedAt,
         isResting: true,
       }).catch((err) => {

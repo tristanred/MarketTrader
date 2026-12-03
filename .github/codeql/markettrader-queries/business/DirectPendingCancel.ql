@@ -15,9 +15,8 @@ import business.BusinessLib
 
 /**
  * The order-lifecycle services own every reservation release: the cancel
- * helpers themselves, the settlement worker's insufficient-funds cancel (buy
- * branch, refunds in place) and the OCO sibling cancel (bracket children hold
- * no reservation). Their status writes are deliberate.
+ * helpers themselves and the OCO sibling cancel (bracket children hold no
+ * reservation). Their status writes are deliberate.
  */
 predicate inLifecycleService(File f) {
   MarketTrader::serverFile(f, "services/pending-trade.ts") or

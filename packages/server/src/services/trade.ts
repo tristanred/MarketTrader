@@ -11,9 +11,9 @@ import {
   addShares,
   availableShares,
   HoldingInvariantError,
-  sellAvailableShares,
-  sellReservedShares,
-  type SoldShares,
+  removeAvailableShares,
+  removeReservedShares,
+  type RemovedShares,
 } from './holdings.js';
 
 /**
@@ -273,12 +273,12 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
         .where(eq(gamePlayers.id, gamePlayerId));
     }
 
-    let sold: SoldShares | null = null;
+    let sold: RemovedShares | null = null;
     if (direction === 'buy') {
       await addShares(tx, position, quantity, price, executedAt);
     } else if (openOrder?.sharesReserved) {
       try {
-        sold = await sellReservedShares(tx, position, quantity);
+        sold = await removeReservedShares(tx, position, quantity);
       } catch (err) {
         // A cancel that committed first has already released these shares; that
         // is the ordinary lost race, not a broken holding.
@@ -291,7 +291,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
         throw err;
       }
     } else {
-      sold = await sellAvailableShares(tx, position, quantity);
+      sold = await removeAvailableShares(tx, position, quantity);
     }
 
     // Close metrics come from the row the sell itself updated. They are still

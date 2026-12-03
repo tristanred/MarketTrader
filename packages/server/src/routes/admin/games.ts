@@ -8,6 +8,7 @@ import { recordAdminAction } from '../../services/admin-audit.js';
 import { recomputeGameStatus } from '../../services/game-status.js';
 import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
+import { deleteHoldingsAlongWithOrders } from '../../services/holdings.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -54,7 +55,7 @@ const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(fals
 export function adminGamesRoutes(db: Db) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
-    const { games, gamePlayers, trades, portfolios, users } = schema;
+    const { games, gamePlayers, trades, users } = schema;
 
     app.get('/admin/games', {
       onRequest: rawApp.requireAdmin,
@@ -260,7 +261,7 @@ export function adminGamesRoutes(db: Db) {
         const playerIds = playerRows.map((p) => p.id);
         if (playerIds.length > 0) {
           await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
-          await tx.delete(portfolios).where(inArray(portfolios.gamePlayerId, playerIds));
+          await deleteHoldingsAlongWithOrders(tx, playerIds);
           await tx
             .update(gamePlayers)
             .set({ cashBalance: Number(game.startingBalance) })

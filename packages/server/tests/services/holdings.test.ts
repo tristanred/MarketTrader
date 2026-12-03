@@ -9,8 +9,8 @@ import {
   HoldingInvariantError,
   releaseShares,
   reserveShares,
-  sellAvailableShares,
-  sellReservedShares,
+  removeAvailableShares,
+  removeReservedShares,
   type HoldingsTx,
   type PositionRef,
 } from '../../src/services/holdings.js';
@@ -140,39 +140,39 @@ describe('releaseShares', () => {
   });
 });
 
-describe('sellReservedShares', () => {
+describe('removeReservedShares', () => {
   it('takes the shares out of both counts and reports what they cost', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 6, avgCostBasis: 85.985 });
-    const sold = await inTx(db, (tx) => sellReservedShares(tx, position, 4));
+    const sold = await inTx(db, (tx) => removeReservedShares(tx, position, 4));
     expect(sold).toEqual({ avgCostBasis: 85.985, openedAt: OPENED, remainingQuantity: 6 });
     expect(await rowOf(db, position)).toMatchObject({ quantity: 6, reservedQuantity: 2, avgCostBasis: 85.985 });
   });
 
   it('closes the position when the last share is sold', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 10 });
-    const sold = await inTx(db, (tx) => sellReservedShares(tx, position, 10));
+    const sold = await inTx(db, (tx) => removeReservedShares(tx, position, 10));
     expect(sold).toEqual({ avgCostBasis: 50, openedAt: OPENED, remainingQuantity: 0 });
     expect(await rowOf(db, position)).toBeUndefined();
   });
 
   it('throws when the holding does not reserve the shares', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 3 });
-    await expect(inTx(db, (tx) => sellReservedShares(tx, position, 4))).rejects.toBeInstanceOf(HoldingInvariantError);
+    await expect(inTx(db, (tx) => removeReservedShares(tx, position, 4))).rejects.toBeInstanceOf(HoldingInvariantError);
     expect(await rowOf(db, position)).toMatchObject({ quantity: 10, reservedQuantity: 3 });
   });
 });
 
-describe('sellAvailableShares', () => {
+describe('removeAvailableShares', () => {
   it('sells shares no order holds and leaves the reservation alone', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 6 });
-    const sold = await inTx(db, (tx) => sellAvailableShares(tx, position, 4));
+    const sold = await inTx(db, (tx) => removeAvailableShares(tx, position, 4));
     expect(sold).toEqual({ avgCostBasis: 50, openedAt: OPENED, remainingQuantity: 6 });
     expect(await rowOf(db, position)).toMatchObject({ quantity: 6, reservedQuantity: 6 });
   });
 
   it('refuses to dip into reserved shares', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 6 });
-    await expect(inTx(db, (tx) => sellAvailableShares(tx, position, 5))).rejects.toMatchObject({
+    await expect(inTx(db, (tx) => removeAvailableShares(tx, position, 5))).rejects.toMatchObject({
       code: 'INSUFFICIENT_SHARES',
     });
     expect(await rowOf(db, position)).toMatchObject({ quantity: 10, reservedQuantity: 6 });
@@ -180,7 +180,7 @@ describe('sellAvailableShares', () => {
 
   it('closes the position when the last share is sold', async () => {
     const { db, position } = await seedPosition({ quantity: 10 });
-    const sold = await inTx(db, (tx) => sellAvailableShares(tx, position, 10));
+    const sold = await inTx(db, (tx) => removeAvailableShares(tx, position, 10));
     expect(sold.remainingQuantity).toBe(0);
     expect(await rowOf(db, position)).toBeUndefined();
   });

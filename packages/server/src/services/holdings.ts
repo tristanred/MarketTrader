@@ -1,4 +1,4 @@
-import { and, eq, gte, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import { TradeError } from '../providers/index.js';
@@ -16,14 +16,22 @@ export interface PositionRef {
   symbol: string;
 }
 
-/** What a sell took its shares from, read from the row the sell itself updated. */
-export interface SoldShares {
-  /** Average cost of the shares sold. */
+/** The holding shares were taken from, read from the row the removal itself updated. */
+export interface RemovedShares {
+  /** Average cost of the shares removed. */
   avgCostBasis: number;
   /** When the position was opened; null on rows that predate the column. */
   openedAt: string | null;
-  /** Shares still owned after the sell. 0 means the position is closed and its row gone. */
+  /** Shares still owned afterwards. 0 means the position is closed and its row gone. */
   remainingQuantity: number;
+}
+
+/** A player's holdings cannot all be deleted: open sell orders hold shares of some. */
+export class SharesReservedError extends Error {
+  constructor(readonly reserved: Array<{ symbol: string; reservedQuantity: number }>) {
+    super(`open sell orders hold shares of ${reserved.map((r) => r.symbol).join(', ')}`);
+    this.name = 'SharesReservedError';
+  }
 }
 
 /**
@@ -95,16 +103,17 @@ export async function releaseShares(tx: HoldingsTx, position: PositionRef, quant
 }
 
 /**
- * Sells shares an open order had already committed: they leave both the owned
- * and the reserved count. Closes the position when none are left.
+ * Takes out shares an open order had already committed, when it fills: they
+ * leave both the owned and the reserved count. Closes the position when none
+ * are left.
  *
  * @throws {HoldingInvariantError} when the holding does not reserve that many.
  */
-export async function sellReservedShares(
+export async function removeReservedShares(
   tx: HoldingsTx,
   position: PositionRef,
   quantity: number,
-): Promise<SoldShares> {
+): Promise<RemovedShares> {
   const { portfolios } = schema;
   const [row] = await tx
     .update(portfolios)
@@ -113,37 +122,42 @@ export async function sellReservedShares(
       reservedQuantity: sql`${portfolios.reservedQuantity} - ${quantity}`,
     })
     .where(and(positionFilter(position), gte(portfolios.quantity, quantity), gte(portfolios.reservedQuantity, quantity)))
-    .returning(soldColumns());
-  if (!row) throw new HoldingInvariantError(position, 'sell reserved', quantity);
+    .returning(removedColumns());
+  if (!row) throw new HoldingInvariantError(position, 'remove reserved', quantity);
   return closeIfEmpty(tx, row);
 }
 
 /**
- * Sells shares no order holds: an immediate sell, or a bracket take-profit /
- * stop-loss leg, which reserves nothing. Closes the position when none are left.
+ * Takes out shares no order holds: an immediate sell, a bracket take-profit /
+ * stop-loss leg (which reserves nothing), or an admin correction. Closes the
+ * position when none are left.
  *
  * @throws {TradeError} `INSUFFICIENT_SHARES` (with `message`) when fewer are available.
  */
-export async function sellAvailableShares(
+export async function removeAvailableShares(
   tx: HoldingsTx,
   position: PositionRef,
   quantity: number,
   message = 'Insufficient shares for this sale',
-): Promise<SoldShares> {
+): Promise<RemovedShares> {
   const { portfolios } = schema;
   const [row] = await tx
     .update(portfolios)
     .set({ quantity: sql`${portfolios.quantity} - ${quantity}` })
     .where(and(positionFilter(position), gte(sql`${portfolios.quantity} - ${portfolios.reservedQuantity}`, quantity)))
-    .returning(soldColumns());
+    .returning(removedColumns());
   if (!row) throw new TradeError('INSUFFICIENT_SHARES', message);
   return closeIfEmpty(tx, row);
 }
 
 /**
- * Adds bought shares to a holding at `costPerShare`, folding them into its
+ * Adds shares to a holding at `costPerShare`, folding them into its
  * weighted-average cost. Opens the position — row, open date and marks — when
  * the player holds none. Returns whether it did.
+ *
+ * `keepAverage` leaves an existing holding's average cost as it is (shares
+ * handed back rather than bought); a position it has to open still starts at
+ * `costPerShare`.
  */
 export async function addShares(
   tx: HoldingsTx,
@@ -151,6 +165,7 @@ export async function addShares(
   quantity: number,
   costPerShare: number,
   openedAt: string,
+  options: { keepAverage?: boolean } = {},
 ): Promise<{ opened: boolean }> {
   const { portfolios } = schema;
   // Written from the row's own values, not from a prior read: a sell that
@@ -160,7 +175,11 @@ export async function addShares(
     .update(portfolios)
     .set({
       quantity: sql`${portfolios.quantity} + ${quantity}`,
-      avgCostBasis: sql`(${portfolios.quantity} * ${portfolios.avgCostBasis} + ${quantity * costPerShare}) / (${portfolios.quantity} + ${quantity})`,
+      ...(options.keepAverage
+        ? {}
+        : {
+            avgCostBasis: sql`(${portfolios.quantity} * ${portfolios.avgCostBasis} + ${quantity * costPerShare}) / (${portfolios.quantity} + ${quantity})`,
+          }),
     })
     .where(positionFilter(position))
     .returning({ id: portfolios.id });
@@ -179,7 +198,40 @@ export async function addShares(
   return { opened: true };
 }
 
-function soldColumns() {
+/**
+ * Deletes every holding of one player, for an admin wipe. Their open orders
+ * are left alone, so it refuses while any of them holds shares.
+ *
+ * @throws {SharesReservedError} naming the holdings open sell orders hold; nothing is deleted.
+ */
+export async function wipeHoldings(tx: HoldingsTx, gamePlayerId: string): Promise<number> {
+  const { portfolios } = schema;
+  // The guard is on the delete itself, so a holding an order reserves can
+  // never be removed; whatever is left afterwards is what blocks the wipe, and
+  // throwing rolls the deletes back.
+  const deleted = await tx
+    .delete(portfolios)
+    .where(and(eq(portfolios.gamePlayerId, gamePlayerId), eq(portfolios.reservedQuantity, 0)))
+    .returning({ id: portfolios.id });
+  const left = await tx
+    .select({ symbol: portfolios.symbol, reservedQuantity: portfolios.reservedQuantity })
+    .from(portfolios)
+    .where(eq(portfolios.gamePlayerId, gamePlayerId));
+  if (left.length > 0) throw new SharesReservedError(left);
+  return deleted.length;
+}
+
+/**
+ * Deletes every holding of the given players, reserved or not. Only for a
+ * reset that deletes those players' orders in the same transaction — otherwise
+ * it strands open sells with nothing behind them.
+ */
+export async function deleteHoldingsAlongWithOrders(tx: HoldingsTx, gamePlayerIds: readonly string[]): Promise<void> {
+  if (gamePlayerIds.length === 0) return;
+  await tx.delete(schema.portfolios).where(inArray(schema.portfolios.gamePlayerId, [...gamePlayerIds]));
+}
+
+function removedColumns() {
   const { portfolios } = schema;
   return {
     id: portfolios.id,
@@ -189,11 +241,11 @@ function soldColumns() {
   };
 }
 
-/** The one place a holdings row is deleted: when a sell leaves no shares owned. */
+/** Where a position closes: the holdings row goes when a removal leaves no shares owned. */
 async function closeIfEmpty(
   tx: HoldingsTx,
   row: { id: string; quantity: number; avgCostBasis: number; openedAt: string | null },
-): Promise<SoldShares> {
+): Promise<RemovedShares> {
   if (row.quantity === 0) {
     await tx.delete(schema.portfolios).where(eq(schema.portfolios.id, row.id));
   }

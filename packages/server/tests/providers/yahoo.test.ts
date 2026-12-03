@@ -786,7 +786,12 @@ describe('YahooProvider session prices', () => {
   });
 
   it('labels an after-hours field printed during the night session as OVERNIGHT', async () => {
-    const provider = extendedOn();
+    const provider = new YahooProvider(
+      RuntimeConfig.fromEnvironment({
+        MARKET_HOURS_INCLUDE_EXTENDED: true,
+        MARKET_HOURS_INCLUDE_OVERNIGHT: true,
+      }),
+    );
     stubClient(provider, {
       quote: vi.fn().mockResolvedValue({ ...eveningRow, postMarketTime: TUE_NIGHT, marketState: 'PREPRE' }),
     });
@@ -795,6 +800,24 @@ describe('YahooProvider session prices', () => {
 
     expect(quote.price).toBe(355);
     expect(quote.priceSession).toBe('OVERNIGHT');
+  });
+
+  it('ignores a night print while the night session does not count, in quotes, batches and details', async () => {
+    const provider = extendedOn();
+    const nightRow = { ...eveningRow, postMarketTime: TUE_NIGHT, marketState: 'PREPRE' };
+    stubClient(provider, {
+      quote: vi.fn(async (symbols: string | string[]) =>
+        Array.isArray(symbols) ? new Map([['AAPL', nightRow]]) : nightRow,
+      ),
+    });
+
+    const quote = await provider.getQuote('AAPL');
+    const batch = (await provider.getQuotes(['AAPL'])).get('AAPL');
+    const details = await provider.getDetails('AAPL');
+
+    for (const result of [quote, batch, details]) {
+      expect(result).toMatchObject({ price: 350, priceSession: 'REGULAR' });
+    }
   });
 
   it('ignores an extended print that has no usable price or time', async () => {

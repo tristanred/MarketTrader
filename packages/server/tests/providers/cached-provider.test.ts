@@ -95,6 +95,41 @@ describe('CachedProvider', () => {
     provider = new CachedProvider(db, inner, RuntimeConfig.fromEnvironment());
   });
 
+  describe('marketState on cache hits', () => {
+    const quote = (marketState?: StockQuote['marketState']): StockQuote => ({
+      symbol: 'SPY',
+      price: 500,
+      change: 0,
+      changePercent: 0,
+      fetchedAt: new Date().toISOString(),
+      ...(marketState && { marketState }),
+    });
+
+    it('re-attaches the state of the last fetch', async () => {
+      inner.nextQuote = quote('REGULAR');
+      await provider.getQuote('SPY');
+
+      expect((await provider.getQuote('SPY')).marketState).toBe('REGULAR');
+      expect(inner.quoteCalls).toBe(1);
+    });
+
+    it('forgets it once a newer fetch reports no state, rather than serving the old session', async () => {
+      inner.nextQuote = quote('REGULAR');
+      await provider.getQuote('SPY');
+      await db
+        .update(schema.stockPriceCache)
+        .set({ fetchedAt: new Date(Date.now() - 3_600_000).toISOString() })
+        .where(eq(schema.stockPriceCache.symbol, 'SPY'));
+      inner.nextQuote = quote();
+      await provider.getQuote('SPY');
+
+      const hit = await provider.getQuote('SPY');
+
+      expect(inner.quoteCalls).toBe(2);
+      expect(hit.marketState).toBeUndefined();
+    });
+  });
+
   describe('price provenance (priceAt / priceSession)', () => {
     const PRINTED_AT = '2026-12-08T23:30:00.000Z';
     const afterHours = (symbol: string): StockQuote => ({

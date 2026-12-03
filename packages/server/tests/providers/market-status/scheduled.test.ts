@@ -64,6 +64,21 @@ describe('ScheduledMarketStatus', () => {
     );
   });
 
+  it('opens each session on the clock while upstream still reports the one before', async () => {
+    const at = async (h: number, m: number, upstream: MarketState) =>
+      statusAt(est(2026, 11, 8, h, m), new FakeUpstream(upstream));
+
+    expect(await at(9, 30, 'PRE')).toMatchObject({ state: 'REGULAR', source: 'static' });
+    expect(await at(4, 0, 'PREPRE')).toMatchObject({ state: 'PRE', source: 'static' });
+    expect(await at(16, 0, 'REGULAR')).toMatchObject({ state: 'POST', source: 'static' });
+  });
+
+  it('keeps an upstream session that ends early: POSTPOST while the schedule says POST', async () => {
+    expect((await statusAt(est(2026, 11, 8, 17, 30), new FakeUpstream('POSTPOST'))).state).toBe(
+      'POSTPOST',
+    );
+  });
+
   it('falls back to the schedule when upstream fails', async () => {
     const down = new FakeUpstream(new StockProviderError('RATE_LIMITED', 'nope'));
     const now = est(2026, 11, 8, 17, 0);

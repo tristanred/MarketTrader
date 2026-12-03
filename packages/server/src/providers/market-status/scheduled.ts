@@ -1,14 +1,24 @@
-import type { MarketStatusResult } from '@markettrader/shared';
+import type { MarketState, MarketStatusResult } from '@markettrader/shared';
 import { sessionWindowAt } from '../../services/market-calendar.js';
 import { StockProviderError } from '../interface.js';
 import type { MarketStatusProvider } from './interface.js';
 
+/** Where each state falls in a trading day. `CLOSED` has no place: it is not a stage of the day. */
+const DAY_ORDER: Partial<Record<MarketState, number>> = {
+  OVERNIGHT: 0,
+  PREPRE: 0,
+  PRE: 1,
+  REGULAR: 2,
+  POST: 3,
+  POSTPOST: 4,
+};
+
 /**
  * Puts the 23/5 clock schedule in front of an upstream {@link MarketStatusProvider}.
  * The schedule answers for the night session and for closed hours, which no
- * upstream reports reliably; inside the 04:00–20:00 ET trading day the upstream
- * decides, so half-days and unscheduled closures still come through. If the
- * upstream fails there, the schedule answers instead of the error.
+ * upstream reports reliably. Inside the 04:00–20:00 ET trading day the upstream
+ * decides, so half-days and unscheduled closures still come through — unless it
+ * fails, or still reports a session the clock has already ended.
  */
 export class ScheduledMarketStatus implements MarketStatusProvider {
   constructor(
@@ -24,11 +34,22 @@ export class ScheduledMarketStatus implements MarketStatusProvider {
       source: 'static',
     };
     if (scheduled.state === 'OVERNIGHT' || scheduled.state === 'CLOSED') return scheduled;
+
+    let upstream: MarketStatusResult;
     try {
-      return await this.inner.getStatus();
+      upstream = await this.inner.getStatus();
     } catch (err) {
       if (err instanceof StockProviderError) return scheduled;
       throw err;
     }
+    // A session opens on the clock. The upstream answer is cached and lags a
+    // boundary by a minute or two; without this an order placed at 09:30 is
+    // checked against PRE and refused for having a regular-session price.
+    const upstreamOrder = DAY_ORDER[upstream.state];
+    const scheduledOrder = DAY_ORDER[scheduled.state];
+    if (upstreamOrder !== undefined && scheduledOrder !== undefined && upstreamOrder < scheduledOrder) {
+      return scheduled;
+    }
+    return upstream;
   }
 }

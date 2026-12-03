@@ -34,7 +34,7 @@ import type { StockFundamentals, StockProvider } from './interface.js';
 import { StockProviderError } from './interface.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import { sessionWindowAt, tradingDayWindow } from '../services/market-calendar.js';
-import { sessionPolicy } from '../services/trading-hours.js';
+import { sessionPolicy, type SessionPolicy } from '../services/trading-hours.js';
 import { isTradableSymbol } from '../services/symbol.js';
 
 const SCREENER_IDS = {
@@ -140,11 +140,13 @@ interface SessionPrice {
 
 /**
  * Picks the price a Yahoo quote row trades at: the regular-session price, or —
- * when `includeExtended` — a pre/post print that is newer. Yahoo reuses its
- * post-market fields for night prints, so a print inside a night session is
- * labelled `OVERNIGHT` whatever field carried it.
+ * when the policy counts extended hours — a pre/post print that is newer. Yahoo
+ * reuses its post-market fields for night prints, so a print inside a night
+ * session is `OVERNIGHT` whatever field carried it, and is skipped unless the
+ * policy counts the night session: that option must switch night prices off
+ * for valuation too, not only for fills.
  */
-function selectSessionPrice(row: Record<string, unknown>, includeExtended: boolean): SessionPrice {
+function selectSessionPrice(row: Record<string, unknown>, policy: SessionPolicy): SessionPrice {
   const regularAt = toIso(row.regularMarketTime);
   let best: SessionPrice = {
     price: toNum(row.regularMarketPrice) ?? Number.NaN,
@@ -152,7 +154,7 @@ function selectSessionPrice(row: Record<string, unknown>, includeExtended: boole
     ...(regularAt && { priceAt: regularAt }),
   };
   // Without the regular print's time there is nothing to rank an extended print against.
-  if (!includeExtended || !regularAt) return best;
+  if (!policy.includeExtended || !regularAt) return best;
 
   let bestMs = Date.parse(regularAt);
   for (const { prefix, session } of EXTENDED_PRINTS) {
@@ -161,6 +163,8 @@ function selectSessionPrice(row: Record<string, unknown>, includeExtended: boole
     if (price === undefined || price <= 0 || !at) continue;
     const atMs = Date.parse(at);
     if (atMs <= bestMs) continue;
+    const overnight = sessionWindowAt(new Date(atMs)).state === 'OVERNIGHT';
+    if (overnight && !policy.includeOvernight) continue;
 
     const sessionChange = toNum(row[`${prefix}Change`]);
     const sessionChangePercent = toNum(row[`${prefix}ChangePercent`]);
@@ -168,7 +172,7 @@ function selectSessionPrice(row: Record<string, unknown>, includeExtended: boole
     best = {
       price,
       priceAt: at,
-      priceSession: sessionWindowAt(new Date(atMs)).state === 'OVERNIGHT' ? 'OVERNIGHT' : session,
+      priceSession: overnight ? 'OVERNIGHT' : session,
       ...(sessionChange !== undefined && { sessionChange }),
       ...(sessionChangePercent !== undefined && { sessionChangePercent }),
     };
@@ -318,7 +322,7 @@ export class YahooProvider implements StockProvider {
     this.throwIfRateLimited();
 
     const r = await this.fetchQuoteRow(symbol, QUOTE_FIELDS);
-    const selected = selectSessionPrice(r, this.config.get('MARKET_HOURS_INCLUDE_EXTENDED'));
+    const selected = selectSessionPrice(r, sessionPolicy(this.config));
     const price = selected.price;
     if (!Number.isFinite(price) || price <= 0) {
       throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance returned no usable price for ${symbol}`);
@@ -369,14 +373,14 @@ export class YahooProvider implements StockProvider {
       }
     }
 
-    const includeExtended = this.config.get('MARKET_HOURS_INCLUDE_EXTENDED');
+    const policy = sessionPolicy(this.config);
     const fetchedAt = new Date().toISOString();
     for (const [sym, raw] of rows) {
       if (!raw || typeof raw !== 'object') continue;
       const row = raw as Record<string, unknown>;
       // Skip rows without a usable price — no partial quotes in the cache.
       if (row.regularMarketPrice == null) continue;
-      const selected = selectSessionPrice(row, includeExtended);
+      const selected = selectSessionPrice(row, policy);
       const price = selected.price;
       if (!Number.isFinite(price) || price <= 0) continue;
       const marketState = asMarketState(row.marketState);
@@ -406,7 +410,7 @@ export class YahooProvider implements StockProvider {
     this.throwIfRateLimited();
 
     const r = await this.fetchQuoteRow(symbol);
-    const selected = selectSessionPrice(r, this.config.get('MARKET_HOURS_INCLUDE_EXTENDED'));
+    const selected = selectSessionPrice(r, sessionPolicy(this.config));
     if (!Number.isFinite(selected.price) || selected.price <= 0) {
       throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance returned no usable price for ${symbol}`);
     }

@@ -230,7 +230,7 @@ export const CONFIG_REGISTRY = {
     category: 'market-hours', kind: 'boolean', mutability: 'live',
     description:
       'Count the 21:00–04:00 ET night session as open for trading. Needs MARKET_HOURS_INCLUDE_EXTENDED; ' +
-      'an order still waits until its stock has a price printed that night.',
+      'an order still waits until its stock has a price printed that night. While off, night prices are ignored.',
   },
 
   // ── workers ─────────────────────────────────────────────────────────────

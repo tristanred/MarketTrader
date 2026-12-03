@@ -63,7 +63,6 @@ const MAX_SINGLE_FETCH_CONCURRENCY = 8;
  */
 const CACHE_READ_CHUNK = 200;
 
-/** Splits `items` into consecutive runs of at most `size`. */
 const PRICE_SESSIONS: readonly string[] = [
   'OVERNIGHT',
   'PRE',
@@ -71,10 +70,12 @@ const PRICE_SESSIONS: readonly string[] = [
   'POST',
 ] satisfies PriceSession[];
 
+/** Narrows a stored `price_session` value; anything unrecognised reads as "not recorded". */
 function asPriceSession(raw: string | null): PriceSession | undefined {
   return raw !== null && PRICE_SESSIONS.includes(raw) ? (raw as PriceSession) : undefined;
 }
 
+/** Splits `items` into consecutive runs of at most `size`. */
 function chunk<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
@@ -397,7 +398,10 @@ export class CachedProvider implements StockProvider {
    * app share it. Shared by {@link getQuote} and search-result enrichment.
    */
   private async cacheQuote(quote: StockQuote): Promise<void> {
+    // A fetch that reports no state must also clear the old one: cache hits
+    // re-attach this value, and the market status reads it off SPY as current.
     if (quote.marketState) this.marketStateBySymbol.set(quote.symbol, quote.marketState);
+    else this.marketStateBySymbol.delete(quote.symbol);
     await this.db
       .insert(schema.stockPriceCache)
       .values({

@@ -400,7 +400,8 @@ A quote says when and in which session its price was printed (`priceAt`, `priceS
 the regular session an order fills only at a price printed in the session that is open. If the
 stock has not traded in it yet, a market order is queued (`MARKET_HOURS_MODE=pending`) or refused
 with `409 NO_SESSION_PRICE` (`disabled`), and queued and resting orders wait for a later worker
-tick. With extended hours on, holdings are valued at those session prices too.
+tick. With extended hours on, holdings are valued at those session prices too; night prices are
+used only when the night option is on as well.
 
 The status pill names the session (`MARKET OPEN`, `PRE-MARKET`, `AFTER HOURS`, `NIGHT SESSION`,
 `MARKET CLOSED`) and its dot pulses while `tradingOpen` is true. The quote view tags a price from

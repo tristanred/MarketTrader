@@ -58,7 +58,7 @@ See the spec for full schema. Summary:
 | `User` | Account (username + password) |
 | `Game` | A tournament with rules (dates, starting balance, discoverability) |
 | `GamePlayer` | A user's participation in a game + their cash balance |
-| `Portfolio` | Current stock holdings per player per game |
+| `Portfolio` | Current stock holdings per player per game: shares owned, and how many of them open sell orders hold (see *Holdings and open sell orders*) |
 | `Trade` | Immutable log of every buy/sell executed |
 | `StockPriceCache` | Short-lived cache of fetched stock prices |
 | `Watchlist` / `WatchlistItem` | User-owned symbol lists, global to the user rather than scoped to a game |
@@ -70,6 +70,52 @@ See the spec for full schema. Summary:
 
 - `visibility` — `public` | `private`. Public games appear in `GET /games/browse`. Defaults to `public`; games created before this field existed were adopted as public.
 - `inviteCode` — short share token behind `/join/:code`. Nullable: pre-existing games mint one on first share. Only ever returned to members; `GET /games/browse` omits it.
+
+### Holdings and open sell orders
+
+A `portfolios` row is one position: `quantity` is every share the player **owns**,
+`reserved_quantity` is how many of them open sell orders hold. Placing a sell that
+rests — a working limit/stop sell, a market-closed (`pending`) sell, a short
+bracket's sell entry — does not move shares anywhere; it raises
+`reserved_quantity`. Only `quantity − reserved_quantity` can be sold or committed
+to another order.
+
+- **Invariant.** `reserved_quantity` equals the summed quantity of the player's
+  open (`pending` / `working`) sells on that symbol for which
+  `holdsOwnReservation` is true (a bracket's take-profit and stop-loss legs
+  reserve nothing: they sell whatever is available when they trigger). The
+  table carries `CHECK (0 ≤ reserved_quantity ≤ quantity)`; `findReservationDrift`
+  (`services/order-reservation.ts`) checks the equality, and the server suite
+  asserts it after every order test.
+- **One writer.** Every insert, update and delete on `portfolios` is in
+  `services/holdings.ts` (`reserveShares`, `releaseShares`,
+  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`),
+  as guarded relative writes inside the caller's transaction. A row is deleted
+  only there, when `quantity` reaches 0, together with the position's
+  `position_high_water` marks.
+- **Fills.** A sell reads cost basis and open date from the row its own write
+  updated, so every sell — immediate, stop, limit, pending or bracket leg —
+  records realized P&L, hold duration, close stats and `position.closed`.
+  Market-closed orders settle through the same `fillOpenOrder` path as triggers
+  and admin force-executes.
+- **A broken reservation is an error, not a repair.** When a fill or cancel
+  finds the holding does not reserve what its still-open order says, it throws
+  `HoldingInvariantError`; nothing is clamped or re-created. The worker loops
+  isolate it per order, log it at error level and leave the order open.
+- **Admin edits respect the reservation.** Removing shares, wiping holdings and
+  reversing a buy are refused with 409 `shares_reserved` while open orders hold
+  the shares; cancel the orders first. Reversing a sell that had closed the
+  position re-opens it at the sale price, because a trade row does not record
+  what the shares it sold had cost.
+- **API.** Each holding in `PlayerPortfolio` (`packages/shared`) carries
+  `reservedQuantity`; `reservedCash` is the cash open buys hold.
+
+Orders placed before this model (v1.5.0) had their shares taken out of
+`portfolios`. `backfillReservedQuantity` (`db/backfill-reserved-quantity.ts`)
+puts them back once, from the player's executed trades, and records that it ran
+in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
+`docs/deployment.md` → *Releases that convert data*. Sells that filled from an
+order before v1.5.0 keep the zero realized P&L they were recorded with.
 
 ### Watchlist symbol notes
 
@@ -360,7 +406,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
 5. **Trades only accepted while game is `active`.** Rejected with 409 if the game is `pending` or `ended`.
-6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus whatever open orders moved out of those two at placement: the cash a resting buy reserved, and the shares a resting sell took out of `portfolios`, at the current price. A bracket's take-profit and stop-loss legs move nothing — only the entry reserves (`holdsOwnReservation`, `services/order-reservation.ts`) — so they add nothing.
+6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back.
 7. **Leaderboard rank** = descending order of portfolio value.
 
 ---
@@ -469,50 +515,6 @@ whose status is not `active`. Nothing sweeps `games.status` on a timer —
 `recomputeGameStatus` runs only from route handlers — so a game whose end date
 has passed but which nobody has requested still reads `active` and its queued
 orders can still fill. Ranking-neutral today; a scheduled sweeper would close it.
-
-### Resting / pending-market sell realized P&L
-
-For limit/stop sell orders that fill via the trigger worker — and for pending
-market sells that settle via the market-hours worker — the portfolio row is
-decremented at *placement* (when the order is queued), not at fill. By the time
-`executeTrade` (or `settlePendingTrades`) finalises the fill, the cost basis is
-already gone. Consequence:
-
-- `ExecuteTradeResult.realizedPnl`, `realizedPnlPct`, `holdDurationMs`, and
-  `fullyClosed` are zero/false for these fills.
-- The trade-emit helper (`services/trade-emit.ts`) suppresses
-  `position.closed` for resting/pending sells (`isResting: true` at the call
-  site). The `holdings.changed` event still fires with accurate
-  `distinctSymbols` / `topConcentrationRatio` / `cashRatio`.
-- Achievements that subscribe to `position.closed` (Moonshot, Ten-Bagger, Bag
-  Holder, Catastrophe, Paper Hands, Diamond Hands, First Blood, etc.) will NOT
-  fire on resting or pending-market sell fills.
-
-Acceptable for now; revisit by capturing the cost basis at placement time
-(e.g. snapshot `avgCostBasis` onto the working/pending `trades` row) once
-resting orders become more common.
-
-### Shares held by an open sell order leave the holdings list
-
-A plain limit/stop sell, a pending-market sell and a short bracket's entry all
-decrement `portfolios.quantity` at placement and delete the row at zero. The
-shares still count toward portfolio value (rule 6, reported as `reservedValue`),
-but until the order fills or is cancelled:
-
-- The holdings list, the "Your position" card, the chart's cost-basis line and
-  the trade dialog's "Held" figure do not show them; `reservedValue` is only
-  displayed on the admin portfolio page.
-- Cancelling an order that emptied the row recreates it with the order's
-  trigger price as `avgCostBasis` and no `openedAt` (`releaseReservation` in
-  `services/working-order.ts`, `cancelPendingTrade`) — the real cost basis and
-  open date are gone, the same root cause as the realized-P&L gap above.
-- The two valuation paths price these shares differently: the leaderboard and
-  snapshots read `stock_price_cache` only and skip the add-back when the symbol
-  has no cache row; the portfolio endpoint quotes the provider and falls back
-  to `reservedPrice`. The totals can disagree briefly for an uncached symbol.
-
-The fix for all three is to keep the lot's cost basis and open date when its
-shares move into an order (planned as its own change).
 
 ### Login throttle state is per-process
 

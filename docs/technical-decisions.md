@@ -491,3 +491,48 @@ Request-scoped failures (`TIMEOUT`, `TRUNCATED`, `INVALID_OUTPUT`, `REFUSED`, `U
 **Revisit when:** the deployment runs more than one server process (the busy set, single-flight, `lastFailure`, the breaker, and the ceiling then need a shared store or `pending`-row reservations), or the default moves to a paid model (the ceiling becomes a cost control and should probably be priced in tokens, not calls).
 
 **See also:** `docs/design.md` → Stock analysis; `docs/superpowers/specs/2026-10-17-stock-analysis-design.md`.
+
+---
+
+## ADR-020: Shares in an Open Sell Order Stay in the Holding (`reserved_quantity`)
+
+**Date:** 2026-12-03
+**Status:** Accepted
+
+**Decision:** `portfolios.quantity` means shares **owned**. A new column, `reserved_quantity`, counts how many of them open sell orders hold; available to sell is the difference. A sell that rests (a working limit/stop sell, a market-closed sell, a short bracket's sell entry) raises `reserved_quantity` at placement, lowers it again on cancel or expiry, and takes the shares out of both counts when it fills. The row is deleted only when `quantity` reaches 0. Every write to the table is in `services/holdings.ts`.
+
+**Reason:** Until v1.5.0 a resting sell physically removed its shares from `portfolios` at placement and deleted the row at zero. One choice produced a family of defects:
+
+- The position vanished from the holdings list, the position card, the chart's cost line, the trade dialog and live prices while the order was open.
+- Cost basis and open date were destroyed. Cancelling handed the shares back at the order's trigger price; a fill recorded zero realized P&L, no close stats and no `position.closed`, so a stop-loss never counted as a loss.
+- Valuation had to add the missing shares back, at a price it had to find somewhere. That add-back is where bracket legs were counted twice (fixed in v1.4.1) — a bug the model invites and the next person would write again.
+- Two admin cancel routes never returned a sell's shares; three admin edit routes rewrote holdings with no idea some shares were promised to orders.
+
+Keeping the shares in the holding removes the add-back, keeps cost basis and open date where every fill can read them, and makes "what do I own" one row.
+
+**How it is held together:**
+- **A database CHECK**, `0 ≤ reserved_quantity ≤ quantity`, on both dialects. SQLite adds it by table rebuild (generated migration).
+- **Guarded relative writes.** Each helper is one `UPDATE … WHERE <guard on the row's own columns> RETURNING`, inside the caller's transaction, so it is correct under Postgres READ COMMITTED as well as SQLite's single writer. Sell helpers return cost basis, open date and the position's recorded trough from that statement.
+- **The existing write order is kept** (cash, then holding, then the trade row's status flip) in both fill and cancel, so the two paths still take their row locks in the same order. A reservation guard that fails re-reads the order: no longer open means an ordinary lost race; still open means the data is wrong.
+- **Wrong data is reported, not repaired.** `HoldingInvariantError` is thrown, the worker isolates it per order and logs at error level, and the order stays open. No clamp, no "recreate the row" fallback (that fallback minted shares).
+- **One fill path.** `fillOpenOrder` derives what an order reserved from its own row; trigger fills, market-closed settles and admin force-executes all use it. The separate settle implementation, which only moved cash, is gone.
+- **CodeQL.** `portfolios-write-outside-holdings` confines writes to the module; `valuation-adds-back-open-sells` flags any valuation that adds quantity × price for open orders; `absolute-balance-write` covers `reservedQuantity`.
+
+**Existing data is converted once, in application code.** `backfillReservedQuantity` runs after migrations and before the app is built (workers start inside `buildApp`). For each position with open reserving sells it replays the player's executed trades under the new meaning, requires the result to equal the stored row plus the open orders' shares, then writes the rebuilt row. It is one transaction and records a marker (`system_settings`, `data_migration.reserved_quantity`). A position that does not reconcile aborts the whole conversion and the process — there is no approximate path. `node dist/index.js --migrate-only` runs migrations and the conversion, prints the report and a reservation check, and exits non-zero on drift.
+
+**Alternatives considered:**
+- **Snapshot cost basis and open date onto the order row** — rejected. It repairs realized P&L only. The position still disappears, valuation still needs an add-back, and a partial fill or an add-on buy while the order rests makes the snapshot stale.
+- **A separate `reservations` table** — rejected. The trades rows already are the reservations; a second table is a second copy to keep in step. A counter on the holding, checked against the orders, is the smaller invariant.
+- **Compute reserved shares on read (sum the open sells every time)** — rejected. Every availability check would need the sum inside its transaction and a lock on the holding to be race-free; the counter gives the guard a column to test in the same `UPDATE`.
+- **A SQL data migration** — rejected. Rebuilding average cost needs an ordered replay of trades with a reconciliation check, which is not expressible in a migration that must also run unchanged on two dialects, and migration files here are generated, never hand-written.
+- **Convert lazily, per position, on first touch** — rejected. Both models would be live at once and every read path would need to know which one a row is in.
+
+**Consequences:**
+- **This release is not rollback-compatible.** Older code reads `quantity` as "shares not in orders" and would count reserved shares as sellable and add open sells back on top. Rolling back needs the documented undo SQL (or the pre-conversion backup) with the app stopped. `docs/deployment.md` → *Releases that convert data*.
+- **Behaviour players will see.** Positions under a stop stay listed at their real cost; cancelling no longer rewrites cost basis; stop, pending and bracket-leg sells count toward realized P&L, streaks and the `position.closed` achievements from now on (earlier fills keep their zeros); `cash-is-king` no longer fires while the last shares sit in an order.
+- **Admins** cannot remove shares that open orders hold until those orders are cancelled.
+- **Postgres is exercised only by reasoning.** The suite runs on SQLite; the CHECK migration and the guarded writes are written for both dialects but CI does not run them on Postgres.
+
+**Revisit when:** partial fills are introduced (a fill then takes part of an order's reservation, and the invariant needs a "remaining quantity" on the order), or short selling is allowed (reserved shares of a position the player does not own).
+
+**See also:** `docs/design.md` → Holdings and open sell orders; `docs/deployment.md` → Releases that convert data.

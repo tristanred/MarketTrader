@@ -96,7 +96,7 @@ async function valuations(
   db: Db,
   gameId: string,
   gamePlayerId: string,
-): Promise<{ leaderboard: number; portfolio: number; reservedValue: number; cash: number }> {
+): Promise<{ leaderboard: number; portfolio: number; reservedCash: number; cash: number }> {
   const entry = (await computeLeaderboard(db, gameId)).find((e) => e.gamePlayerId === gamePlayerId);
   if (!entry) throw new Error('player missing from leaderboard');
   const cash = await getCash(db, gamePlayerId);
@@ -104,7 +104,7 @@ async function valuations(
   return {
     leaderboard: entry.totalValue,
     portfolio: portfolio.totalValue,
-    reservedValue: portfolio.reservedValue,
+    reservedCash: portfolio.reservedCash,
     cash,
   };
 }
@@ -146,7 +146,7 @@ describe('portfolio value with open orders — bracket legs hold no shares', () 
 
     const v = await valuations(db, gameId, gamePlayerId);
     expect(v.cash).toBe(START_CASH - 1000);
-    expect(v.reservedValue).toBe(1000);
+    expect(v.reservedCash).toBe(1000);
     expect(v.portfolio).toBe(START_CASH);
     expect(v.leaderboard).toBe(START_CASH);
   });
@@ -158,7 +158,7 @@ describe('portfolio value with open orders — bracket legs hold no shares', () 
     await setPrice(db, 'VBFA', 101);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(0);
+    expect(v.reservedCash).toBe(0);
     expect(v.portfolio).toBe(v.cash + 10 * 101);
     expect(v.leaderboard).toBe(v.cash + 10 * 101);
   });
@@ -208,7 +208,7 @@ describe('portfolio value with open orders — bracket legs hold no shares', () 
     expect(await getCash(db, gamePlayerId)).toBe(START_CASH + 10 * 155);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(0);
+    expect(v.reservedCash).toBe(0);
     expect(v.portfolio).toBe(v.cash);
     expect(v.leaderboard).toBe(v.cash);
   });
@@ -231,7 +231,7 @@ describe('portfolio value with open orders — shares an open sell holds are cou
     expect(await heldQty(db, gamePlayerId, 'VPWA')).toBe(10);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(0);
+    expect(v.reservedCash).toBe(0);
     expect(v.portfolio).toBe(START_CASH + 10 * 101);
     expect(v.leaderboard).toBe(START_CASH + 10 * 101);
     expect(await listedHolding(db, gamePlayerId, 'VPWA')).toMatchObject({
@@ -256,7 +256,7 @@ describe('portfolio value with open orders — shares an open sell holds are cou
     expect(await heldQty(db, gamePlayerId, 'VPPA')).toBe(10);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(0);
+    expect(v.reservedCash).toBe(0);
     expect(v.portfolio).toBe(START_CASH + 10 * 101);
     expect(v.leaderboard).toBe(START_CASH + 10 * 101);
     expect(await listedHolding(db, gamePlayerId, 'VPPA')).toMatchObject({
@@ -285,7 +285,7 @@ describe('portfolio value with open orders — shares an open sell holds are cou
     expect(await heldQty(db, gamePlayerId, 'VSUA')).toBe(10);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(0);
+    expect(v.reservedCash).toBe(0);
     expect(v.portfolio).toBe(START_CASH + 10 * 101);
     expect(v.leaderboard).toBe(START_CASH + 10 * 101);
     expect(await listedHolding(db, gamePlayerId, 'VSUA')).toMatchObject({

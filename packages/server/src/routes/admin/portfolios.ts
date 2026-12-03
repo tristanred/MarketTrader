@@ -5,6 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import type { StockProvider } from '../../providers/index.js';
+import type { PlayerPortfolio } from '@markettrader/shared';
 import { recordAdminAction } from '../../services/admin-audit.js';
 import { loadPlayerPortfolio } from '../../services/portfolio.js';
 import { addShares, removeAvailableShares, SharesReservedError, wipeHoldings } from '../../services/holdings.js';
@@ -57,7 +58,7 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
         .where(eq(gamePlayers.id, playerId))
         .limit(1);
       if (!player) return reply.status(404).send({ error: 'Player not found' });
-      const portfolio = await loadPlayerPortfolio(
+      const portfolio: PlayerPortfolio = await loadPlayerPortfolio(
         db,
         provider,
         player.id,

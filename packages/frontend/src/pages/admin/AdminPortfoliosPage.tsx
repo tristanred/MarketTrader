@@ -7,7 +7,7 @@ import {
   useAdminWipeHoldings,
   useAdminPlayerPortfolio,
 } from '@/api/admin/portfolios';
-import type { PortfolioResponse } from '@/api/trades';
+import type { PlayerPortfolio } from '@markettrader/shared';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -483,7 +483,7 @@ function PortfolioSummaryCard({
 }: {
   loading: boolean;
   isError: boolean;
-  data: PortfolioResponse | undefined;
+  data: PlayerPortfolio | undefined;
 }) {
   return (
     <Card>
@@ -494,9 +494,9 @@ function PortfolioSummaryCard({
             <div className="text-sm">
               <span className="text-muted-foreground">Total </span>
               <span className="font-semibold">{formatUSD(data.totalValue)}</span>
-              {data.reservedValue > 0 && (
+              {data.reservedCash > 0 && (
                 <span className="ml-2 text-xs text-muted-foreground">
-                  (incl. {formatUSD(data.reservedValue)} reserved)
+                  (incl. {formatUSD(data.reservedCash)} held by open buy orders)
                 </span>
               )}
             </div>

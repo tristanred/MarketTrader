@@ -28,7 +28,7 @@ import {
 } from '../services/working-order.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
-import type { TradeDirection } from '@markettrader/shared';
+import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
 import type { GameClientRegistry } from '../ws/registry.js';
 import type { EventBus } from '../events/bus.js';
 import type { ConfigReader } from '../config/runtime-config.js';
@@ -704,7 +704,7 @@ export function tradingRoutes(
           .limit(1);
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
-        const portfolio = await loadPlayerPortfolio(
+        const portfolio: PlayerPortfolio = await loadPlayerPortfolio(
           db,
           provider,
           gamePlayer.id,

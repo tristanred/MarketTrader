@@ -48,11 +48,12 @@ vi.mock('@/api/trades', () => ({
     data: {
       cashBalance: 12402,
       totalValue: 118902,
-      reservedValue: 0,
+      reservedCash: 0,
       holdings: [
         {
           symbol: 'AAPL',
           quantity: 120,
+          reservedQuantity: 0,
           avgCostBasis: 175,
           currentPrice: 189.42,
           marketValue: 22730.4,
@@ -62,6 +63,7 @@ vi.mock('@/api/trades', () => ({
         {
           symbol: 'NVDA',
           quantity: 40,
+          reservedQuantity: 0,
           avgCostBasis: 950,
           currentPrice: 1178.3,
           marketValue: 47132,

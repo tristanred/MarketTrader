@@ -115,11 +115,11 @@ describe('POST /games/:id/trades — limit order', () => {
     const body = res.json<{
       cashBalance: number;
       totalValue: number;
-      reservedValue: number;
+      reservedCash: number;
     }>();
-    expect(body.reservedValue).toBe(450);
-    // cashBalance + reservedValue === starting balance (no holdings yet).
-    expect(body.cashBalance + body.reservedValue).toBe(body.totalValue);
+    expect(body.reservedCash).toBe(450);
+    // cashBalance + reservedCash === starting balance (no holdings yet).
+    expect(body.cashBalance + body.reservedCash).toBe(body.totalValue);
   });
 });
 
@@ -178,9 +178,9 @@ describe('POST /games/:id/trades — bracket order', () => {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(portfolio.statusCode).toBe(200);
-    const body = portfolio.json<{ cashBalance: number; totalValue: number; reservedValue: number }>();
+    const body = portfolio.json<{ cashBalance: number; totalValue: number; reservedCash: number }>();
     expect(body.cashBalance).toBe(99000);
-    expect(body.reservedValue).toBe(1000);
+    expect(body.reservedCash).toBe(1000);
     expect(body.totalValue).toBe(100000);
 
     const game = await app.inject({
@@ -330,7 +330,7 @@ describe('a stop sell on a whole position', () => {
   type Portfolio = {
     cashBalance: number;
     totalValue: number;
-    reservedValue: number;
+    reservedCash: number;
     holdings: Array<{ symbol: string; quantity: number; reservedQuantity: number; avgCostBasis: number }>;
   };
 
@@ -369,7 +369,7 @@ describe('a stop sell on a whole position', () => {
       expect.objectContaining({ symbol: 'WHOL', quantity: 10, reservedQuantity: 10, avgCostBasis: 100 }),
     ]);
     // Counted once: the shares are in the holding, so nothing is added for the order.
-    expect(p.reservedValue).toBe(0);
+    expect(p.reservedCash).toBe(0);
     expect(p.totalValue).toBe(100000);
   });
 

@@ -121,12 +121,12 @@ describe('POST /games/:id/trades — MARKET_HOURS_MODE=pending', () => {
     const portfolio = portfolioRes.json<{
       cashBalance: number;
       totalValue: number;
-      reservedValue: number;
+      reservedCash: number;
     }>();
     expect(portfolio.cashBalance).toBe(9700);
     // The 300 reserved cash should be added back so totalValue still equals
     // the starting balance — a queued buy must not look like a loss.
-    expect(portfolio.reservedValue).toBe(300);
+    expect(portfolio.reservedCash).toBe(300);
     expect(portfolio.totalValue).toBe(10000);
   });
 

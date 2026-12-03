@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
+import { expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   placeWorkingOrder,
@@ -14,9 +15,18 @@ import {
   WorkingOrderNotFoundError,
 } from '../../src/services/working-order.js';
 import { TradeError } from '../../src/providers/index.js';
+import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { schema } from '../../src/db/index.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
+
+// Whatever a test does to its orders, each holding must end up reserving
+// exactly what its open sells ask for.
+let seeded: { db: Db; gamePlayerIds: string[] } | null = null;
+afterEach(async () => {
+  if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+  seeded = null;
+});
 
 async function seed(opts: { cash?: number } = {}): Promise<{ db: Db; gamePlayerId: string }> {
   const db = await createTestDb();
@@ -42,7 +52,26 @@ async function seed(opts: { cash?: number } = {}): Promise<{ db: Db; gamePlayerI
     .values({ gameId: game.id, userId: user.id, cashBalance: opts.cash ?? 10000 })
     .returning({ id: schema.gamePlayers.id });
   if (!gp) throw new Error('seed gp');
+  seeded = { db, gamePlayerIds: [...(seeded?.gamePlayerIds ?? []), gp.id] };
   return { db, gamePlayerId: gp.id };
+}
+
+async function getHolding(db: Db, gamePlayerId: string, symbol: string) {
+  const [h] = await db
+    .select()
+    .from(schema.portfolios)
+    .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, symbol)));
+  return h;
+}
+
+/**
+ * For tests that break a holding on purpose: removes the player's orders so the
+ * shared database's later ticks don't trip over them, and skips the invariant
+ * check that the test set out to violate.
+ */
+async function discardCorruptPlayer(db: Db, gamePlayerId: string): Promise<void> {
+  await db.delete(schema.trades).where(eq(schema.trades.gamePlayerId, gamePlayerId));
+  if (seeded) seeded.gamePlayerIds = seeded.gamePlayerIds.filter((id) => id !== gamePlayerId);
 }
 
 async function seedHolding(db: Db, gamePlayerId: string, symbol: string, qty: number, basis = 50): Promise<void> {
@@ -216,7 +245,7 @@ describe('placeWorkingOrder — limit buy', () => {
 });
 
 describe('placeWorkingOrder — limit sell', () => {
-  it('decrements portfolio quantity', async () => {
+  it('reserves the shares and leaves them in the holding', async () => {
     const { db, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'AAPL', 10);
     await placeWorkingOrder(db, {
@@ -228,7 +257,49 @@ describe('placeWorkingOrder — limit sell', () => {
       timeInForce: 'day',
       limitPrice: 110,
     });
-    expect(await getQty(db, gamePlayerId, 'AAPL')).toBe(6);
+    expect(await getHolding(db, gamePlayerId, 'AAPL')).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 4,
+      avgCostBasis: 50,
+    });
+  });
+
+  it('keeps the holding when an order takes every share', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'AAPL', 10);
+    await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'AAPL',
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'stop',
+      timeInForce: 'gtc',
+      stopPrice: 40,
+    });
+    expect(await getHolding(db, gamePlayerId, 'AAPL')).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 10,
+      avgCostBasis: 50,
+    });
+  });
+
+  it('refuses a second order for shares the first already holds', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'AAPL', 10);
+    const sell = (quantity: number) =>
+      placeWorkingOrder(db, {
+        gamePlayerId,
+        symbol: 'AAPL',
+        direction: 'sell',
+        quantity,
+        orderType: 'limit',
+        timeInForce: 'day',
+        limitPrice: 110,
+      });
+    await sell(7);
+    await expect(sell(4)).rejects.toMatchObject({ code: 'INSUFFICIENT_SHARES' });
+    await sell(3);
+    expect(await getHolding(db, gamePlayerId, 'AAPL')).toMatchObject({ quantity: 10, reservedQuantity: 10 });
   });
 
   it('rejects when shares are insufficient', async () => {
@@ -264,7 +335,7 @@ describe('availableCash / availableShares', () => {
     expect(await availableCash(db, gamePlayerId)).toBe(9500);
   });
 
-  it('availableShares reflects the net portfolio after working sells are reserved', async () => {
+  it('availableShares is what the player owns minus what open sells hold', async () => {
     const { db, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'AAPL', 10);
     expect(await availableShares(db, gamePlayerId, 'AAPL')).toBe(10);
@@ -277,9 +348,8 @@ describe('availableCash / availableShares', () => {
       timeInForce: 'day',
       limitPrice: 110,
     });
-    // Placement physically decrements portfolio, so availableShares
-    // returns the net remaining (10 - 3 = 7).
     expect(await availableShares(db, gamePlayerId, 'AAPL')).toBe(7);
+    expect(await getQty(db, gamePlayerId, 'AAPL')).toBe(10);
   });
 });
 
@@ -302,7 +372,7 @@ describe('cancelWorkingOrder', () => {
     expect(row?.cancelReason).toBe('USER_CANCELLED');
   });
 
-  it('restores share count on a sell cancel', async () => {
+  it('releases the reserved shares on a sell cancel', async () => {
     const { db, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'AAPL', 10);
     const [order] = await placeWorkingOrder(db, {
@@ -315,7 +385,59 @@ describe('cancelWorkingOrder', () => {
       limitPrice: 110,
     });
     await cancelWorkingOrder(db, gamePlayerId, order!.id);
-    expect(await getQty(db, gamePlayerId, 'AAPL')).toBe(10);
+    expect(await getHolding(db, gamePlayerId, 'AAPL')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
+    expect(await availableShares(db, gamePlayerId, 'AAPL')).toBe(10);
+  });
+
+  it('cancelling a stop on a whole position leaves its cost basis and open date untouched', async () => {
+    const { db, gamePlayerId } = await seed();
+    const openedAt = '2026-11-01T14:30:00.000Z';
+    await db
+      .insert(schema.portfolios)
+      .values({ gamePlayerId, symbol: 'COST', quantity: 150, avgCostBasis: 85.985, openedAt });
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'COST',
+      direction: 'sell',
+      quantity: 150,
+      orderType: 'stop',
+      timeInForce: 'gtc',
+      stopPrice: 70,
+    });
+
+    await cancelWorkingOrder(db, gamePlayerId, order!.id);
+
+    // The old model re-created the row at the stop price, with no open date.
+    expect(await getHolding(db, gamePlayerId, 'COST')).toMatchObject({
+      quantity: 150,
+      reservedQuantity: 0,
+      avgCostBasis: 85.985,
+      openedAt,
+    });
+  });
+
+  it('refuses to cancel an order whose shares the holding does not reserve', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'BRKN', 10);
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'BRKN',
+      direction: 'sell',
+      quantity: 4,
+      orderType: 'limit',
+      timeInForce: 'day',
+      limitPrice: 110,
+    });
+    const corrupt = { reservedQuantity: 0 };
+    await db.update(schema.portfolios).set(corrupt).where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
+
+    await expect(cancelWorkingOrder(db, gamePlayerId, order!.id)).rejects.toBeInstanceOf(HoldingInvariantError);
+
+    // Nothing was repaired or clamped: the order is still open, the holding as it was.
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
+    expect(row?.status).toBe('working');
+    expect(await getHolding(db, gamePlayerId, 'BRKN')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
+    await discardCorruptPlayer(db, gamePlayerId);
   });
 
   it('throws WorkingOrderNotFoundError for unknown id', async () => {
@@ -572,15 +694,16 @@ describe('evaluateTriggers — bracket', () => {
     const parent = orders.find((o) => o.bracketRole === 'entry')!;
     const tp = orders.find((o) => o.bracketRole === 'take_profit')!;
 
-    // Sell-entry decrements the holding at placement → 0 shares held.
-    expect(await getSymbolQty(db, gamePlayerId, 'SHRT')).toBe(0);
+    // The sell entry reserves the shares at placement; they stay in the holding.
+    expect(await getHolding(db, gamePlayerId, 'SHRT')).toMatchObject({ quantity: 10, reservedQuantity: 10 });
 
     const provider = new MockStockProvider();
-    // Entry sell fills at 100.
+    // Entry sell fills at 100 and closes the position.
     provider.setQuote('SHRT', { price: 100 });
     await evaluateTriggers(db, provider);
     const [parentRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, parent.id));
     expect(parentRow?.status).toBe('executed');
+    expect(await getHolding(db, gamePlayerId, 'SHRT')).toBeUndefined();
 
     // TP buy-to-cover fills at 79 → buys back the 10 shares.
     provider.setQuote('SHRT', { price: 79 });
@@ -614,7 +737,201 @@ describe('evaluateTriggers — bracket', () => {
   });
 });
 
+describe('evaluateTriggers — sells of reserved shares', () => {
+  const stopSell = (db: Db, gamePlayerId: string, symbol: string, quantity: number) =>
+    placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'sell',
+      quantity,
+      orderType: 'stop',
+      timeInForce: 'gtc',
+      stopPrice: 40,
+    });
+
+  it('a partial fill leaves the rest of the holding, with nothing reserved', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'PRTL', 10);
+    await stopSell(db, gamePlayerId, 'PRTL', 4);
+    const provider = new MockStockProvider();
+    provider.setQuote('PRTL', { price: 39 });
+
+    await evaluateTriggers(db, provider);
+
+    expect(await getHolding(db, gamePlayerId, 'PRTL')).toMatchObject({
+      quantity: 6,
+      reservedQuantity: 0,
+      avgCostBasis: 50,
+    });
+    expect(await getCash(db, gamePlayerId)).toBe(10000 + 4 * 39);
+  });
+
+  it('a fill of the whole position closes it', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'FULL', 10);
+    await stopSell(db, gamePlayerId, 'FULL', 10);
+    const provider = new MockStockProvider();
+    provider.setQuote('FULL', { price: 39 });
+
+    await evaluateTriggers(db, provider);
+
+    expect(await getHolding(db, gamePlayerId, 'FULL')).toBeUndefined();
+    expect(await getCash(db, gamePlayerId)).toBe(10000 + 10 * 39);
+  });
+
+  it('one of two orders filling leaves the other one reserved', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'TWOS', 10);
+    await stopSell(db, gamePlayerId, 'TWOS', 4);
+    await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'TWOS',
+      direction: 'sell',
+      quantity: 5,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 200,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('TWOS', { price: 39 });
+
+    await evaluateTriggers(db, provider);
+
+    expect(await getHolding(db, gamePlayerId, 'TWOS')).toMatchObject({ quantity: 6, reservedQuantity: 5 });
+    expect(await availableShares(db, gamePlayerId, 'TWOS')).toBe(1);
+  });
+
+  it('a bracket take-profit leg cannot sell shares another order holds', async () => {
+    const { db, gamePlayerId } = await seed();
+    const orders = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'LEGS',
+      direction: 'buy',
+      quantity: 10,
+      orderType: 'bracket',
+      timeInForce: 'gtc',
+      limitPrice: 100,
+      takeProfitPrice: 120,
+      stopLossPrice: 90,
+    });
+    const tp = orders.find((o) => o.bracketRole === 'take_profit')!;
+    const provider = new MockStockProvider();
+    provider.setQuote('LEGS', { price: 100 });
+    await evaluateTriggers(db, provider);
+    // The player commits the bracket's shares to a separate limit sell.
+    await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'LEGS',
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 500,
+    });
+
+    provider.setQuote('LEGS', { price: 121 });
+    const outcomes = ownedBy(await evaluateTriggers(db, provider), gamePlayerId);
+
+    expect(outcomes).toContainEqual({
+      kind: 'cancelled',
+      tradeId: tp.id,
+      reason: 'INSUFFICIENT_SHARES_AT_FILL',
+      gamePlayerId,
+    });
+    expect(await getHolding(db, gamePlayerId, 'LEGS')).toMatchObject({ quantity: 10, reservedQuantity: 10 });
+  });
+
+  it('reports an order whose holding is broken, and still fills the others', async () => {
+    const broken = await seed();
+    const fine = await seed();
+    const db = broken.db;
+    await seedHolding(db, broken.gamePlayerId, 'BRKF', 10);
+    await seedHolding(db, fine.gamePlayerId, 'BRKF', 10);
+    const [brokenOrder] = await stopSell(db, broken.gamePlayerId, 'BRKF', 10);
+    await stopSell(db, fine.gamePlayerId, 'BRKF', 10);
+    await db
+      .update(schema.portfolios)
+      .set({ reservedQuantity: 0 })
+      .where(eq(schema.portfolios.gamePlayerId, broken.gamePlayerId));
+    const provider = new MockStockProvider();
+    provider.setQuote('BRKF', { price: 39 });
+
+    const outcomes = await evaluateTriggers(db, provider);
+
+    const failed = ownedBy(outcomes, broken.gamePlayerId);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ kind: 'failed', tradeId: brokenOrder!.id });
+    expect(failed[0]?.kind === 'failed' && failed[0].error).toBeInstanceOf(HoldingInvariantError);
+    expect(ownedBy(outcomes, fine.gamePlayerId).map((o) => o.kind)).toEqual(['filled']);
+    // Not sold, not cancelled, not repaired: left exactly as found.
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, brokenOrder!.id));
+    expect(row?.status).toBe('working');
+    expect(await getCash(db, broken.gamePlayerId)).toBe(10000);
+    expect(await getHolding(db, broken.gamePlayerId, 'BRKF')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
+    await discardCorruptPlayer(db, broken.gamePlayerId);
+  });
+});
+
 describe('expireDayOrders', () => {
+  it('releases the shares of an expired sell', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'EXPS', 10);
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'EXPS',
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'limit',
+      timeInForce: 'day',
+      limitPrice: 110,
+      expiresAt: '2020-01-01T00:00:00.000Z',
+    });
+
+    const result = await expireDayOrders(db);
+
+    expect(result.cancelledIds).toContain(order!.id);
+    expect(result.failures).toEqual([]);
+    expect(await getHolding(db, gamePlayerId, 'EXPS')).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 0,
+      avgCostBasis: 50,
+    });
+  });
+
+  it('reports an order it cannot expire, and still expires the others', async () => {
+    const broken = await seed();
+    const fine = await seed();
+    const db = broken.db;
+    const expiredSell = (gamePlayerId: string) =>
+      placeWorkingOrder(db, {
+        gamePlayerId,
+        symbol: 'EXPB',
+        direction: 'sell',
+        quantity: 10,
+        orderType: 'limit',
+        timeInForce: 'day',
+        limitPrice: 110,
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      });
+    await seedHolding(db, broken.gamePlayerId, 'EXPB', 10);
+    await seedHolding(db, fine.gamePlayerId, 'EXPB', 10);
+    const [brokenOrder] = await expiredSell(broken.gamePlayerId);
+    const [fineOrder] = await expiredSell(fine.gamePlayerId);
+    await db
+      .update(schema.portfolios)
+      .set({ reservedQuantity: 0 })
+      .where(eq(schema.portfolios.gamePlayerId, broken.gamePlayerId));
+
+    const result = await expireDayOrders(db);
+
+    expect(result.cancelledIds).toContain(fineOrder!.id);
+    expect(result.cancelledIds).not.toContain(brokenOrder!.id);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]).toMatchObject({ tradeId: brokenOrder!.id });
+    expect(result.failures[0]?.error).toBeInstanceOf(HoldingInvariantError);
+    await discardCorruptPlayer(db, broken.gamePlayerId);
+  });
+
   it('cancels working rows whose expiresAt is in the past', async () => {
     const { db, gamePlayerId } = await seed();
     const [order] = await placeWorkingOrder(db, {

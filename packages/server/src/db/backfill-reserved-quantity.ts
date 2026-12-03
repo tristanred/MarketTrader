@@ -241,3 +241,15 @@ export async function backfillReservedQuantity(db: Db): Promise<ReservedQuantity
     return { alreadyApplied: false, positions, staleMarksRemoved };
   });
 }
+
+/** Renders a conversion report as the lines printed at boot and by `--migrate-only`. */
+export function describeBackfillReport(report: ReservedQuantityBackfillReport): string[] {
+  if (report.alreadyApplied) return ['reserved-quantity conversion: already applied, nothing to do'];
+  return [
+    `reserved-quantity conversion: rebuilt ${report.positions.length} position(s), removed ${report.staleMarksRemoved} stale marks row(s)`,
+    ...report.positions.map(
+      (p) =>
+        `  ${p.symbol} (game player ${p.gamePlayerId}): ${p.quantity} owned, ${p.reservedQuantity} in open sell orders, avg cost ${p.avgCostBasis}, opened ${p.openedAt}${p.rowExisted ? '' : ', holdings row re-created'}`,
+    ),
+  ];
+}

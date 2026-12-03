@@ -320,3 +320,77 @@ describe('per-game order-type gates', () => {
     expect(res.json<{ code: string }>().code).toBe('BRACKET_ORDERS_DISABLED');
   });
 });
+
+describe('a stop sell on a whole position', () => {
+  let app: FastifyInstance;
+  let token: string;
+  let gameId: string;
+  let stopId: string;
+
+  type Portfolio = {
+    cashBalance: number;
+    totalValue: number;
+    reservedValue: number;
+    holdings: Array<{ symbol: string; quantity: number; reservedQuantity: number; avgCostBasis: number }>;
+  };
+
+  const auth = () => ({ Authorization: `Bearer ${token}` });
+  const portfolio = async () =>
+    (await app.inject({ method: 'GET', url: `/games/${gameId}/portfolio`, headers: auth() })).json<Portfolio>();
+  const trade = (payload: Record<string, unknown>) =>
+    app.inject({ method: 'POST', url: `/games/${gameId}/trades`, headers: auth(), payload });
+
+  beforeAll(async () => {
+    const provider = new MockStockProvider();
+    provider.setQuote('WHOL', { price: 100 });
+    app = await createTestApp(provider);
+    ({ token } = await registerUser(app, 'adv-whole-stop'));
+    gameId = await createGame(app, token);
+    const bought = await trade({ symbol: 'WHOL', direction: 'buy', quantity: 10 });
+    expect(bought.statusCode).toBe(201);
+  });
+
+  afterAll(async () => app.close());
+
+  it('keeps the position listed, at its cost, marked as held by the order', async () => {
+    const res = await trade({
+      symbol: 'WHOL',
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'stop',
+      timeInForce: 'gtc',
+      stopPrice: 80,
+    });
+    expect(res.statusCode).toBe(202);
+    stopId = res.json<{ orders: Array<{ id: string }> }>().orders[0]!.id;
+
+    const p = await portfolio();
+    expect(p.holdings).toEqual([
+      expect.objectContaining({ symbol: 'WHOL', quantity: 10, reservedQuantity: 10, avgCostBasis: 100 }),
+    ]);
+    // Counted once: the shares are in the holding, so nothing is added for the order.
+    expect(p.reservedValue).toBe(0);
+    expect(p.totalValue).toBe(100000);
+  });
+
+  it('refuses to sell the same shares at market', async () => {
+    const res = await trade({ symbol: 'WHOL', direction: 'sell', quantity: 1 });
+    expect(res.statusCode).toBe(422);
+    expect(res.json<{ code: string }>().code).toBe('INSUFFICIENT_SHARES');
+  });
+
+  it('cancelling the stop frees the shares and leaves the cost basis alone', async () => {
+    const res = await app.inject({
+      method: 'DELETE',
+      url: `/games/${gameId}/trades/${stopId}`,
+      headers: auth(),
+    });
+    expect(res.statusCode).toBeLessThan(300);
+
+    const p = await portfolio();
+    expect(p.holdings).toEqual([
+      expect.objectContaining({ symbol: 'WHOL', quantity: 10, reservedQuantity: 0, avgCostBasis: 100 }),
+    ]);
+    expect(p.totalValue).toBe(100000);
+  });
+});

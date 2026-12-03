@@ -45,14 +45,14 @@ async function cashOf(db: Db, gamePlayerId: string): Promise<number> {
   return Number(p?.c ?? 0);
 }
 
-async function qtyOf(db: Db, gamePlayerId: string, symbol: string): Promise<number> {
+async function holdingOf(db: Db, gamePlayerId: string, symbol: string) {
   const [h] = await db
-    .select({ q: schema.portfolios.quantity })
+    .select({ quantity: schema.portfolios.quantity, reserved: schema.portfolios.reservedQuantity })
     .from(schema.portfolios)
     .where(
       and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, symbol)),
     );
-  return h?.q ?? 0;
+  return h;
 }
 
 /**
@@ -112,7 +112,7 @@ describe('cancelPendingTrade racing another cancel', () => {
       quantity: 10,
       reservedPrice: 100,
     });
-    expect(await qtyOf(db, gamePlayerId, 'MSFT')).toBe(0);
+    expect(await holdingOf(db, gamePlayerId, 'MSFT')).toEqual({ quantity: 10, reserved: 10 });
 
     commitBeforeNextTransaction(db, async () => {
       await cancelPendingTrade(db, gamePlayerId, pending.id);
@@ -122,6 +122,8 @@ describe('cancelPendingTrade racing another cancel', () => {
       PendingTradeNotFoundError,
     );
 
-    expect(await qtyOf(db, gamePlayerId, 'MSFT')).toBe(10);
+    // Released once: a second release would trip the holding's own guard, and
+    // the shares themselves never moved.
+    expect(await holdingOf(db, gamePlayerId, 'MSFT')).toEqual({ quantity: 10, reserved: 0 });
   });
 });

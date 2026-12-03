@@ -15,7 +15,13 @@ import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { holdsOwnReservation } from './order-reservation.js';
+import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
+import {
+  availableShares as availableSharesOf,
+  HoldingInvariantError,
+  releaseShares,
+  reserveShares,
+} from './holdings.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -95,26 +101,11 @@ export async function availableCash(db: Db, gamePlayerId: string): Promise<numbe
 }
 
 /**
- * Returns the shares currently available to sell for `(gamePlayerId, symbol)`.
- *
- * Because both pending and working sells *physically* decrement the portfolio
- * row at placement time (see `placeWorkingOrder` and `reservePendingTrade`),
- * `portfolios.quantity` is already net of reservations. So available =
- * `portfolios.quantity`. Returned for callers that want a single source of
- * truth without re-reading the portfolio table directly.
+ * Returns the shares currently available to sell for `(gamePlayerId, symbol)`:
+ * those owned minus those already committed to open sell orders.
  */
-export async function availableShares(
-  db: Db,
-  gamePlayerId: string,
-  symbol: string,
-): Promise<number> {
-  const { portfolios } = schema;
-  const [holding] = await db
-    .select({ quantity: portfolios.quantity })
-    .from(portfolios)
-    .where(and(eq(portfolios.gamePlayerId, gamePlayerId), eq(portfolios.symbol, symbol)))
-    .limit(1);
-  return holding?.quantity ?? 0;
+export function availableShares(db: Db, gamePlayerId: string, symbol: string): Promise<number> {
+  return availableSharesOf(db, { gamePlayerId, symbol });
 }
 
 /**
@@ -221,7 +212,7 @@ export async function placeWorkingOrder(
 ): Promise<WorkingOrder[]> {
   validateWorkingOrderShape(input);
 
-  const { gamePlayers, portfolios, trades } = schema;
+  const { gamePlayers, trades } = schema;
   const {
     gamePlayerId,
     symbol,
@@ -288,9 +279,9 @@ export async function placeWorkingOrder(
       await deductCashReservation(tx, reservedCash ?? 0, 'Insufficient cash to reserve order');
     }
 
-    // For non-bracket sells, decrement portfolio quantity.
+    // For non-bracket sells, commit the shares on the holding.
     if (direction === 'sell' && orderType !== 'bracket') {
-      await decrementHolding(tx, 'Insufficient shares to reserve order');
+      await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares to reserve order');
     }
 
     if (orderType === 'bracket') {
@@ -317,7 +308,8 @@ export async function placeWorkingOrder(
           takeProfitPrice: takeProfitPrice ?? null,
           stopLossPrice: stopLossPrice ?? null,
           expiresAt: expiresAt ?? null,
-          // Reservation on the parent: cash for a buy entry, none for a sell entry.
+          // Cash reservation on the parent: a buy entry's cost. A sell entry
+          // reserves shares instead, on the holding.
           reservedPrice: limitPrice ?? input.referencePrice ?? null,
           reservedCash:
             direction === 'buy'
@@ -327,7 +319,7 @@ export async function placeWorkingOrder(
         .returning();
       if (!parent) throw new Error('Failed to insert bracket parent');
 
-      // Deduct cash for buy-entry / decrement portfolio for sell-entry
+      // Deduct cash for buy-entry / reserve shares for sell-entry
       // (same operations as the non-bracket branches, on the parent's reservation).
       if (direction === 'buy') {
         await deductCashReservation(
@@ -336,7 +328,7 @@ export async function placeWorkingOrder(
           'Insufficient cash for bracket entry',
         );
       } else {
-        await decrementHolding(tx, 'Insufficient shares for bracket entry');
+        await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares for bracket entry');
       }
 
       // Children: opposite direction. They become eligible only after parent fills.
@@ -424,32 +416,6 @@ export async function placeWorkingOrder(
         throw new TradeError('INSUFFICIENT_FUNDS', errMsg);
       }
     }
-
-    /**
-     * Removes `quantity` shares from the holding inside the txn (deleting the
-     * row at zero), throwing `INSUFFICIENT_SHARES` (with `errMsg`) if the
-     * player holds fewer than `quantity`. Guarded and relative for the same
-     * reason as {@link deductCashReservation}.
-     */
-    async function decrementHolding(txn: typeof tx, errMsg: string): Promise<void> {
-      const [remaining] = await txn
-        .update(portfolios)
-        .set({ quantity: sql`${portfolios.quantity} - ${quantity}` })
-        .where(
-          and(
-            eq(portfolios.gamePlayerId, gamePlayerId),
-            eq(portfolios.symbol, symbol),
-            gte(portfolios.quantity, quantity),
-          ),
-        )
-        .returning({ id: portfolios.id, quantity: portfolios.quantity });
-      if (!remaining) {
-        throw new TradeError('INSUFFICIENT_SHARES', errMsg);
-      }
-      if (remaining.quantity === 0) {
-        await txn.delete(portfolios).where(eq(portfolios.id, remaining.id));
-      }
-    }
   });
 }
 
@@ -463,11 +429,12 @@ export class WorkingOrderNotFoundError extends Error {
 
 /**
  * Cancels a working order and reverses its reservation: refunds cash for a
- * buy or restores share count for a sell. If the order is a bracket parent
+ * buy or releases the reserved shares of a sell. If the order is a bracket parent
  * that hasn't filled, the two children are cancelled in the same transaction.
  * Cancelling a bracket child leaves the sibling and parent untouched.
  *
  * @throws {WorkingOrderNotFoundError} if no matching working row exists.
+ * @throws {HoldingInvariantError} if a sell's shares are not reserved on its holding.
  */
 export async function cancelWorkingOrder(
   db: Db,
@@ -475,7 +442,7 @@ export async function cancelWorkingOrder(
   tradeId: string,
   reason = 'USER_CANCELLED',
 ): Promise<{ cancelledIds: string[] }> {
-  const { gamePlayers, portfolios, trades } = schema;
+  const { gamePlayers, trades } = schema;
   const cancelledIds: string[] = [];
 
   await db.transaction(async (tx) => {
@@ -528,7 +495,7 @@ export async function cancelWorkingOrder(
   return { cancelledIds };
 
   /**
-   * Refunds cash (buy) or restores shares (sell) for a working row.
+   * Refunds cash (buy) or releases reserved shares (sell) for a working row.
    * No-op for bracket take-profit/stop-loss children: only the entry ever
    * reserves, so a child has nothing of its own to give back.
    */
@@ -537,10 +504,10 @@ export async function cancelWorkingOrder(
     row: TradeRow,
   ): Promise<void> {
     // Bracket children rest without a reservation of their own — placement
-    // neither deducts cash nor decrements the holding for them (see the
-    // insert block in `placeWorkingOrder`), and `fillOpenOrder` takes their
-    // shares at fill from the same predicate. Gating on the *parent's* status
-    // instead would credit shares/cash the row never took.
+    // neither deducts cash nor reserves shares for them (see the insert block
+    // in `placeWorkingOrder`), and `fillOpenOrder` takes their shares at fill
+    // from the same predicate. Gating on the *parent's* status instead would
+    // release shares/cash the row never took.
     if (!holdsOwnReservation(row)) return;
 
     if (row.direction === 'buy' && row.reservedCash != null) {
@@ -550,28 +517,15 @@ export async function cancelWorkingOrder(
         .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
         .where(eq(gamePlayers.id, row.gamePlayerId));
     } else if (row.direction === 'sell') {
-      const restored = await tx
-        .update(portfolios)
-        .set({ quantity: sql`${portfolios.quantity} + ${row.quantity}` })
-        .where(
-          and(
-            eq(portfolios.gamePlayerId, row.gamePlayerId),
-            eq(portfolios.symbol, row.symbol),
-          ),
-        )
-        .returning({ id: portfolios.id });
-      if (restored.length === 0) {
-        // No row to increment because the reservation took the holding to zero
-        // and `decrementHolding` deleted it. Recreate the lot.
-        await tx.insert(portfolios).values({
-          gamePlayerId: row.gamePlayerId,
-          symbol: row.symbol,
-          quantity: row.quantity,
-          // The reservedPrice carries the order's price hint; for stops we
-          // use stopPrice, for limits we use limitPrice — whichever was
-          // captured at placement. Fall back to 0 if neither.
-          avgCostBasis: Number(row.reservedPrice ?? row.limitPrice ?? row.stopPrice ?? 0),
-        });
+      try {
+        await releaseShares(tx, { gamePlayerId: row.gamePlayerId, symbol: row.symbol }, row.quantity);
+      } catch (err) {
+        // A fill that committed first has already sold these shares; that is
+        // the ordinary lost race, not a broken holding.
+        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
+          throw new WorkingOrderNotFoundError();
+        }
+        throw err;
       }
     }
   }
@@ -607,7 +561,9 @@ function isTriggered(row: TradeRow, quote: number): boolean {
 export type EvaluateOutcome =
   | { kind: 'filled'; trade: Trade; row: TradeRow; result: ExecuteTradeResult }
   | { kind: 'cancelled'; tradeId: string; reason: string; gamePlayerId: string }
-  | { kind: 'triggered'; tradeId: string; gamePlayerId: string; triggerPrice: number };
+  | { kind: 'triggered'; tradeId: string; gamePlayerId: string; triggerPrice: number }
+  /** The fill threw something unexpected; the order is still working and will be retried. */
+  | { kind: 'failed'; tradeId: string; gamePlayerId: string; error: unknown };
 
 /**
  * Walks every eligible `working` row in active games, fetches a fresh quote
@@ -622,6 +578,10 @@ export type EvaluateOutcome =
  *
  * Concurrency: every state-changing UPDATE is guarded by `status='working'`
  * so a user cancel that beats the worker silently wins.
+ *
+ * One order never blocks another: an unexpected error (a
+ * {@link HoldingInvariantError} included) becomes a `failed` outcome for the
+ * caller to report, and the loop moves on.
  */
 export async function evaluateTriggers(
   db: Db,
@@ -749,37 +709,36 @@ export async function evaluateTriggers(
       // Bracket parent fill activates children — they are already `working`,
       // so no state change is needed. The next tick will pick them up.
     } catch (err) {
-      if (err instanceof TradeError) {
-        if (
-          err.code === 'INSUFFICIENT_FUNDS' ||
-          err.code === 'INSUFFICIENT_SHARES' ||
-          err.code === 'INSUFFICIENT_FUNDS_AT_FILL'
-        ) {
-          // Cancel this row with reservation refund.
-          const reason =
-            err.code === 'INSUFFICIENT_SHARES'
-              ? 'INSUFFICIENT_SHARES_AT_FILL'
-              : 'INSUFFICIENT_FUNDS_AT_FILL';
-          try {
-            await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason);
-            outcomes.push({
-              kind: 'cancelled',
-              tradeId: row.id,
-              reason,
-              gamePlayerId: row.gamePlayerId,
-            });
-          } catch {
-            // Already cancelled by a concurrent request — ignore.
-          }
-        } else if (err.code === 'ORDER_NOT_WORKING') {
-          // Concurrent user cancel won the race — silent skip.
-          continue;
-        } else {
-          // Unrecognized — re-throw so the worker logs it.
-          throw err;
-        }
-      } else {
-        throw err;
+      const failed = (error: unknown): EvaluateOutcome => ({
+        kind: 'failed',
+        tradeId: row.id,
+        gamePlayerId: row.gamePlayerId,
+        error,
+      });
+      if (!(err instanceof TradeError)) {
+        outcomes.push(failed(err));
+        continue;
+      }
+      // Concurrent user cancel won the race — silent skip.
+      if (err.code === 'ORDER_NOT_WORKING') continue;
+      if (
+        err.code !== 'INSUFFICIENT_FUNDS' &&
+        err.code !== 'INSUFFICIENT_SHARES' &&
+        err.code !== 'INSUFFICIENT_FUNDS_AT_FILL'
+      ) {
+        outcomes.push(failed(err));
+        continue;
+      }
+
+      // The order can no longer fill: cancel it and release its reservation.
+      const reason =
+        err.code === 'INSUFFICIENT_SHARES' ? 'INSUFFICIENT_SHARES_AT_FILL' : 'INSUFFICIENT_FUNDS_AT_FILL';
+      try {
+        await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason);
+        outcomes.push({ kind: 'cancelled', tradeId: row.id, reason, gamePlayerId: row.gamePlayerId });
+      } catch (cancelErr) {
+        // Not found: already cancelled by a concurrent request.
+        if (!(cancelErr instanceof WorkingOrderNotFoundError)) outcomes.push(failed(cancelErr));
       }
     }
   }
@@ -790,11 +749,13 @@ export async function evaluateTriggers(
 /**
  * Marks every `working` or `pending` order whose `expiresAt` is in the past
  * as cancelled, releasing reservations. Called at the top of each worker tick.
+ * An order that cannot be cancelled is returned in `failures` and does not stop
+ * the others from expiring.
  */
 export async function expireDayOrders(
   db: Db,
   now = new Date().toISOString(),
-): Promise<{ cancelledIds: string[] }> {
+): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
   const { trades } = schema;
   const expired = await db
     .select()
@@ -808,16 +769,17 @@ export async function expireDayOrders(
     );
 
   const cancelledIds: string[] = [];
+  const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of expired) {
     try {
       const result = await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'TIF_EXPIRED');
       cancelledIds.push(...result.cancelledIds);
     } catch (err) {
       if (err instanceof WorkingOrderNotFoundError) continue;
-      throw err;
+      failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelledIds };
+  return { cancelledIds, failures };
 }
 
 /**

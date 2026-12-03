@@ -41,11 +41,15 @@ export async function runPendingOrdersTick(deps: {
   const { gamePlayers } = schema;
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.
-  let expired: { cancelledIds: string[] } = { cancelledIds: [] };
+  let expired: Awaited<ReturnType<typeof expireDayOrders>> = { cancelledIds: [], failures: [] };
   try {
     expired = await expireDayOrders(db);
-  } catch {
-    // Swallow — a failed expiry must not block settlement.
+  } catch (err) {
+    // A failed expiry must not block settlement.
+    logger?.error({ err }, 'expiring day orders failed');
+  }
+  for (const f of expired.failures) {
+    logger?.error({ err: f.error, tradeId: f.tradeId }, 'expired order could not be cancelled; left open');
   }
 
   let state: MarketState | null = null;
@@ -61,11 +65,16 @@ export async function runPendingOrdersTick(deps: {
   const settleOutcomes = marketOpen ? await settlePendingTrades(db, provider) : [];
   const triggerOutcomes = marketOpen ? await evaluateTriggers(db, provider) : [];
 
-  // Before the early return below: an order that cannot settle must be
-  // reported even when nothing is listening for broadcasts.
+  // Before the early return below: an order that cannot settle or fill must
+  // be reported even when nothing is listening for broadcasts.
   for (const o of settleOutcomes) {
     if (o.kind === 'failed') {
       logger?.error({ err: o.error, tradeId: o.pendingId }, 'pending order failed to settle; left pending');
+    }
+  }
+  for (const o of triggerOutcomes) {
+    if (o.kind === 'failed') {
+      logger?.error({ err: o.error, tradeId: o.tradeId }, 'working order failed to fill; left working');
     }
   }
 
@@ -142,6 +151,7 @@ export async function runPendingOrdersTick(deps: {
 
   // Broadcasts: trigger evaluator outcomes (limit/stop fills, OCO cancels, stop_limit triggers).
   for (const o of triggerOutcomes) {
+    if (o.kind === 'failed') continue;
     // `o.kind` is already the settlement outcome taxonomy (filled / cancelled /
     // triggered), so the metric tracks it directly rather than inventing one.
     meters.pendingOrdersSettled.add(1, { outcome: o.kind });

@@ -6,8 +6,15 @@ import type { TradeDirection, Trade } from '@markettrader/shared';
 import { TradeError } from '../providers/index.js';
 import { meters, tracer } from '../observability/telemetry.js';
 import { applyTradeStats, applyPositionCloseStats } from './game-player-stats.js';
-import { onPositionOpened } from './position-high-water.js';
-import { holdsOwnReservation } from './order-reservation.js';
+import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
+import {
+  addShares,
+  availableShares,
+  HoldingInvariantError,
+  sellAvailableShares,
+  sellReservedShares,
+  type SoldShares,
+} from './holdings.js';
 
 /**
  * Validates that a buy order can be filled given the player's current cash.
@@ -79,8 +86,9 @@ export interface OpenOrderFill {
   /** Cash a buy took out of the balance at placement; released into the fill. */
   reservedCash: number;
   /**
-   * Whether the order took its shares at placement ({@link holdsOwnReservation}).
-   * False for a bracket take-profit/stop-loss leg, which must take them now.
+   * Whether a sell committed its shares at placement ({@link holdsOwnReservation}),
+   * so the fill sells reserved shares. False for a bracket take-profit/stop-loss
+   * leg, which reserved nothing and sells from what is available now.
    */
   sharesReserved: boolean;
 }
@@ -133,7 +141,8 @@ export interface ExecuteTradeResult {
  * row with a recalculated average cost basis, and inserts a trade record.
  *
  * For a **sell**: credits `quantity × price` to cash, reduces the holding
- * (deleting the row when quantity reaches zero), and inserts a trade record.
+ * (closing the position when no shares are left), and inserts a trade record.
+ * Every share write goes through `services/holdings.ts`.
  *
  * All mutations run inside a single SQLite transaction so that a failure
  * at any step leaves the database unchanged.
@@ -141,6 +150,7 @@ export interface ExecuteTradeResult {
  * @throws {Error} if the `gamePlayerId` does not exist.
  * @throws {TradeError} if the order fails validation (see {@link validateBuy} /
  *   {@link validateSell}).
+ * @throws {HoldingInvariantError} if an open sell's shares are not reserved on its holding.
  */
 export async function executeTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTradeResult> {
   const startedAt = Date.now();
@@ -209,8 +219,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
   const { gamePlayers, portfolios, trades } = schema;
   const isResting = openOrder != null;
   const reservedCash = openOrder?.reservedCash ?? 0;
-  // Whether this sell's shares were physically decremented at placement.
-  const sharesReserved = openOrder?.sharesReserved ?? false;
+  const position = { gamePlayerId, symbol };
   const executedAt = params.executedAt ?? new Date().toISOString();
 
   const cost = quantity * price;
@@ -232,59 +241,23 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
 
     const cashBalance = Number(player.cashBalance);
 
-    const readHolding = () =>
-      tx
-        .select({
-          id: portfolios.id,
-          quantity: portfolios.quantity,
-          avgCostBasis: portfolios.avgCostBasis,
-          openedAt: portfolios.openedAt,
-        })
-        .from(portfolios)
-        .where(and(eq(portfolios.gamePlayerId, gamePlayerId), eq(portfolios.symbol, symbol)))
-        .limit(1);
-
-    // A buy reads its holding after the cash write instead (see below), so it
-    // needs nothing here.
-    const [holding] = direction === 'sell' ? await readHolding() : [];
-
-    // Validation differs for resting orders: cash/shares were already reserved
-    // at placement, so we validate against (current cash + reservation) for
-    // buys and skip the share check for sells (shares were decremented then).
+    // These checks only produce the precise error; the guarded writes below
+    // are what actually hold under concurrency. A resting buy is checked
+    // against its balance plus the cash it reserved; a sell that reserved its
+    // shares at placement has nothing left to check but the quantity.
     if (direction === 'buy') {
-      if (isResting) {
-        validateBuy(cashBalance + reservedCash, price, quantity);
-      } else {
-        validateBuy(cashBalance, price, quantity);
-      }
-    } else if (!sharesReserved) {
-      // Shares weren't pre-decremented (immediate sell or bracket child) — they
-      // must exist now, so validate against the live holding.
-      validateSell(holding?.quantity ?? 0, quantity);
+      validateBuy(cashBalance + reservedCash, price, quantity);
+    } else if (!openOrder?.sharesReserved) {
+      validateSell(await availableShares(tx, position), quantity);
     } else if (!Number.isInteger(quantity) || quantity < 1) {
       throw new TradeError('INVALID_QUANTITY', 'Quantity must be a positive integer');
     }
-
-    // Derive close metrics for non-resting sells from the pre-update holding.
-    // Resting sells already mutated the row at placement, so cost basis isn't
-    // available here — return zeros and let the caller skip downstream wiring.
-    const sellAvgCost = Number(holding?.avgCostBasis ?? 0);
-    const realizedPnl =
-      direction === 'sell' && !isResting ? (price - sellAvgCost) * quantity : 0;
-    const realizedPnlPct =
-      direction === 'sell' && !isResting && sellAvgCost > 0 ? price / sellAvgCost - 1 : 0;
-    const openedAtForHold =
-      direction === 'sell' && !isResting ? holding?.openedAt ?? null : null;
-    const holdDurationMs = openedAtForHold
-      ? new Date(executedAt).getTime() - new Date(openedAtForHold).getTime()
-      : 0;
-    let fullyClosed = false;
 
     if (direction === 'buy') {
       // A resting buy's reservation is already out of cashBalance, so only the
       // shortfall above it has to come from the live balance — and it may be
       // negative, which just refunds the unused part of the reservation.
-      const fromBalance = cost - (isResting ? reservedCash : 0);
+      const fromBalance = cost - reservedCash;
       const deducted = await tx
         .update(gamePlayers)
         .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${fromBalance}` })
@@ -300,68 +273,36 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
         .where(eq(gamePlayers.id, gamePlayerId));
     }
 
+    let sold: SoldShares | null = null;
     if (direction === 'buy') {
-      const [current] = await readHolding();
-      if (current) {
-        // Add-on buy: do not touch openedAt — position is the same one.
-        //
-        // Both columns are written from the row's own current values rather
-        // than from `current`, which is only used to decide add-on vs new
-        // position. An absolute write would be a lost update on PostgreSQL
-        // READ COMMITTED: the sell paths (decrementHolding, releaseReservation,
-        // and the pending reserve/cancel pair) touch `portfolios` WITHOUT
-        // touching `gamePlayers`, so the cash-row lock taken above does not
-        // serialize them, and a concurrent resting sell committed inside this
-        // transaction would be clobbered — minting the shares it removed.
-        const [updated] = await tx
-          .update(portfolios)
-          .set({
-            quantity: sql`${portfolios.quantity} + ${quantity}`,
-            avgCostBasis: sql`(${portfolios.quantity} * ${portfolios.avgCostBasis} + ${quantity * price}) / (${portfolios.quantity} + ${quantity})`,
-          })
-          .where(eq(portfolios.id, current.id))
-          .returning({ id: portfolios.id });
-        if (!updated) {
-          // The position was closed and its row deleted while we were here.
-          throw new TradeError('INVALID_ORDER', 'Position changed during execution; retry the trade');
+      await addShares(tx, position, quantity, price, executedAt);
+    } else if (openOrder?.sharesReserved) {
+      try {
+        sold = await sellReservedShares(tx, position, quantity);
+      } catch (err) {
+        // A cancel that committed first has already released these shares; that
+        // is the ordinary lost race, not a broken holding.
+        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, openOrder.tradeId))) {
+          throw new TradeError(
+            'ORDER_NOT_WORKING',
+            'Order is no longer in a fillable state (likely cancelled).',
+          );
         }
-      } else {
-        // Brand-new position — stamp openedAt so hold-duration metrics work.
-        // A concurrent buy that got here first loses on unique(gamePlayerId,
-        // symbol) and rolls back, rather than creating a second row.
-        await tx.insert(portfolios).values({ gamePlayerId, symbol, quantity, avgCostBasis: price, openedAt: executedAt });
-        await onPositionOpened(tx as unknown as Db, {
-          gamePlayerId,
-          symbol,
-          openedAt: executedAt,
-          currentPrice: price,
-          quantity,
-          avgCostBasis: price,
-        });
+        throw err;
       }
-    } else if (!sharesReserved) {
-      // Shares weren't pre-decremented (immediate sell or bracket child), so
-      // take them now — guarded, so an order that raced this one to the same
-      // shares fails instead of driving the holding negative.
-      const [remaining] = await tx
-        .update(portfolios)
-        .set({ quantity: sql`${portfolios.quantity} - ${quantity}` })
-        .where(
-          and(
-            eq(portfolios.gamePlayerId, gamePlayerId),
-            eq(portfolios.symbol, symbol),
-            gte(portfolios.quantity, quantity),
-          ),
-        )
-        .returning({ id: portfolios.id, quantity: portfolios.quantity });
-      if (!remaining) {
-        throw new TradeError('INSUFFICIENT_SHARES', 'Insufficient shares for this sale');
-      }
-      if (remaining.quantity === 0) {
-        await tx.delete(portfolios).where(eq(portfolios.id, remaining.id));
-      }
-      fullyClosed = !isResting && remaining.quantity === 0;
+    } else {
+      sold = await sellAvailableShares(tx, position, quantity);
     }
+
+    // Close metrics come from the row the sell itself updated. They are still
+    // reported only for immediate sells; resting fills return zeros.
+    const closing = sold != null && !isResting ? sold : null;
+    const realizedPnl = closing ? (price - closing.avgCostBasis) * quantity : 0;
+    const realizedPnlPct = closing && closing.avgCostBasis > 0 ? price / closing.avgCostBasis - 1 : 0;
+    const holdDurationMs = closing?.openedAt
+      ? new Date(executedAt).getTime() - new Date(closing.openedAt).getTime()
+      : 0;
+    const fullyClosed = closing != null && closing.remainingQuantity === 0;
 
     // Stats writers must run inside the same tx as the trade write. Trade-level
     // stats fire for every executed trade (resting sells included — they're

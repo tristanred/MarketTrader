@@ -1,7 +1,6 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
-import { holdsOwnReservationFilter } from './order-reservation.js';
 
 /** A single player's position on the leaderboard for a given game. */
 export interface LeaderboardEntry {
@@ -11,7 +10,7 @@ export interface LeaderboardEntry {
   gamePlayerId: string;
   username: string;
   cashBalance: number;
-  /** Cash + market value of holdings + cash and shares moved into open orders. */
+  /** Cash + market value of every share owned + cash set aside by open buy orders. */
   totalValue: number;
 }
 
@@ -81,46 +80,35 @@ export async function computeLeaderboard(db: Db, gameId: string): Promise<Leader
     }
   }
 
-  // Open orders hold assets aside: buys deduct cashBalance into reservedCash;
-  // sells remove shares from portfolios. This applies to both `pending`
-  // (market-on-open) and `working` (resting limit/stop) orders. Add them back
-  // so a queued order doesn't masquerade as a loss / rank drop.
+  // An open buy (`pending` market-on-open or `working` limit/stop) took its
+  // cash out of cashBalance into reservedCash at placement. Add it back so a
+  // queued order doesn't masquerade as a loss / rank drop.
   //
-  // Bracket take-profit/stop-loss legs are the exception: they set nothing
-  // aside, so their shares are already in the holdings sum above (or not
-  // bought yet). Adding them back counted a bracketed position once per leg.
+  // Open sells need nothing here, ever: their shares never leave the holding
+  // (`portfolios.reservedQuantity` only marks them as committed), so the
+  // holdings sum above already counts them once. Adding them back double-counts.
   //
   // Scope to this game's players: without it the query pulled every open order
   // platform-wide on each call (this runs on every snapshot tick) and then
   // discarded non-members below. playerMap already holds the game's players.
-  const reservationRows = await db
+  const openBuys = await db
     .select({
       gpId: schema.trades.gamePlayerId,
-      direction: schema.trades.direction,
-      quantity: schema.trades.quantity,
       reservedCash: schema.trades.reservedCash,
-      symbol: schema.trades.symbol,
-      cachedPrice: schema.stockPriceCache.price,
     })
     .from(schema.trades)
-    .leftJoin(schema.stockPriceCache, eq(schema.stockPriceCache.symbol, schema.trades.symbol))
     .where(
       and(
         inArray(schema.trades.status, ['pending', 'working']),
+        eq(schema.trades.direction, 'buy'),
         inArray(schema.trades.gamePlayerId, [...playerMap.keys()]),
-        holdsOwnReservationFilter(),
       ),
     );
 
-  for (const row of reservationRows) {
+  for (const row of openBuys) {
     const player = playerMap.get(row.gpId);
     if (!player) continue;
-    if (row.direction === 'buy') {
-      player.portfolioValue += Number(row.reservedCash ?? 0);
-    } else {
-      const price = row.cachedPrice != null ? Number(row.cachedPrice) : null;
-      if (price != null) player.portfolioValue += row.quantity * price;
-    }
+    player.portfolioValue += Number(row.reservedCash ?? 0);
   }
 
   const entries = [...playerMap.values()].map(p => ({

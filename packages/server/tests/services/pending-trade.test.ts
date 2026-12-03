@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
+import { expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   reservePendingTrade,
@@ -10,7 +11,16 @@ import {
   PendingTradeNotFoundError,
 } from '../../src/services/pending-trade.js';
 import { TradeError } from '../../src/providers/index.js';
+import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { schema } from '../../src/db/index.js';
+
+type TestDb = Awaited<ReturnType<typeof createTestDb>>;
+
+let seeded: { db: TestDb; gamePlayerIds: string[] } | null = null;
+afterEach(async () => {
+  if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+  seeded = null;
+});
 
 async function seed() {
   const db = await createTestDb();
@@ -36,7 +46,13 @@ async function seed() {
     .values({ gameId: game.id, userId: user.id, cashBalance: 10000 })
     .returning({ id: schema.gamePlayers.id });
   if (!gp) throw new Error('seed gp');
+  seeded = { db, gamePlayerIds: [...(seeded?.gamePlayerIds ?? []), gp.id] };
   return { db, gamePlayerId: gp.id };
+}
+
+async function holdingOf(db: TestDb, gamePlayerId: string) {
+  const [row] = await db.select().from(schema.portfolios).where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
+  return row;
 }
 
 describe('reservePendingTrade — buy', () => {
@@ -77,7 +93,7 @@ describe('reservePendingTrade — buy', () => {
 });
 
 describe('reservePendingTrade — sell', () => {
-  it('decrements portfolio quantity and reserves no cash', async () => {
+  it('reserves the shares on the holding and reserves no cash', async () => {
     const { db, gamePlayerId } = await seed();
     await db.insert(schema.portfolios).values({
       gamePlayerId,
@@ -93,11 +109,29 @@ describe('reservePendingTrade — sell', () => {
       reservedPrice: 110,
     });
     expect(pending.reservedCash).toBeNull();
-    const [holding] = await db
-      .select({ qty: schema.portfolios.quantity })
-      .from(schema.portfolios)
-      .where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
-    expect(holding?.qty).toBe(6);
+    expect(await holdingOf(db, gamePlayerId)).toMatchObject({ quantity: 10, reservedQuantity: 4, avgCostBasis: 90 });
+  });
+
+  it('keeps the holding when the sell queues every share', async () => {
+    const { db, gamePlayerId } = await seed();
+    await db.insert(schema.portfolios).values({ gamePlayerId, symbol: 'AAPL', quantity: 10, avgCostBasis: 90 });
+    await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol: 'AAPL',
+      direction: 'sell',
+      quantity: 10,
+      reservedPrice: 110,
+    });
+    expect(await holdingOf(db, gamePlayerId)).toMatchObject({ quantity: 10, reservedQuantity: 10, avgCostBasis: 90 });
+  });
+
+  it('rejects shares another queued sell already holds', async () => {
+    const { db, gamePlayerId } = await seed();
+    await db.insert(schema.portfolios).values({ gamePlayerId, symbol: 'AAPL', quantity: 10, avgCostBasis: 90 });
+    const queue = (quantity: number) =>
+      reservePendingTrade(db, { gamePlayerId, symbol: 'AAPL', direction: 'sell', quantity, reservedPrice: 110 });
+    await queue(7);
+    await expect(queue(4)).rejects.toMatchObject({ code: 'INSUFFICIENT_SHARES' });
   });
 
   it('rejects when shares not owned', async () => {
@@ -135,7 +169,7 @@ describe('cancelPendingTrade', () => {
     expect(row?.cancelledAt).not.toBeNull();
   });
 
-  it('restores share count on a sell cancel', async () => {
+  it('releases the reserved shares on a sell cancel', async () => {
     const { db, gamePlayerId } = await seed();
     await db.insert(schema.portfolios).values({
       gamePlayerId,
@@ -151,11 +185,30 @@ describe('cancelPendingTrade', () => {
       reservedPrice: 110,
     });
     await cancelPendingTrade(db, gamePlayerId, pending.id);
-    const [holding] = await db
-      .select({ qty: schema.portfolios.quantity })
-      .from(schema.portfolios)
-      .where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
-    expect(holding?.qty).toBe(10);
+    expect(await holdingOf(db, gamePlayerId)).toMatchObject({ quantity: 10, reservedQuantity: 0, avgCostBasis: 90 });
+  });
+
+  it('cancelling a queued sell of a whole position keeps its cost basis and open date', async () => {
+    const { db, gamePlayerId } = await seed();
+    const openedAt = '2026-11-01T14:30:00.000Z';
+    await db.insert(schema.portfolios).values({ gamePlayerId, symbol: 'AAPL', quantity: 10, avgCostBasis: 90, openedAt });
+    const pending = await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol: 'AAPL',
+      direction: 'sell',
+      quantity: 10,
+      reservedPrice: 110,
+    });
+
+    await cancelPendingTrade(db, gamePlayerId, pending.id);
+
+    // The old model re-created the row at the order's reference price (110).
+    expect(await holdingOf(db, gamePlayerId)).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 0,
+      avgCostBasis: 90,
+      openedAt,
+    });
   });
 
   it('throws PendingTradeNotFoundError for unknown id', async () => {
@@ -315,7 +368,7 @@ describe('settlePendingTrades', () => {
     expect(fineRow?.status).toBe('executed');
   });
 
-  it('credits cash on a pending sell settle', async () => {
+  it('a pending sell settle credits cash and takes the shares out of the holding', async () => {
     const { db, gamePlayerId } = env;
     await db.insert(schema.portfolios).values({
       gamePlayerId,
@@ -340,6 +393,56 @@ describe('settlePendingTrades', () => {
       .from(schema.gamePlayers)
       .where(eq(schema.gamePlayers.id, gamePlayerId));
     expect(Number(player?.cash)).toBe(10000 + 4 * 120);
+    expect(await holdingOf(db, gamePlayerId)).toMatchObject({ quantity: 6, reservedQuantity: 0, avgCostBasis: 90 });
+  });
+
+  it('a pending sell of the whole position closes it when it settles', async () => {
+    const { db, gamePlayerId } = env;
+    await db.insert(schema.portfolios).values({ gamePlayerId, symbol: 'SETE', quantity: 10, avgCostBasis: 90 });
+    await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol: 'SETE',
+      direction: 'sell',
+      quantity: 10,
+      reservedPrice: 110,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('SETE', { price: 120 });
+
+    await settlePendingTrades(db, provider);
+
+    expect(await holdingOf(db, gamePlayerId)).toBeUndefined();
+  });
+
+  it('reports a sell whose holding is broken, and still settles the others', async () => {
+    const broken = env;
+    const fine = await seed();
+    const { db } = broken;
+    const queue = (gamePlayerId: string) =>
+      reservePendingTrade(db, { gamePlayerId, symbol: 'SETF', direction: 'sell', quantity: 10, reservedPrice: 110 });
+    await db.insert(schema.portfolios).values([
+      { gamePlayerId: broken.gamePlayerId, symbol: 'SETF', quantity: 10, avgCostBasis: 90 },
+      { gamePlayerId: fine.gamePlayerId, symbol: 'SETF', quantity: 10, avgCostBasis: 90 },
+    ]);
+    const brokenOrder = await queue(broken.gamePlayerId);
+    const fineOrder = await queue(fine.gamePlayerId);
+    await db
+      .update(schema.portfolios)
+      .set({ reservedQuantity: 0 })
+      .where(eq(schema.portfolios.gamePlayerId, broken.gamePlayerId));
+    const provider = new MockStockProvider();
+    provider.setQuote('SETF', { price: 120 });
+
+    const outcomes = await settlePendingTrades(db, provider);
+
+    const failed = outcomes.find((o) => o.kind === 'failed' && o.pendingId === brokenOrder.id);
+    expect(failed?.kind === 'failed' && failed.error).toBeInstanceOf(HoldingInvariantError);
+    expect(outcomes.some((o) => o.kind === 'executed' && o.trade.id === fineOrder.id)).toBe(true);
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, brokenOrder.id));
+    expect(row?.status).toBe('pending');
+    // Clean up: the shared database must not keep an order that can never settle.
+    await db.delete(schema.trades).where(eq(schema.trades.id, brokenOrder.id));
+    if (seeded) seeded.gamePlayerIds = seeded.gamePlayerIds.filter((id) => id !== broken.gamePlayerId);
   });
 });
 

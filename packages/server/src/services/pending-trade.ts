@@ -8,6 +8,8 @@ import { fillOpenOrder, validateBuy, validateSell, type ExecuteTradeResult } fro
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
+import { isOrderOpen } from './order-reservation.js';
+import { availableShares, HoldingInvariantError, releaseShares, reserveShares } from './holdings.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
 export interface ReservePendingParams {
@@ -40,9 +42,9 @@ function rowToPending(row: typeof schema.trades.$inferSelect): PendingTrade {
 /**
  * Queues a trade for settlement at next market open. For a buy, deducts
  * `quantity × reservedPrice` from the player's cash to prevent double-spending.
- * For a sell, decrements the holding (deleting the portfolio row at zero) so
- * the shares can't be sold twice. The lock is released by either
- * {@link cancelPendingTrade} or {@link settlePendingTrades}.
+ * For a sell, reserves the shares on the holding so they can't be sold twice;
+ * they stay in the holding until the order fills. The lock is released by
+ * either {@link cancelPendingTrade} or {@link settlePendingTrades}.
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` /
  *   `INVALID_QUANTITY` / `INVALID_SYMBOL` on validation failure, and
@@ -53,7 +55,7 @@ export async function reservePendingTrade(
   params: ReservePendingParams,
 ): Promise<PendingTrade> {
   const { gamePlayerId, symbol, direction, quantity, reservedPrice, openOrderLimit } = params;
-  const { gamePlayers, portfolios, trades } = schema;
+  const { gamePlayers, trades } = schema;
 
   assertTradableSymbol(symbol);
 
@@ -85,29 +87,8 @@ export async function reservePendingTrade(
         throw new TradeError('INSUFFICIENT_FUNDS', 'Insufficient cash balance for this purchase');
       }
     } else {
-      const [holding] = await tx
-        .select({ quantity: portfolios.quantity })
-        .from(portfolios)
-        .where(and(eq(portfolios.gamePlayerId, gamePlayerId), eq(portfolios.symbol, symbol)))
-        .limit(1);
-      validateSell(holding?.quantity ?? 0, quantity);
-      const [remaining] = await tx
-        .update(portfolios)
-        .set({ quantity: sql`${portfolios.quantity} - ${quantity}` })
-        .where(
-          and(
-            eq(portfolios.gamePlayerId, gamePlayerId),
-            eq(portfolios.symbol, symbol),
-            gte(portfolios.quantity, quantity),
-          ),
-        )
-        .returning({ id: portfolios.id, quantity: portfolios.quantity });
-      if (!remaining) {
-        throw new TradeError('INSUFFICIENT_SHARES', 'Insufficient shares for this sale');
-      }
-      if (remaining.quantity === 0) {
-        await tx.delete(portfolios).where(eq(portfolios.id, remaining.id));
-      }
+      validateSell(await availableShares(tx, { gamePlayerId, symbol }), quantity);
+      await reserveShares(tx, { gamePlayerId, symbol }, quantity);
     }
 
     const [row] = await tx
@@ -154,12 +135,13 @@ export async function listPendingTrades(
 
 /**
  * Cancels a pending trade and reverses its reservation: refunds cash for a buy
- * or restores the share count for a sell. The row is kept with
+ * or releases the reserved shares of a sell. The row is kept with
  * `status='cancelled'`, `cancelledAt` and `cancelReason` (`reason`) set so the
  * lifecycle is auditable.
  *
  * @throws {PendingTradeNotFoundError} if no pending row matches the (gamePlayerId, id)
  *   pair, or if the row stopped being pending before this call could claim it.
+ * @throws {HoldingInvariantError} if a sell's shares are not reserved on its holding.
  */
 export async function cancelPendingTrade(
   db: Db,
@@ -167,7 +149,7 @@ export async function cancelPendingTrade(
   pendingId: string,
   reason = 'USER_CANCELLED',
 ): Promise<void> {
-  const { gamePlayers, portfolios, trades } = schema;
+  const { gamePlayers, trades } = schema;
 
   await db.transaction(async (tx) => {
     // Ownership and status are read inside the transaction, and the terminal
@@ -193,21 +175,14 @@ export async function cancelPendingTrade(
         .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
         .where(eq(gamePlayers.id, gamePlayerId));
     } else {
-      const restored = await tx
-        .update(portfolios)
-        .set({ quantity: sql`${portfolios.quantity} + ${row.quantity}` })
-        .where(and(eq(portfolios.gamePlayerId, gamePlayerId), eq(portfolios.symbol, row.symbol)))
-        .returning({ id: portfolios.id });
-      if (restored.length === 0) {
-        // No row left because the sell took the holding to zero. Recreate it
-        // using the row's reservedPrice as the cost basis — the only price we
-        // have on hand for the lot that was reserved.
-        await tx.insert(portfolios).values({
-          gamePlayerId,
-          symbol: row.symbol,
-          quantity: row.quantity,
-          avgCostBasis: Number(row.reservedPrice ?? 0),
-        });
+      try {
+        await releaseShares(tx, { gamePlayerId, symbol: row.symbol }, row.quantity);
+      } catch (err) {
+        // A settle that committed first has already sold these shares.
+        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
+          throw new PendingTradeNotFoundError();
+        }
+        throw err;
       }
     }
 

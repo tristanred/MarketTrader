@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
+import { expectReservationInvariant } from '../helpers/invariants.js';
 import { computeLeaderboard } from '../../src/services/leaderboard.js';
 import { loadPlayerPortfolio } from '../../src/services/portfolio.js';
 import {
@@ -16,6 +17,12 @@ type Db = Awaited<ReturnType<typeof createTestDb>>;
 
 const START_CASH = 100000;
 const provider = new MockStockProvider();
+
+let seeded: { db: Db; gamePlayerIds: string[] } | null = null;
+afterEach(async () => {
+  if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+  seeded = null;
+});
 
 async function seed(): Promise<{ db: Db; gameId: string; gamePlayerId: string }> {
   const db = await createTestDb();
@@ -41,11 +48,18 @@ async function seed(): Promise<{ db: Db; gameId: string; gamePlayerId: string }>
     .values({ gameId: game.id, userId: user.id, cashBalance: START_CASH })
     .returning({ id: schema.gamePlayers.id });
   if (!gp) throw new Error('seed gp');
+  seeded = { db, gamePlayerIds: [...(seeded?.gamePlayerIds ?? []), gp.id] };
   return { db, gameId: game.id, gamePlayerId: gp.id };
 }
 
 async function seedHolding(db: Db, gamePlayerId: string, symbol: string, qty: number): Promise<void> {
   await db.insert(schema.portfolios).values({ gamePlayerId, symbol, quantity: qty, avgCostBasis: 50 });
+}
+
+/** The holding as the portfolio endpoint lists it. */
+async function listedHolding(db: Db, gamePlayerId: string, symbol: string) {
+  const portfolio = await loadPlayerPortfolio(db, provider, gamePlayerId, await getCash(db, gamePlayerId));
+  return portfolio.holdings.find((h) => h.symbol === symbol);
 }
 
 /**
@@ -200,8 +214,8 @@ describe('portfolio value with open orders — bracket legs hold no shares', () 
   });
 });
 
-describe('portfolio value with open orders — shares moved into a sell order still count', () => {
-  it('plain working sell that emptied the holding', async () => {
+describe('portfolio value with open orders — shares an open sell holds are counted once, in the holding', () => {
+  it('plain working sell of the whole holding', async () => {
     const { db, gameId, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'VPWA', 10);
     await setPrice(db, 'VPWA', 101);
@@ -214,12 +228,18 @@ describe('portfolio value with open orders — shares moved into a sell order st
       timeInForce: 'gtc',
       limitPrice: 150,
     });
-    expect(await heldQty(db, gamePlayerId, 'VPWA')).toBe(0);
+    expect(await heldQty(db, gamePlayerId, 'VPWA')).toBe(10);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(10 * 101);
+    expect(v.reservedValue).toBe(0);
     expect(v.portfolio).toBe(START_CASH + 10 * 101);
     expect(v.leaderboard).toBe(START_CASH + 10 * 101);
+    expect(await listedHolding(db, gamePlayerId, 'VPWA')).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 10,
+      avgCostBasis: 50,
+      marketValue: 10 * 101,
+    });
   });
 
   it('pending (market-closed) sell', async () => {
@@ -233,15 +253,21 @@ describe('portfolio value with open orders — shares moved into a sell order st
       quantity: 10,
       reservedPrice: 100,
     });
-    expect(await heldQty(db, gamePlayerId, 'VPPA')).toBe(0);
+    expect(await heldQty(db, gamePlayerId, 'VPPA')).toBe(10);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(10 * 101);
+    expect(v.reservedValue).toBe(0);
     expect(v.portfolio).toBe(START_CASH + 10 * 101);
     expect(v.leaderboard).toBe(START_CASH + 10 * 101);
+    expect(await listedHolding(db, gamePlayerId, 'VPPA')).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 10,
+      avgCostBasis: 50,
+      marketValue: 10 * 101,
+    });
   });
 
-  it('short bracket, entry not filled: the entry holds the shares', async () => {
+  it('short bracket, entry not filled: the entry reserves the shares', async () => {
     const { db, gameId, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'VSUA', 10);
     await setPrice(db, 'VSUA', 101);
@@ -256,11 +282,17 @@ describe('portfolio value with open orders — shares moved into a sell order st
       takeProfitPrice: 120,
       stopLossPrice: 180,
     });
-    expect(await heldQty(db, gamePlayerId, 'VSUA')).toBe(0);
+    expect(await heldQty(db, gamePlayerId, 'VSUA')).toBe(10);
 
     const v = await valuations(db, gameId, gamePlayerId);
-    expect(v.reservedValue).toBe(10 * 101);
+    expect(v.reservedValue).toBe(0);
     expect(v.portfolio).toBe(START_CASH + 10 * 101);
     expect(v.leaderboard).toBe(START_CASH + 10 * 101);
+    expect(await listedHolding(db, gamePlayerId, 'VSUA')).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 10,
+      avgCostBasis: 50,
+      marketValue: 10 * 101,
+    });
   });
 });

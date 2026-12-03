@@ -11,7 +11,7 @@ import type {
 } from '@markettrader/shared';
 import type { StockProvider } from '../providers/index.js';
 import { TradeError } from '../providers/index.js';
-import { executeTrade, type ExecuteTradeResult } from './trade.js';
+import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
@@ -538,10 +538,9 @@ export async function cancelWorkingOrder(
   ): Promise<void> {
     // Bracket children rest without a reservation of their own — placement
     // neither deducts cash nor decrements the holding for them (see the
-    // insert block in `placeWorkingOrder`), and the fill path compensates by
-    // passing `sharesAlreadyReserved: false` from the same predicate. Gating
-    // on the *parent's* status instead would credit shares/cash the row
-    // never took.
+    // insert block in `placeWorkingOrder`), and `fillOpenOrder` takes their
+    // shares at fill from the same predicate. Gating on the *parent's* status
+    // instead would credit shares/cash the row never took.
     if (!holdsOwnReservation(row)) return;
 
     if (row.direction === 'buy' && row.reservedCash != null) {
@@ -613,8 +612,8 @@ export type EvaluateOutcome =
 /**
  * Walks every eligible `working` row in active games, fetches a fresh quote
  * per symbol, and:
- *  - fills orders whose trigger condition is met (uses `executeTrade` with
- *    `existingTradeId` so reservations are released atomically),
+ *  - fills orders whose trigger condition is met (through `fillOpenOrder`, so
+ *    reservations are released atomically),
  *  - flips a stop_limit's `stopTriggeredAt` on first cross (no fill yet —
  *    emits a `triggered` outcome so the caller can broadcast),
  *  - cancels OCO siblings when a bracket child fills,
@@ -708,19 +707,7 @@ export async function evaluateTriggers(
     // Attempt the fill. The price is the triggering quote, per the design
     // decision (real-exchange "next available" semantics).
     try {
-      const result = await executeTrade(db, {
-        gamePlayerId: row.gamePlayerId,
-        symbol: row.symbol,
-        direction: row.direction as TradeDirection,
-        quantity: row.quantity,
-        price: quote,
-        existingTradeId: row.id,
-        reservedCash: row.reservedCash == null ? 0 : Number(row.reservedCash),
-        // Bracket TP/SL children rest without their own share reservation
-        // (only the entry reserves), so their shares must be decremented at
-        // fill rather than assumed already taken at placement.
-        sharesAlreadyReserved: holdsOwnReservation(row),
-      });
+      const result = await fillOpenOrder(db, row, quote);
       outcomes.push({ kind: 'filled', trade: result.trade, row, result });
 
       // OCO: if this was a bracket child, cancel its sibling. Same transaction

@@ -10,8 +10,7 @@ import {
   WorkingOrderNotFoundError,
 } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
-import { executeTrade } from '../../services/trade.js';
-import { holdsOwnReservation } from '../../services/order-reservation.js';
+import { fillOpenOrder } from '../../services/trade.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import type { EventBus } from '../../events/bus.js';
@@ -100,19 +99,7 @@ export function adminTradesRoutes(
       const price = overridePrice ?? (await provider.getQuote(trade.symbol)).price;
 
       try {
-        const result = await executeTrade(db, {
-          gamePlayerId: trade.gamePlayerId,
-          symbol: trade.symbol,
-          direction: trade.direction,
-          quantity: trade.quantity,
-          price,
-          existingTradeId: id,
-          reservedCash: trade.reservedCash == null ? 0 : Number(trade.reservedCash),
-          // Bracket TP/SL children weren't share-reserved at placement, so a
-          // force-execute must decrement their shares now (mirrors the trigger
-          // worker). Without this an admin fill of a bracket child leaks shares.
-          sharesAlreadyReserved: holdsOwnReservation(trade),
-        });
+        const result = await fillOpenOrder(db, trade, price);
         const executed = result.trade;
 
         await db.transaction(async (tx) => {

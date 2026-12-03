@@ -7,6 +7,7 @@ import { TradeError } from '../providers/index.js';
 import { meters, tracer } from '../observability/telemetry.js';
 import { applyTradeStats, applyPositionCloseStats } from './game-player-stats.js';
 import { onPositionOpened } from './position-high-water.js';
+import { holdsOwnReservation } from './order-reservation.js';
 
 /**
  * Validates that a buy order can be filled given the player's current cash.
@@ -67,6 +68,23 @@ export function computeUnrealizedPnL(
   return (currentPrice - avgCostBasis) * quantity;
 }
 
+/** What a resting order brings to its own fill. */
+export interface OpenOrderFill {
+  /**
+   * The resting `trades` row. It is flipped to `executed` instead of a new row
+   * being inserted, so `placedAt` and the order metadata survive; the flip is
+   * guarded on the row still being open, so a concurrent cancel wins.
+   */
+  tradeId: string;
+  /** Cash a buy took out of the balance at placement; released into the fill. */
+  reservedCash: number;
+  /**
+   * Whether the order took its shares at placement ({@link holdsOwnReservation}).
+   * False for a bracket take-profit/stop-loss leg, which must take them now.
+   */
+  sharesReserved: boolean;
+}
+
 /** Parameters required to execute a trade against the database. */
 export interface ExecuteTradeParams {
   gamePlayerId: string;
@@ -76,30 +94,11 @@ export interface ExecuteTradeParams {
   /** Execution price — the last fetched market price at time of trade. */
   price: number;
   /**
-   * When set, the existing `working` trade row with this id is flipped to
-   * `executed` instead of inserting a new row. Used by the trigger worker so
-   * limit/stop fills preserve `placedAt` and the original order metadata.
-   * The update is guarded by `status='working'` so a concurrent cancel wins
-   * the race silently (no rows updated → throws).
-   *
-   * When set, the caller is also responsible for having already accounted
-   * for any cash reservation (`reservedCash`): the reservation is released
-   * inside this transaction so the cash math reuses the resting-order
-   * settlement pattern from `pending-trade.ts`.
+   * Set when the trade is the fill of an order that is already resting
+   * (`working` or `pending`). Build it with {@link fillOpenOrder}, which reads
+   * every field from the order row, rather than by hand.
    */
-  existingTradeId?: string;
-  /** Cash reservation to release on fill — pass the row's `reservedCash`. */
-  reservedCash?: number;
-  /**
-   * Whether the order's shares were already decremented from the portfolio at
-   * placement (true for plain working/pending sells). Defaults to the value of
-   * `existingTradeId != null` to preserve the historical behavior, but bracket
-   * take-profit/stop-loss child sells must pass `false`: they are resting rows
-   * (`existingTradeId` is set) yet were never reserved — only the bracket entry
-   * reserves. Without this, the fill would skip the share decrement and leak
-   * the position (player keeps proceeds *and* shares).
-   */
-  sharesAlreadyReserved?: boolean;
+  openOrder?: OpenOrderFill;
   /**
    * Optional ISO 8601 override for the trade's `executedAt` column. Used only
    * by the `tools/seed-game-history` utility to backdate synthetic trades.
@@ -148,7 +147,7 @@ export async function executeTrade(db: Db, params: ExecuteTradeParams): Promise<
   // `resting` fills come from the trigger/settlement workers, `immediate` ones
   // straight off the trade endpoint. Worth separating: they have very different
   // latency profiles and only one of them has a player waiting on it.
-  const mode = params.existingTradeId != null ? 'resting' : 'immediate';
+  const mode = params.openOrder != null ? 'resting' : 'immediate';
 
   return tracer.startActiveSpan(
     'trade.execute',
@@ -177,16 +176,41 @@ export async function executeTrade(db: Db, params: ExecuteTradeParams): Promise<
   );
 }
 
+/**
+ * Fills a resting order at `price`. Everything the fill needs to know about
+ * the order — its reserved cash, whether it holds its own shares — is read
+ * from `row`, so no caller can describe an order differently from how it was placed.
+ *
+ * @throws {TradeError} as {@link executeTrade}; `ORDER_NOT_WORKING` when the
+ *   order was cancelled or filled before this call could claim it.
+ */
+export function fillOpenOrder(
+  db: Db,
+  row: typeof schema.trades.$inferSelect,
+  price: number,
+): Promise<ExecuteTradeResult> {
+  return executeTrade(db, {
+    gamePlayerId: row.gamePlayerId,
+    symbol: row.symbol,
+    direction: row.direction as TradeDirection,
+    quantity: row.quantity,
+    price,
+    openOrder: {
+      tradeId: row.id,
+      reservedCash: Number(row.reservedCash ?? 0),
+      sharesReserved: holdsOwnReservation(row),
+    },
+  });
+}
+
 /** The transaction itself. Split out so {@link executeTrade} stays a thin telemetry wrapper. */
 async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTradeResult> {
-  const { gamePlayerId, symbol, direction, quantity, price, existingTradeId } = params;
-  const reservedCash = Number(params.reservedCash ?? 0);
+  const { gamePlayerId, symbol, direction, quantity, price, openOrder } = params;
   const { gamePlayers, portfolios, trades } = schema;
-  const isResting = existingTradeId != null;
+  const isResting = openOrder != null;
+  const reservedCash = openOrder?.reservedCash ?? 0;
   // Whether this sell's shares were physically decremented at placement.
-  // Defaults to isResting (true for plain working/pending sells) but bracket
-  // TP/SL children pass false — they rest without their own share reservation.
-  const sharesReserved = params.sharesAlreadyReserved ?? isResting;
+  const sharesReserved = openOrder?.sharesReserved ?? false;
   const executedAt = params.executedAt ?? new Date().toISOString();
 
   const cost = quantity * price;
@@ -353,7 +377,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
     });
 
     let trade: typeof trades.$inferSelect | undefined;
-    if (isResting) {
+    if (openOrder) {
       // Guard: only flip if still in working/pending — protects against a
       // concurrent user cancel having already terminated the order.
       const [updated] = await tx
@@ -367,7 +391,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
         })
         .where(
           and(
-            eq(trades.id, existingTradeId),
+            eq(trades.id, openOrder.tradeId),
             sql`${trades.status} IN ('working', 'pending')`,
           ),
         )

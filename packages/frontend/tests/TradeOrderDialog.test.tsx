@@ -326,6 +326,62 @@ describe('TradeOrderDialog', () => {
     expect(submitBtn()).toBeDisabled();
   });
 
+  describe('shares held by open sell orders', () => {
+    function holdingWith(reservedQuantity: number) {
+      vi.mocked(usePortfolio).mockReturnValue({
+        data: {
+          cashBalance: 100_000,
+          holdings: [
+            {
+              symbol: SYMBOL,
+              quantity: 50,
+              reservedQuantity,
+              avgCostBasis: 90,
+              currentPrice: PRICE,
+              marketValue: 50 * PRICE,
+              unrealizedPnL: 500,
+              unrealizedPnLPercent: 11.11,
+            },
+          ],
+          totalValue: 105_000,
+          reservedCash: 0,
+        } satisfies PlayerPortfolio,
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof usePortfolio>);
+    }
+
+    it('caps a sell at the shares no order holds and says how many are held', () => {
+      holdingWith(30);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+
+      expect(screen.getByText('Available 20 · 30 in orders')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /max 20/i })).toBeEnabled();
+      expect(submitBtn()).toBeEnabled();
+    });
+
+    it('cannot sell a position whose shares are all in orders', () => {
+      holdingWith(50);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+
+      expect(screen.getByText('Available 0 · 50 in orders')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /max 0/i })).toBeDisabled();
+      expect(submitBtn()).toBeDisabled();
+    });
+
+    it('reads as before when no order holds any shares', () => {
+      holdingWith(0);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+
+      expect(screen.getByText('Held 50')).toBeInTheDocument();
+      expect(screen.queryByText(/in orders/)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /max 50/i })).toBeEnabled();
+    });
+  });
+
   it('switches to GTC and submits with timeInForce=gtc', async () => {
     const user = userEvent.setup();
     render(wrap(<TradeOrderDialog {...baseProps} />));

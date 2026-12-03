@@ -138,14 +138,16 @@ export function TradeOrderDialog({
 
   const cashBalance = portfolio.data?.cashBalance ?? 0;
   const totalPortfolioValue = portfolio.data?.totalValue ?? 0;
-  const heldQuantity = useMemo(() => {
-    if (!activeSymbol) return 0;
-    return portfolio.data?.holdings.find((h) => h.symbol === activeSymbol)?.quantity ?? 0;
-  }, [portfolio.data, activeSymbol]);
-  const heldAvgCost = useMemo(() => {
-    if (!activeSymbol) return 0;
-    return portfolio.data?.holdings.find((h) => h.symbol === activeSymbol)?.avgCostBasis ?? 0;
-  }, [portfolio.data, activeSymbol]);
+  const holding = useMemo(
+    () => (activeSymbol ? portfolio.data?.holdings.find((h) => h.symbol === activeSymbol) : undefined),
+    [portfolio.data, activeSymbol],
+  );
+  // Owned shares drive the Current → After preview; only the ones no open
+  // sell order holds can go into this order.
+  const heldQuantity = holding?.quantity ?? 0;
+  const heldAvgCost = holding?.avgCostBasis ?? 0;
+  const reservedQuantity = holding?.reservedQuantity ?? 0;
+  const availableQuantity = Math.max(0, heldQuantity - reservedQuantity);
 
   const isBuy = direction === 'buy';
   const tradeDirection: TradeDirection = isBuy ? 'buy' : 'sell';
@@ -159,8 +161,8 @@ export function TradeOrderDialog({
       if (spendable <= 0) return 0;
       return Math.max(0, Math.floor(spendable / displayPrice));
     }
-    return heldQuantity;
-  }, [isBuy, displayPrice, cashBalance, heldQuantity]);
+    return availableQuantity;
+  }, [isBuy, displayPrice, cashBalance, availableQuantity]);
 
   const effectiveQuantity = Math.min(Math.max(1, quantity ?? 1), Math.max(1, maxQuantity));
   const orderValue = (displayPrice ?? 0) * effectiveQuantity;
@@ -477,7 +479,11 @@ export function TradeOrderDialog({
                     Size
                   </h3>
                   <span className="text-[10px] uppercase tracking-[0.14em] text-muted">
-                    {isBuy ? `Buying power ${formatUSD(cashBalance)}` : `Held ${heldQuantity}`}
+                    {isBuy
+                      ? `Buying power ${formatUSD(cashBalance)}`
+                      : reservedQuantity > 0
+                        ? `Available ${availableQuantity} · ${reservedQuantity} in orders`
+                        : `Held ${heldQuantity}`}
                   </span>
                 </div>
 

@@ -259,6 +259,7 @@ export function QuoteInfo({
 
 interface HoldingForCard {
   quantity: number;
+  reservedQuantity: number;
   avgCostBasis: number;
   marketValue: number;
   unrealizedPnL: number;
@@ -271,7 +272,11 @@ function PositionCard({ holding }: { holding: HoldingForCard }) {
     <div className="rounded-md border border-hairline-strong bg-panel p-4">
       <div className={cn(CARD_LABEL_CLASS, 'mb-3')}>Your position</div>
       <div className="grid grid-cols-3 gap-4">
-        <Stat label="Shares" value={String(holding.quantity)} />
+        <Stat
+          label="Shares"
+          value={String(holding.quantity)}
+          {...(holding.reservedQuantity > 0 ? { note: `${holding.reservedQuantity} in orders` } : {})}
+        />
         <Stat label="Avg cost" value={formatUSD(holding.avgCostBasis)} />
         <Stat
           label="Unrealized"
@@ -291,11 +296,12 @@ function PositionCard({ holding }: { holding: HoldingForCard }) {
   );
 }
 
-function Stat({ label, value }: { label: string; value: React.ReactNode }) {
+function Stat({ label, value, note }: { label: string; value: React.ReactNode; note?: string }) {
   return (
     <div>
       <div className="text-[10px] uppercase tracking-[0.14em] text-muted">{label}</div>
       <div className="mt-1 font-mono text-base font-semibold tabular-nums">{value}</div>
+      {note ? <div className="mt-0.5 font-mono text-[10px] text-muted">{note}</div> : null}
     </div>
   );
 }

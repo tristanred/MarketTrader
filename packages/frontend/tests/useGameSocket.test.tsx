@@ -14,9 +14,9 @@ vi.mock('../src/lib/api', async (importOriginal) => {
   return { ...actual, tryRefresh: vi.fn(async () => true) };
 });
 
-function withQueryClient(children: React.ReactNode) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+function withQueryClient(children: React.ReactNode, qc?: QueryClient) {
+  const client = qc ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
 class MockWebSocket {
@@ -309,6 +309,32 @@ describe('useGameSocket', () => {
 
     expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(1);
     expect(useLiveStore.getState().recentTrades[0]?.symbol).toBe('AAPL');
+  });
+
+  it("refreshes the portfolio when one of the player's own orders starts resting, not for anyone else's", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(qc, 'invalidateQueries');
+    // The signed-in user is `u1` (see beforeEach); `playerId` on the frame is a user id.
+    render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    const ws = MockWebSocket.instances[0]!;
+    const portfolioRefreshes = () =>
+      invalidate.mock.calls.filter(([filters]) => {
+        const key = filters?.queryKey;
+        return Array.isArray(key) && key[0] === 'portfolio' && key[1] === 'game-1';
+      }).length;
+    const orderPlacedBy = (playerId: string) => ({
+      event: 'order_placed',
+      data: { playerId, order: { id: 'o1', symbol: 'AAPL', direction: 'sell', quantity: 10 } },
+    });
+
+    act(() => ws.receive(orderPlacedBy('someone-else')));
+    expect(portfolioRefreshes()).toBe(0);
+
+    act(() => ws.receive(orderPlacedBy('u1')));
+    expect(portfolioRefreshes()).toBe(1);
   });
 
   it('grows the reconnect delay across successive open-then-close cycles', async () => {

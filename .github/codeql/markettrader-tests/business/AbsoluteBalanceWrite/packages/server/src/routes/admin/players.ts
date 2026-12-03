@@ -87,3 +87,22 @@ export async function serviceAbsolute(id: string, cash: number) {
     await tx.update(gamePlayers).set({ cashBalance: cash - 1 }).where(eq(gamePlayers.id, id));
   });
 }
+
+// POSITIVE: an absolute reserved count computed from an earlier read loses a concurrent order.
+export async function reserveAbsolute(id: string, n: number) {
+  const [h] = await db.select().from(portfolios).where(eq(portfolios.id, id));
+  await db.transaction(async (tx: any) => {
+    await tx.update(portfolios).set({ reservedQuantity: h.reservedQuantity + n }).where(eq(portfolios.id, id));
+  });
+}
+
+// NEGATIVE: relative reserved-count writes, as the holdings module makes them.
+export async function reserveRelative(id: string, n: number) {
+  await db.transaction(async (tx: any) => {
+    await tx.update(portfolios).set({ reservedQuantity: sql`${portfolios.reservedQuantity} + ${n}` }).where(eq(portfolios.id, id));
+    await tx
+      .update(portfolios)
+      .set({ quantity: sql`${portfolios.quantity} - ${n}`, reservedQuantity: sql`${portfolios.reservedQuantity} - ${n}` })
+      .where(eq(portfolios.id, id));
+  });
+}

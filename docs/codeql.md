@@ -114,14 +114,15 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 
 | Query id | Invariant | Status |
 |---|---|---|
-| `absolute-balance-write` | `cashBalance`/`quantity` updates are relative `sql` expressions | 5, in admin routes |
+| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions | 1: `PATCH /admin/trades/:id/price` |
 | `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | 1: creator seat insert in `routes/games.ts` |
 | `open-order-cap-missing` | Working/pending inserts sit behind `MAX_OPEN_ORDERS_PER_PLAYER` | 1: `reservePendingTrade` |
 | `direct-pending-cancel` | Pending cancels go through `cancelPendingTrade` (releases cash *and* shares) | Holds |
 | `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
 | `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation |
-| `valuation-counts-bracket-children` | Valuation skips bracket children when adding reserved sells (`holdsOwnReservation`) | Holds |
-| `unbounded-quote-fan-out` | No per-item `getQuote` loops or unbounded `Promise.all` maps | 5 |
+| `valuation-adds-back-open-sells` | A valuation never adds quantity × price for open orders: an open sell's shares are still in `portfolios` (ADR-020) | Holds |
+| `portfolios-write-outside-holdings` | Every insert/update/delete on `portfolios` is in `services/holdings.ts` (or the one-time conversion) | Holds |
+| `unbounded-quote-fan-out` | No per-item `getQuote` loops or unbounded `Promise.all` maps | 4: pending settle, trigger evaluation, `loadPlayerPortfolio`, indices broadcaster |
 
 ### bootstrap
 
@@ -163,5 +164,13 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 - `unguarded-quote-price` does not see a positivity guard hidden inside a helper function.
 - `decimal-column-without-number` does not model `.returning({...})` projections or relational
   `with:` nesting (neither exists today).
+- `balance-write-outside-transaction` and `audit-outside-mutation-transaction` judge a helper that
+  takes a handle by its callers under `packages/server/src/` only. A test may pass a helper any
+  handle it likes; the analysis also cannot see a transaction opened through a test's own wrapper.
+- `valuation-adds-back-open-sells` matches a `+=` (or a `reduce` summand) of `quantity * price`
+  over the rows of an open-order query. A product stored in a variable first and added afterwards
+  is not matched.
+- `portfolios-write-outside-holdings` is a path rule: it trusts `services/holdings.ts` to keep the
+  reservation invariant, which the server suite checks (`expectReservationInvariant`).
 - The header-redaction gap is not expressible as a query: pino's `redact` list lacks
   `sec-websocket-protocol`, which is harmless only while no serializer logs request headers.

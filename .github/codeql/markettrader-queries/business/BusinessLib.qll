@@ -116,6 +116,11 @@ module Business {
    * Holds if the handle `n` may be the base connection: no transaction handle
    * reaches it, or it is a helper parameter that some caller feeds a non-tx
    * value (`isTxHandle` alone accepts a helper if *any* caller passes a tx).
+   *
+   * Only callers under `packages/server/src/` count. A unit test may hand a
+   * helper whatever handle suits it (often through its own `inTx` wrapper,
+   * which hides the transaction from this analysis); the invariant is about
+   * the paths the server itself runs.
    */
   predicate mayRunOutsideTx(DataFlow::Node n) {
     not isTxHandle(n)
@@ -123,6 +128,7 @@ module Business {
     exists(DataFlow::FunctionNode fn, int i, DataFlow::CallNode c |
       fn.getParameter(i).flowsTo(n) and
       c.getACallee() = fn.getFunction() and
+      MarketTrader::isServerSrc(c.getFile()) and
       not isTxHandle(c.getArgument(i))
     )
   }

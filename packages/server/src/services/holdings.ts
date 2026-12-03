@@ -2,7 +2,7 @@ import { and, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import { TradeError } from '../providers/index.js';
-import { onPositionOpened } from './position-high-water.js';
+import { deleteMarksOf, getMarks, onPositionClosed, onPositionOpened } from './position-high-water.js';
 
 /**
  * A transaction handle. Every write in this module takes one: a holding only
@@ -24,6 +24,12 @@ export interface RemovedShares {
   openedAt: string | null;
   /** Shares still owned afterwards. 0 means the position is closed and its row gone. */
   remainingQuantity: number;
+  /**
+   * Worst unrealized P&L (fraction of cost) the position recorded while held;
+   * null when it has no marks. Read here because a position that closes takes
+   * its marks with it.
+   */
+  troughPnlPct: number | null;
 }
 
 /** A player's holdings cannot all be deleted: open sell orders hold shares of some. */
@@ -124,7 +130,7 @@ export async function removeReservedShares(
     .where(and(positionFilter(position), gte(portfolios.quantity, quantity), gte(portfolios.reservedQuantity, quantity)))
     .returning(removedColumns());
   if (!row) throw new HoldingInvariantError(position, 'remove reserved', quantity);
-  return closeIfEmpty(tx, row);
+  return closeIfEmpty(tx, position, row);
 }
 
 /**
@@ -147,7 +153,7 @@ export async function removeAvailableShares(
     .where(and(positionFilter(position), gte(sql`${portfolios.quantity} - ${portfolios.reservedQuantity}`, quantity)))
     .returning(removedColumns());
   if (!row) throw new TradeError('INSUFFICIENT_SHARES', message);
-  return closeIfEmpty(tx, row);
+  return closeIfEmpty(tx, position, row);
 }
 
 /**
@@ -218,6 +224,7 @@ export async function wipeHoldings(tx: HoldingsTx, gamePlayerId: string): Promis
     .from(portfolios)
     .where(eq(portfolios.gamePlayerId, gamePlayerId));
   if (left.length > 0) throw new SharesReservedError(left);
+  await deleteMarksOf(tx as unknown as Db, [gamePlayerId]);
   return deleted.length;
 }
 
@@ -229,6 +236,7 @@ export async function wipeHoldings(tx: HoldingsTx, gamePlayerId: string): Promis
 export async function deleteHoldingsAlongWithOrders(tx: HoldingsTx, gamePlayerIds: readonly string[]): Promise<void> {
   if (gamePlayerIds.length === 0) return;
   await tx.delete(schema.portfolios).where(inArray(schema.portfolios.gamePlayerId, [...gamePlayerIds]));
+  await deleteMarksOf(tx as unknown as Db, gamePlayerIds);
 }
 
 function removedColumns() {
@@ -241,17 +249,28 @@ function removedColumns() {
   };
 }
 
-/** Where a position closes: the holdings row goes when a removal leaves no shares owned. */
+/**
+ * Where a position closes: when a removal leaves no shares owned, the holdings
+ * row and its marks go together, in the removal's own transaction.
+ */
 async function closeIfEmpty(
   tx: HoldingsTx,
+  position: PositionRef,
   row: { id: string; quantity: number; avgCostBasis: number; openedAt: string | null },
 ): Promise<RemovedShares> {
+  const marksDb = tx as unknown as Db;
+  let troughPnlPct: number | null;
   if (row.quantity === 0) {
     await tx.delete(schema.portfolios).where(eq(schema.portfolios.id, row.id));
+    troughPnlPct = await onPositionClosed(marksDb, position.gamePlayerId, position.symbol);
+  } else {
+    const marks = await getMarks(marksDb, position.gamePlayerId, position.symbol);
+    troughPnlPct = marks ? Number(marks.troughPnlPct) : null;
   }
   return {
     avgCostBasis: Number(row.avgCostBasis),
     openedAt: row.openedAt,
     remainingQuantity: row.quantity,
+    troughPnlPct,
   };
 }

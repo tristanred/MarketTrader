@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 
@@ -83,16 +83,30 @@ export async function getAllMarks(
     .where(eq(schema.positionHighWater.gamePlayerId, gamePlayerId));
 }
 
-/** Removes the row when a position is fully closed. */
-export async function onPositionClosed(db: Db, gamePlayerId: string, symbol: string): Promise<void> {
-  await db
+/**
+ * Removes the marks of a position that has just closed and returns the worst
+ * P&L it had recorded, or null when it had no marks. Call it in the transaction
+ * that closes the position, so the marks never outlive it.
+ */
+export async function onPositionClosed(db: Db, gamePlayerId: string, symbol: string): Promise<number | null> {
+  const [closed] = await db
     .delete(schema.positionHighWater)
     .where(
       and(
         eq(schema.positionHighWater.gamePlayerId, gamePlayerId),
         eq(schema.positionHighWater.symbol, symbol),
       ),
-    );
+    )
+    .returning({ troughPnlPct: schema.positionHighWater.troughPnlPct });
+  return closed ? Number(closed.troughPnlPct) : null;
+}
+
+/** Removes every marks row of the given players, alongside a delete of all their holdings. */
+export async function deleteMarksOf(db: Db, gamePlayerIds: readonly string[]): Promise<void> {
+  if (gamePlayerIds.length === 0) return;
+  await db
+    .delete(schema.positionHighWater)
+    .where(inArray(schema.positionHighWater.gamePlayerId, [...gamePlayerIds]));
 }
 
 /** Inputs to {@link updateMarks} — one row per currently-held symbol. */

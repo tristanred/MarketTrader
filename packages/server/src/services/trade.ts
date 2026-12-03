@@ -130,6 +130,8 @@ export interface ExecuteTradeResult {
   holdDurationMs: number;
   /** True iff this sell brought the position to 0. False for buys and partial sells. */
   fullyClosed: boolean;
+  /** Worst unrealized P&L fraction the sold position recorded while held. Null for buys and positions without marks. */
+  troughPnlPct: number | null;
   /** Distinct symbols (qty > 0) held by the player after the trade. */
   distinctSymbols: number;
 }
@@ -301,6 +303,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
       ? new Date(executedAt).getTime() - new Date(sold.openedAt).getTime()
       : 0;
     const fullyClosed = sold != null && sold.remainingQuantity === 0;
+    const troughPnlPct = sold?.troughPnlPct ?? null;
 
     // Stats writers must run inside the same tx as the trade write: trade-level
     // stats for every executed trade here, position-close stats for every sell
@@ -381,7 +384,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
       price: Number(trade.price),
       executedAt: trade.executedAt,
     };
-    return { trade: result, realizedPnl, realizedPnlPct, holdDurationMs, fullyClosed };
+    return { trade: result, realizedPnl, realizedPnlPct, holdDurationMs, fullyClosed, troughPnlPct };
   });
 
   const symbolsAfter = await db

@@ -90,6 +90,9 @@ describe('admin share edits', () => {
     return row;
   }
 
+  const marksOf = (gamePlayerId: string) =>
+    db.select().from(schema.positionHighWater).where(eq(schema.positionHighWater.gamePlayerId, gamePlayerId));
+
   async function cashOf(gamePlayerId: string): Promise<number> {
     const [row] = await db
       .select({ cash: schema.gamePlayers.cashBalance })
@@ -156,6 +159,7 @@ describe('admin share edits', () => {
 
       expect((await adjust(gamePlayerId, { symbol: 'REMV', quantityDelta: -6 })).statusCode).toBe(204);
       expect(await holdingOf(gamePlayerId, 'REMV')).toBeUndefined();
+      expect(await marksOf(gamePlayerId)).toEqual([]);
     });
 
     it('refuses to remove more shares than the player owns', async () => {
@@ -208,6 +212,7 @@ describe('admin share edits', () => {
       expect(res.json()).toEqual({ holdingsWiped: 2 });
       expect(await holdingOf(gamePlayerId, 'WIPA')).toBeUndefined();
       expect(await holdingOf(gamePlayerId, 'WIPB')).toBeUndefined();
+      expect(await marksOf(gamePlayerId)).toEqual([]);
     });
 
     it('wipes nothing while an open sell order holds shares, and names the holding', async () => {
@@ -226,6 +231,7 @@ describe('admin share edits', () => {
       // All or nothing: the holding no order touches is still there too.
       expect(await holdingOf(gamePlayerId, 'WIPC')).toMatchObject({ quantity: 10 });
       expect(await holdingOf(gamePlayerId, 'WIPD')).toMatchObject({ quantity: 5, reservedQuantity: 2 });
+      expect((await marksOf(gamePlayerId)).map((m) => m.symbol).sort()).toEqual(['WIPC', 'WIPD']);
     });
   });
 
@@ -241,6 +247,19 @@ describe('admin share edits', () => {
       expect(await cashOf(gamePlayerId)).toBe(START - 900);
       expect(await holdingOf(gamePlayerId, 'RVBY')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
       expect(await statusOf(trade.id)).toBe('cancelled');
+    });
+
+    it('undoes the buy that opened a position: holding and marks both go', async () => {
+      const { gamePlayerId } = await newPlayer();
+      const { trade } = await buy(gamePlayerId, 'RVOP', 10, 90);
+      expect(await marksOf(gamePlayerId)).toHaveLength(1);
+
+      const res = await reverse(trade.id);
+
+      expect(res.statusCode, res.body).toBe(204);
+      expect(await cashOf(gamePlayerId)).toBe(START);
+      expect(await holdingOf(gamePlayerId, 'RVOP')).toBeUndefined();
+      expect(await marksOf(gamePlayerId)).toEqual([]);
     });
 
     it('refuses to undo a buy whose shares an open sell order holds', async () => {
@@ -322,6 +341,7 @@ describe('admin share edits', () => {
 
       expect(res.statusCode, res.body).toBe(204);
       expect(await holdingOf(gamePlayerId, 'RSTA')).toBeUndefined();
+      expect(await marksOf(gamePlayerId)).toEqual([]);
       expect(await db.select().from(schema.trades).where(eq(schema.trades.gamePlayerId, gamePlayerId))).toEqual([]);
       expect(await cashOf(gamePlayerId)).toBe(START);
     });

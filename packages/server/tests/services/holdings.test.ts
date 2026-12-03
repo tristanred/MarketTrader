@@ -82,6 +82,13 @@ function inTx<T>(db: TestDb, fn: (tx: HoldingsTx) => Promise<T>): Promise<T> {
   return db.transaction(fn);
 }
 
+/** Gives the seeded position a marks row whose worst recorded P&L is `troughPnlPct`. */
+async function seedMarks(db: TestDb, position: PositionRef, troughPnlPct: number): Promise<void> {
+  await db
+    .insert(schema.positionHighWater)
+    .values({ ...position, openedAt: OPENED, peakValue: 500, peakPnlPct: 0, troughPnlPct });
+}
+
 describe('availableShares', () => {
   it('is what is owned minus what open sells hold', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 4 });
@@ -144,15 +151,23 @@ describe('removeReservedShares', () => {
   it('takes the shares out of both counts and reports what they cost', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 6, avgCostBasis: 85.985 });
     const sold = await inTx(db, (tx) => removeReservedShares(tx, position, 4));
-    expect(sold).toEqual({ avgCostBasis: 85.985, openedAt: OPENED, remainingQuantity: 6 });
+    expect(sold).toEqual({ avgCostBasis: 85.985, openedAt: OPENED, remainingQuantity: 6, troughPnlPct: null });
     expect(await rowOf(db, position)).toMatchObject({ quantity: 6, reservedQuantity: 2, avgCostBasis: 85.985 });
   });
 
   it('closes the position when the last share is sold', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 10 });
     const sold = await inTx(db, (tx) => removeReservedShares(tx, position, 10));
-    expect(sold).toEqual({ avgCostBasis: 50, openedAt: OPENED, remainingQuantity: 0 });
+    expect(sold).toEqual({ avgCostBasis: 50, openedAt: OPENED, remainingQuantity: 0, troughPnlPct: null });
     expect(await rowOf(db, position)).toBeUndefined();
+  });
+
+  it('takes the marks with the position it closes, and reports the trough they held', async () => {
+    const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 10 });
+    await seedMarks(db, position, -0.25);
+    const sold = await inTx(db, (tx) => removeReservedShares(tx, position, 10));
+    expect(sold.troughPnlPct).toBe(-0.25);
+    expect(await marksOf(db, position)).toBeUndefined();
   });
 
   it('throws when the holding does not reserve the shares', async () => {
@@ -166,7 +181,7 @@ describe('removeAvailableShares', () => {
   it('sells shares no order holds and leaves the reservation alone', async () => {
     const { db, position } = await seedPosition({ quantity: 10, reservedQuantity: 6 });
     const sold = await inTx(db, (tx) => removeAvailableShares(tx, position, 4));
-    expect(sold).toEqual({ avgCostBasis: 50, openedAt: OPENED, remainingQuantity: 6 });
+    expect(sold).toEqual({ avgCostBasis: 50, openedAt: OPENED, remainingQuantity: 6, troughPnlPct: null });
     expect(await rowOf(db, position)).toMatchObject({ quantity: 6, reservedQuantity: 6 });
   });
 
@@ -183,6 +198,35 @@ describe('removeAvailableShares', () => {
     const sold = await inTx(db, (tx) => removeAvailableShares(tx, position, 10));
     expect(sold.remainingQuantity).toBe(0);
     expect(await rowOf(db, position)).toBeUndefined();
+  });
+
+  it('reports the trough of a position it only reduces, and leaves its marks', async () => {
+    const { db, position } = await seedPosition({ quantity: 10 });
+    await seedMarks(db, position, -0.3);
+    const sold = await inTx(db, (tx) => removeAvailableShares(tx, position, 4));
+    expect(sold).toMatchObject({ remainingQuantity: 6, troughPnlPct: -0.3 });
+    expect(await marksOf(db, position)).toMatchObject({ troughPnlPct: -0.3 });
+  });
+
+  it('takes the marks with the position it closes', async () => {
+    const { db, position } = await seedPosition({ quantity: 10 });
+    await seedMarks(db, position, -0.3);
+    const sold = await inTx(db, (tx) => removeAvailableShares(tx, position, 10));
+    expect(sold.troughPnlPct).toBe(-0.3);
+    expect(await marksOf(db, position)).toBeUndefined();
+  });
+
+  it('keeps the marks when the transaction that closed the position rolls back', async () => {
+    const { db, position } = await seedPosition({ quantity: 10 });
+    await seedMarks(db, position, -0.3);
+    await expect(
+      inTx(db, async (tx) => {
+        await removeAvailableShares(tx, position, 10);
+        throw new Error('later step failed');
+      }),
+    ).rejects.toThrow('later step failed');
+    expect(await rowOf(db, position)).toMatchObject({ quantity: 10 });
+    expect(await marksOf(db, position)).toMatchObject({ troughPnlPct: -0.3 });
   });
 });
 

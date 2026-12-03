@@ -123,6 +123,12 @@ export interface PositionClosedEvent {
   holdDurationMs: number;
   /** True when this sell brought the holding to 0. */
   fullyClosed: boolean;
+  /**
+   * Worst unrealized P&L fraction the position recorded while held, read in the
+   * sell's transaction — a full close deletes the marks row before this event
+   * is published. Null when the position had no marks.
+   */
+  troughPnlPct: number | null;
   closedAt: string;
 }
 

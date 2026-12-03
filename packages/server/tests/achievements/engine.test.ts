@@ -355,6 +355,7 @@ describe('AchievementEngine', () => {
       realizedPnlPct: 0,
       holdDurationMs: 0,
       fullyClosed: false,
+      troughPnlPct: null,
       closedAt: new Date().toISOString(),
     });
 

@@ -77,6 +77,7 @@ describe('emitTradeEvents', () => {
       realizedPnlPct: 0,
       holdDurationMs: 0,
       fullyClosed: false,
+      troughPnlPct: null,
       distinctSymbols: 1,
     };
 
@@ -119,6 +120,7 @@ describe('emitTradeEvents', () => {
       realizedPnlPct: 0.5,
       holdDurationMs: 86_400_000,
       fullyClosed: true,
+      troughPnlPct: null,
       distinctSymbols: 0,
     };
 
@@ -175,6 +177,7 @@ describe('emitTradeEvents', () => {
       realizedPnlPct: 0.5,
       holdDurationMs: 3_600_000,
       fullyClosed: false,
+      troughPnlPct: null,
       distinctSymbols: 1,
     };
 
@@ -204,6 +207,7 @@ describe('emitTradeEvents', () => {
       realizedPnlPct: 0.5,
       holdDurationMs: 3_600_000,
       fullyClosed: false,
+      troughPnlPct: null,
     });
   });
 });

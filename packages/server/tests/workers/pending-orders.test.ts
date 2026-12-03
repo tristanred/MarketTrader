@@ -12,6 +12,7 @@ import type { PositionClosedEvent } from '../../src/events/types.js';
 import { executeTrade } from '../../src/services/trade.js';
 import { placeWorkingOrder } from '../../src/services/working-order.js';
 import { reservePendingTrade } from '../../src/services/pending-trade.js';
+import { getMarks, updateMarks } from '../../src/services/position-high-water.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
 
 const START = 10_000;
@@ -182,6 +183,53 @@ describe('runPendingOrdersTick — every sell records the close', () => {
     await vi.waitFor(() => expect(closes).toHaveLength(1));
     expect(closes[0]).toMatchObject({ symbol: 'TKBR', quantity: 10, realizedPnl: 210, fullyClosed: true });
     expect(closes[0]!.realizedPnlPct).toBeCloseTo(0.21, 10);
+  });
+
+  it('a full close through an order takes the marks with it and reports the trough they held', async () => {
+    const { db, gamePlayerId, provider, closes, tick } = await setup();
+    await boughtAnHourAgo(db, gamePlayerId, 'TKMK', 10, 100);
+    // The position sat 25% under water at some point during the hold.
+    await updateMarks(db, gamePlayerId, [{ symbol: 'TKMK', currentPrice: 75, quantity: 10, avgCostBasis: 100 }]);
+    await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'TKMK',
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 110,
+    });
+    provider.setQuote('TKMK', { price: 111 });
+
+    await tick();
+
+    // Gone as soon as the tick returns: deleted in the fill's transaction, not
+    // by the event emitter afterwards.
+    expect(await getMarks(db, gamePlayerId, 'TKMK')).toBeUndefined();
+    await vi.waitFor(() => expect(closes).toHaveLength(1));
+    expect(closes[0]).toMatchObject({ symbol: 'TKMK', fullyClosed: true, troughPnlPct: -0.25 });
+  });
+
+  it('a partial sell through an order leaves the marks in place', async () => {
+    const { db, gamePlayerId, provider, closes, tick } = await setup();
+    await boughtAnHourAgo(db, gamePlayerId, 'TKPM', 10, 100);
+    await updateMarks(db, gamePlayerId, [{ symbol: 'TKPM', currentPrice: 75, quantity: 10, avgCostBasis: 100 }]);
+    await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'TKPM',
+      direction: 'sell',
+      quantity: 4,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 110,
+    });
+    provider.setQuote('TKPM', { price: 111 });
+
+    await tick();
+
+    expect(await getMarks(db, gamePlayerId, 'TKPM')).toMatchObject({ troughPnlPct: -0.25 });
+    await vi.waitFor(() => expect(closes).toHaveLength(1));
+    expect(closes[0]).toMatchObject({ symbol: 'TKPM', fullyClosed: false, troughPnlPct: -0.25 });
   });
 
   it('a limit sell on a position built from two buys uses its average cost', async () => {

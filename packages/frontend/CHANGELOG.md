@@ -1,5 +1,17 @@
 # @markettrader/frontend
 
+## 1.4.1
+
+### Patch Changes
+
+- 391a4a3: Portfolio value, P&L and leaderboard totals no longer count the shares behind a bracket order's take-profit and stop-loss legs more than once.
+- b5af1e2: Symbol search now finds ETFs (e.g. SMH, QQQ) so they can be traded, and marks them with an ETF badge in the search dropdowns.
+- b49e592: The game page now shows when a game starts, with a countdown, keeps Buy and Sell disabled until then, and unlocks by itself when trading opens.
+- Updated dependencies [391a4a3]
+- Updated dependencies [b5af1e2]
+- Updated dependencies [b49e592]
+  - @markettrader/shared@1.4.1
+
 ## 1.3.0
 
 ### Minor Changes

@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { hasSessionPrice } from '../../src/services/trading-hours.js';
+import {
+  hasSessionPrice,
+  isTradingOpen,
+  sessionPolicy,
+} from '../../src/services/trading-hours.js';
+import { RuntimeConfig } from '../../src/config/runtime-config.js';
 
 /** A UTC instant for an ET wall-clock time on a winter (EST, UTC-5) date. */
 function est(year: number, monthIdx: number, day: number, h: number, m: number): Date {
@@ -10,6 +15,54 @@ const iso = (d: Date) => d.toISOString();
 // Tuesday 2026-12-08, two days after the 23/5 launch.
 const TUE_1800 = est(2026, 11, 8, 18, 0);
 const TUE_2200 = est(2026, 11, 8, 22, 0);
+
+describe('isTradingOpen', () => {
+  const REGULAR_ONLY = { includeExtended: false, includeOvernight: false };
+  const EXTENDED = { includeExtended: true, includeOvernight: false };
+  const ALL = { includeExtended: true, includeOvernight: true };
+
+  it('always counts the regular session', () => {
+    expect(isTradingOpen('REGULAR', REGULAR_ONLY)).toBe(true);
+  });
+
+  it('counts pre-market and after-hours only with extended hours', () => {
+    expect(isTradingOpen('PRE', REGULAR_ONLY)).toBe(false);
+    expect(isTradingOpen('POST', REGULAR_ONLY)).toBe(false);
+    expect(isTradingOpen('PRE', EXTENDED)).toBe(true);
+    expect(isTradingOpen('POST', EXTENDED)).toBe(true);
+  });
+
+  it('counts the night session only when both options are on', () => {
+    expect(isTradingOpen('OVERNIGHT', EXTENDED)).toBe(false);
+    expect(isTradingOpen('OVERNIGHT', ALL)).toBe(true);
+    expect(isTradingOpen('OVERNIGHT', { includeExtended: false, includeOvernight: true })).toBe(
+      false,
+    );
+  });
+
+  it("never counts closed, nor Yahoo's own night states", () => {
+    for (const state of ['CLOSED', 'PREPRE', 'POSTPOST'] as const) {
+      expect(isTradingOpen(state, ALL)).toBe(false);
+    }
+  });
+});
+
+describe('sessionPolicy', () => {
+  it('reads both options from the live config', () => {
+    const config = RuntimeConfig.fromEnvironment({
+      MARKET_HOURS_INCLUDE_EXTENDED: true,
+      MARKET_HOURS_INCLUDE_OVERNIGHT: true,
+    });
+    expect(sessionPolicy(config)).toEqual({ includeExtended: true, includeOvernight: true });
+
+    config.set('MARKET_HOURS_INCLUDE_OVERNIGHT', false);
+    expect(sessionPolicy(config)).toEqual({ includeExtended: true, includeOvernight: false });
+  });
+
+  it('leaves night trading off by default', () => {
+    expect(sessionPolicy(RuntimeConfig.fromEnvironment()).includeOvernight).toBe(false);
+  });
+});
 
 describe('hasSessionPrice', () => {
   it('accepts any quote during the regular session', () => {

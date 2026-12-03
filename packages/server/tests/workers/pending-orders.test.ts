@@ -75,14 +75,21 @@ describe('runPendingOrdersTick — market-hours gating', () => {
     vi.useRealTimers();
   });
 
-  async function statusAfterTick(state: MarketState | 'error', includeExtended: boolean) {
+  async function statusAfterTick(
+    state: MarketState | 'error',
+    includeExtended: boolean,
+    includeOvernight = false,
+  ) {
     if (state === 'error') marketStatus.setError('PROVIDER_ERROR');
     else marketStatus.setResult({ state });
     await runPendingOrdersTick({
       db,
       provider,
       marketStatusProvider: marketStatus,
-      config: RuntimeConfig.fromEnvironment({ MARKET_HOURS_INCLUDE_EXTENDED: includeExtended }),
+      config: RuntimeConfig.fromEnvironment({
+        MARKET_HOURS_INCLUDE_EXTENDED: includeExtended,
+        MARKET_HOURS_INCLUDE_OVERNIGHT: includeOvernight,
+      }),
     });
     const [row] = await db
       .select({ status: schema.trades.status })
@@ -114,5 +121,25 @@ describe('runPendingOrdersTick — market-hours gating', () => {
   it('leaves it queued after hours when the only price is the regular close', async () => {
     provider.setQuote('AAPL', REGULAR_CLOSE);
     expect(await statusAfterTick('POST', true)).toBe('pending');
+  });
+
+  describe('at night', () => {
+    beforeEach(() => {
+      // Tuesday 22:00 ET, with a price printed fifteen minutes earlier.
+      vi.setSystemTime(new Date('2026-12-09T03:00:00Z'));
+      provider.setQuote('AAPL', {
+        price: 107,
+        priceAt: '2026-12-09T02:45:00.000Z',
+        priceSession: 'OVERNIGHT',
+      });
+    });
+
+    it('leaves it queued while night trading is off', async () => {
+      expect(await statusAfterTick('OVERNIGHT', true)).toBe('pending');
+    });
+
+    it('settles it at a night price when night trading is on', async () => {
+      expect(await statusAfterTick('OVERNIGHT', true, true)).toBe('executed');
+    });
   });
 });

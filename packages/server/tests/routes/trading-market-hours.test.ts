@@ -239,6 +239,79 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
   });
 });
 
+describe('MARKET_HOURS_INCLUDE_OVERNIGHT gates the night session', () => {
+  // Tuesday 2026-12-08 22:00 ET: the night session, two days after the 23/5 launch.
+  const NOW = new Date('2026-12-09T03:00:00Z');
+  const NIGHT_PRINT = {
+    price: 107,
+    priceAt: '2026-12-09T02:45:00.000Z',
+    priceSession: 'OVERNIGHT' as const,
+  };
+  const LAST_AFTER_HOURS_PRINT = {
+    price: 105,
+    priceAt: '2026-12-09T00:59:00.000Z',
+    priceSession: 'POST' as const,
+  };
+
+  let app: FastifyInstance;
+  let config: RuntimeConfig;
+  let token: string;
+  let gameId: string;
+  let provider: MockStockProvider;
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    provider = new MockStockProvider();
+    const marketStatus = new MockMarketStatusProvider();
+    marketStatus.setResult({ state: 'OVERNIGHT' });
+    ({ app, config } = await createTestAppWithDb(provider, marketStatus, {
+      runtimeConfig: RuntimeConfig.fromEnvironment({
+        MARKET_HOURS_MODE: 'pending',
+        MARKET_HOURS_INCLUDE_EXTENDED: true,
+        MARKET_HOURS_INCLUDE_OVERNIGHT: true,
+      }),
+    }));
+    ({ token } = await registerUser(app, `tr-night-${Math.random().toString(36).slice(2, 8)}`));
+    ({ id: gameId } = await createActiveGame(app, token));
+  });
+
+  afterEach(async () => {
+    await app.close();
+    vi.useRealTimers();
+  });
+
+  const buy = () =>
+    app.inject({
+      method: 'POST',
+      url: `/games/${gameId}/trades`,
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
+    });
+
+  it('fills at a price printed tonight', async () => {
+    provider.setQuote('AAPL', NIGHT_PRINT);
+
+    const res = await buy();
+
+    expect(res.statusCode).toBe(201);
+    expect(Number(res.json<{ trade: { price: number } }>().trade.price)).toBe(107);
+  });
+
+  it('queues when the newest price is from the after-hours session', async () => {
+    provider.setQuote('AAPL', LAST_AFTER_HOURS_PRINT);
+
+    expect((await buy()).statusCode).toBe(202);
+  });
+
+  it('queues even at a night price when night trading is off', async () => {
+    config.set('MARKET_HOURS_INCLUDE_OVERNIGHT', false);
+    provider.setQuote('AAPL', NIGHT_PRINT);
+
+    expect((await buy()).statusCode).toBe(202);
+  });
+});
+
 describe('extended-hours fills need a price printed in the open session', () => {
   // Tuesday 2026-12-08 19:50 ET: late after-hours, two days after the 23/5 launch.
   const NOW = new Date('2026-12-09T00:50:00Z');

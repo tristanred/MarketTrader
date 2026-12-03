@@ -161,16 +161,26 @@ export interface StockDetails {
 }
 
 /**
- * Response body for GET /market/status. The chart uses `state === 'REGULAR'`
- * to decide whether to extend the price line with live WebSocket ticks; the
- * other fields are informational.
+ * What a market status provider reports: the session that is running now.
+ * Clients receive it as {@link MarketStatusResponse}.
  */
 export interface MarketStatusResult {
   state: MarketState;
-  /** ISO 8601 timestamp the upstream reported (or our own clock for the static provider). */
+  /** ISO 8601 timestamp the upstream reported (or our own clock when the schedule answered). */
   asOf: string;
   /** ISO 8601 timestamp of the next session transition, if the source knows it. */
   nextChangeAt?: string;
-  /** Which implementation produced this status — for diagnostics. */
+  /** Which implementation produced this status (`static` = the clock schedule) — for diagnostics. */
   source: 'yahoo' | 'alpaca' | 'static';
+}
+
+/** Response body for GET /market/status. */
+export interface MarketStatusResponse extends MarketStatusResult {
+  /**
+   * Whether `state` counts as open for trading under the server's session
+   * policy (extended hours, night session). Says nothing about what happens to
+   * an order placed while it is false — that is `MARKET_HOURS_MODE` — nor
+   * whether a given stock has a price to fill at in this session.
+   */
+  tradingOpen: boolean;
 }

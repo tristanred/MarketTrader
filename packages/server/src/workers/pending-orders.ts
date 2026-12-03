@@ -11,7 +11,12 @@ import { emitTradeEvents } from '../services/trade-emit.js';
 import type { GameClientRegistry } from '../ws/registry.js';
 import type { EventBus } from '../events/bus.js';
 import type { ConfigReader } from '../config/runtime-config.js';
-import { hasSessionPrice, isTradingOpen, type FillOptions } from '../services/trading-hours.js';
+import {
+  hasSessionPrice,
+  isTradingOpen,
+  sessionPolicy,
+  type FillOptions,
+} from '../services/trading-hours.js';
 import { startIntervalWorker, type IntervalWorker } from './interval-worker.js';
 import { meters } from '../observability/telemetry.js';
 import type { MarketState, TradeDirection } from '@markettrader/shared';
@@ -71,9 +76,7 @@ export async function runPendingOrdersTick(deps: {
     // for steps 2 and 3 — better than firing stops on stale data.
   }
   const openState =
-    state != null && isTradingOpen(state, deps.config.get('MARKET_HOURS_INCLUDE_EXTENDED'))
-      ? state
-      : null;
+    state != null && isTradingOpen(state, sessionPolicy(deps.config)) ? state : null;
 
   // Outside regular hours a symbol only fills once it has traded in the open
   // session; until then its rows stay put and the next tick asks again.

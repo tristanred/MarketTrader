@@ -10,7 +10,7 @@ import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import type { MarketState } from '@markettrader/shared';
 import { recomputeGameStatus } from '../services/game-status.js';
 import { nextSessionClose, sessionWindowAt } from '../services/market-calendar.js';
-import { hasSessionPrice, isTradingOpen } from '../services/trading-hours.js';
+import { hasSessionPrice, isTradingOpen, sessionPolicy } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
@@ -332,7 +332,7 @@ export function tradingRoutes(
             // night against whatever price is cached.
             marketState = sessionWindowAt(now).state;
           }
-          if (!isTradingOpen(marketState, config.get('MARKET_HOURS_INCLUDE_EXTENDED'))) {
+          if (!isTradingOpen(marketState, sessionPolicy(config))) {
             closedCode = 'MARKET_CLOSED';
           }
           if (closedCode && marketHoursMode === 'disabled') {

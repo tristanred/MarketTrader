@@ -319,6 +319,11 @@ export const liveBootConfig = {
   MARKET_HOURS_MODE: validatedMarketHoursMode(),
   /** When true, PRE and POST sessions count as "open" for trading. */
   MARKET_HOURS_INCLUDE_EXTENDED: parseBool(optional('MARKET_HOURS_INCLUDE_EXTENDED', 'false')),
+  /**
+   * When true, the 21:00–04:00 ET night session also counts as "open". Only
+   * effective together with `MARKET_HOURS_INCLUDE_EXTENDED`.
+   */
+  MARKET_HOURS_INCLUDE_OVERNIGHT: parseBool(optional('MARKET_HOURS_INCLUDE_OVERNIGHT', 'false')),
 
   /** How often the pending-orders worker checks for orders to settle, in ms. */
   PENDING_ORDERS_TICK_MS: parsePositiveInt(

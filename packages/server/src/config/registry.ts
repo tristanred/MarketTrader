@@ -222,7 +222,15 @@ export const CONFIG_REGISTRY = {
   },
   MARKET_HOURS_INCLUDE_EXTENDED: {
     category: 'market-hours', kind: 'boolean', mutability: 'live',
-    description: 'Count pre- and post-market sessions as open for trading.',
+    description:
+      'Count pre- and post-market sessions as open for trading. Orders fill at the price of the open ' +
+      'session, and holdings are valued at it. Changing it mid-game changes the rules for every player.',
+  },
+  MARKET_HOURS_INCLUDE_OVERNIGHT: {
+    category: 'market-hours', kind: 'boolean', mutability: 'live',
+    description:
+      'Count the 21:00–04:00 ET night session as open for trading. Needs MARKET_HOURS_INCLUDE_EXTENDED; ' +
+      'an order still waits until its stock has a price printed that night.',
   },
 
   // ── workers ─────────────────────────────────────────────────────────────

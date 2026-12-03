@@ -41,10 +41,16 @@ describe('YahooMarketStatus', () => {
     expect(s.source).toBe('yahoo');
   });
 
-  it('defaults to CLOSED when the quote omits marketState', async () => {
+  it('fails when the quote omits marketState, so the caller falls back to the schedule', async () => {
     const inner = fakeProvider({});
     const provider = new YahooMarketStatus(inner);
-    expect((await provider.getStatus()).state).toBe('CLOSED');
+    await expect(provider.getStatus()).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+  });
+
+  it('fails on a stale quote, whose marketState is from an earlier fetch', async () => {
+    const inner = fakeProvider({ marketState: 'REGULAR', stale: true });
+    const provider = new YahooMarketStatus(inner);
+    await expect(provider.getStatus()).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
   });
 
   it('propagates StockProviderError from the inner provider', async () => {

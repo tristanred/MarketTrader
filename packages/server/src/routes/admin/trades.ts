@@ -146,10 +146,6 @@ export function adminTradesRoutes(
                 executedAt: executed.executedAt!,
                 origin: 'admin',
               });
-              // Forced fills always come from a resting `working`/`pending`
-              // trade — the cost basis for the sell side is already gone, so
-              // we mark isResting=true to suppress `position.closed` and
-              // avoid false-positive duration achievements on stale data.
               const [updated] = await db
                 .select({ cashBalance: gamePlayers.cashBalance })
                 .from(gamePlayers)
@@ -167,7 +163,6 @@ export function adminTradesRoutes(
                 quantity: trade.quantity,
                 result,
                 executedAt: executed.executedAt!,
-                isResting: true,
               }).catch((err) => {
                 request.log?.error({ err }, 'failed to emit trade follow-on events');
               });

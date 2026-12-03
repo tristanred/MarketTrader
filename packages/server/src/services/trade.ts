@@ -122,13 +122,13 @@ export interface ExecuteTradeParams {
 /** Returned by {@link executeTrade}. Carries derived data needed for downstream event emits. */
 export interface ExecuteTradeResult {
   trade: Trade;
-  /** Realized P&L for this trade. 0 for buys and for resting sells (cost basis unavailable at fill). */
+  /** Realized P&L of a sell, against the holding's average cost. 0 for buys. */
   realizedPnl: number;
-  /** Realized P&L as a fraction of cost basis. 0 for buys and resting sells. */
+  /** Realized P&L as a fraction of cost basis. 0 for buys. */
   realizedPnlPct: number;
-  /** ms between most recent position open and this trade. 0 for buys and resting sells. */
+  /** ms between the position's open and this sell. 0 for buys. */
   holdDurationMs: number;
-  /** True iff this sell brought the position to 0. False for buys, partial sells, and resting sells. */
+  /** True iff this sell brought the position to 0. False for buys and partial sells. */
   fullyClosed: boolean;
   /** Distinct symbols (qty > 0) held by the player after the trade. */
   distinctSymbols: number;
@@ -217,7 +217,6 @@ export function fillOpenOrder(
 async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTradeResult> {
   const { gamePlayerId, symbol, direction, quantity, price, openOrder } = params;
   const { gamePlayers, portfolios, trades } = schema;
-  const isResting = openOrder != null;
   const reservedCash = openOrder?.reservedCash ?? 0;
   const position = { gamePlayerId, symbol };
   const executedAt = params.executedAt ?? new Date().toISOString();
@@ -294,20 +293,18 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
       sold = await removeAvailableShares(tx, position, quantity);
     }
 
-    // Close metrics come from the row the sell itself updated. They are still
-    // reported only for immediate sells; resting fills return zeros.
-    const closing = sold != null && !isResting ? sold : null;
-    const realizedPnl = closing ? (price - closing.avgCostBasis) * quantity : 0;
-    const realizedPnlPct = closing && closing.avgCostBasis > 0 ? price / closing.avgCostBasis - 1 : 0;
-    const holdDurationMs = closing?.openedAt
-      ? new Date(executedAt).getTime() - new Date(closing.openedAt).getTime()
+    // Close metrics come from the row the sell itself updated, so every sell
+    // has them — immediate, resting, pending or bracket leg alike.
+    const realizedPnl = sold ? (price - sold.avgCostBasis) * quantity : 0;
+    const realizedPnlPct = sold && sold.avgCostBasis > 0 ? price / sold.avgCostBasis - 1 : 0;
+    const holdDurationMs = sold?.openedAt
+      ? new Date(executedAt).getTime() - new Date(sold.openedAt).getTime()
       : 0;
-    const fullyClosed = closing != null && closing.remainingQuantity === 0;
+    const fullyClosed = sold != null && sold.remainingQuantity === 0;
 
-    // Stats writers must run inside the same tx as the trade write. Trade-level
-    // stats fire for every executed trade (resting sells included — they're
-    // still trades). Position-close stats only fire for non-resting sells
-    // where we have the cost basis to compute realized P&L.
+    // Stats writers must run inside the same tx as the trade write: trade-level
+    // stats for every executed trade here, position-close stats for every sell
+    // further down, once the trade row gives the close its timestamp.
     await applyTradeStats(tx as unknown as Db, {
       gamePlayerId,
       direction,
@@ -365,7 +362,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
       throw new Error('Trade insert returned null price/executedAt');
     }
 
-    if (direction === 'sell' && !isResting) {
+    if (sold) {
       await applyPositionCloseStats(tx as unknown as Db, {
         gamePlayerId,
         realizedPnl,

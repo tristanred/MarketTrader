@@ -142,7 +142,6 @@ export async function runPendingOrdersTick(deps: {
         quantity: o.trade.quantity,
         result: o.result,
         executedAt: o.trade.executedAt,
-        isResting: true,
       }).catch((err) => {
         logger?.error({ err }, 'failed to emit trade follow-on events (settle)');
       });
@@ -192,10 +191,6 @@ export async function runPendingOrdersTick(deps: {
           .from(gamePlayers)
           .where(eq(gamePlayers.id, o.row.gamePlayerId))
           .limit(1);
-        // Triggered fills are always resting orders — suppress position.closed
-        // on sells (cost basis was lost at placement). Buys still emit
-        // holdings.changed with accurate metrics; their distinctSymbols and
-        // openedAt are tracked correctly inside executeTrade.
         void emitTradeEvents({
           bus,
           db,
@@ -208,7 +203,6 @@ export async function runPendingOrdersTick(deps: {
           quantity: o.trade.quantity,
           result: o.result,
           executedAt: o.trade.executedAt,
-          isResting: true,
         }).catch((err) => {
           logger?.error({ err }, 'failed to emit trade follow-on events (trigger)');
         });

@@ -1,12 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, count, desc, eq, inArray, like, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like, or } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
 import { recomputeGameStatus } from '../../services/game-status.js';
 import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
+import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -484,35 +485,18 @@ export function adminGamesRoutes(db: Db) {
 
       let cancelled = 0;
       for (const row of open) {
-        if (row.status === 'working') {
-          try {
+        try {
+          if (row.status === 'working') {
             await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
-            cancelled++;
-          } catch (err) {
-            if (!(err instanceof WorkingOrderNotFoundError)) throw err;
+          } else {
+            await cancelPendingTrade(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
           }
-        } else {
-          // Pending market-hours orders: flip status + release reservation inline.
-          await db.transaction(async (tx) => {
-            const [r] = await tx
-              .select()
-              .from(trades)
-              .where(and(eq(trades.id, row.id), eq(trades.status, 'pending')))
-              .limit(1);
-            if (!r) return;
-            // Refund any reservedCash that was locked at order placement (buy side).
-            if (r.direction === 'buy' && r.reservedCash != null) {
-              await tx
-                .update(gamePlayers)
-                .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${r.reservedCash}` })
-                .where(eq(gamePlayers.id, r.gamePlayerId));
-            }
-            await tx
-              .update(trades)
-              .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_bulk_cancel' })
-              .where(and(eq(trades.id, row.id), eq(trades.status, 'pending')));
-            cancelled++;
-          });
+          cancelled++;
+        } catch (err) {
+          // Filled or cancelled since the list above was read: nothing left to do for it.
+          if (!(err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError)) {
+            throw err;
+          }
         }
       }
 

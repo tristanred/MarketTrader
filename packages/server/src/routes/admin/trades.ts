@@ -9,6 +9,7 @@ import {
   cancelWorkingOrder,
   WorkingOrderNotFoundError,
 } from '../../services/working-order.js';
+import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
 import { executeTrade } from '../../services/trade.js';
 import { holdsOwnReservation } from '../../services/order-reservation.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
@@ -54,30 +55,19 @@ export function adminTradesRoutes(
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
 
-      if (trade.status === 'working') {
-        try {
+      // Both go through the service that placed the reservation, so whatever
+      // the order holds (cash for a buy, shares for a sell) is released with it.
+      try {
+        if (trade.status === 'working') {
           await cancelWorkingOrder(db, trade.gamePlayerId, id, 'admin_cancel');
-        } catch (err) {
-          if (err instanceof WorkingOrderNotFoundError) return reply.status(409).send({ error: 'race_lost' });
-          throw err;
+        } else {
+          await cancelPendingTrade(db, trade.gamePlayerId, id, 'admin_cancel');
         }
-      } else {
-        // Pending market-hours order: refund reservedCash for buys, then flip.
-        await db.transaction(async (tx) => {
-          if (trade.direction === 'buy' && trade.reservedCash != null) {
-            const [pl] = await tx.select({ cashBalance: gamePlayers.cashBalance }).from(gamePlayers).where(eq(gamePlayers.id, trade.gamePlayerId)).limit(1);
-            if (pl) {
-              await tx
-                .update(gamePlayers)
-                .set({ cashBalance: Number(pl.cashBalance) + Number(trade.reservedCash) })
-                .where(eq(gamePlayers.id, trade.gamePlayerId));
-            }
-          }
-          await tx
-            .update(trades)
-            .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_cancel' })
-            .where(and(eq(trades.id, id), eq(trades.status, 'pending')));
-        });
+      } catch (err) {
+        if (err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError) {
+          return reply.status(409).send({ error: 'race_lost' });
+        }
+        throw err;
       }
 
       await db.transaction(async (tx) => {

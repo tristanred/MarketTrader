@@ -172,7 +172,8 @@ export async function listPendingTrades(
 /**
  * Cancels a pending trade and reverses its reservation: refunds cash for a buy
  * or restores the share count for a sell. The row is kept with
- * `status='cancelled'` and `cancelledAt` set so the lifecycle is auditable.
+ * `status='cancelled'`, `cancelledAt` and `cancelReason` (`reason`) set so the
+ * lifecycle is auditable.
  *
  * @throws {PendingTradeNotFoundError} if no pending row matches the (gamePlayerId, id)
  *   pair, or if the row stopped being pending before this call could claim it.
@@ -181,6 +182,7 @@ export async function cancelPendingTrade(
   db: Db,
   gamePlayerId: string,
   pendingId: string,
+  reason = 'USER_CANCELLED',
 ): Promise<void> {
   const { gamePlayers, portfolios, trades } = schema;
 
@@ -228,7 +230,7 @@ export async function cancelPendingTrade(
 
     const flipped = await tx
       .update(trades)
-      .set({ status: 'cancelled', cancelledAt: new Date().toISOString() })
+      .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: reason })
       .where(and(eq(trades.id, pendingId), eq(trades.status, 'pending')))
       .returning({ id: trades.id });
     if (flipped.length === 0) throw new PendingTradeNotFoundError();

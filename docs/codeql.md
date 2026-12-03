@@ -117,7 +117,7 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 | `absolute-balance-write` | `cashBalance`/`quantity` updates are relative `sql` expressions | 5, in admin routes |
 | `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | 1: creator seat insert in `routes/games.ts` |
 | `open-order-cap-missing` | Working/pending inserts sit behind `MAX_OPEN_ORDERS_PER_PLAYER` | 1: `reservePendingTrade` |
-| `direct-pending-cancel` | Pending cancels go through `cancelPendingTrade` (releases cash *and* shares) | 2, in admin routes |
+| `direct-pending-cancel` | Pending cancels go through `cancelPendingTrade` (releases cash *and* shares) | Holds |
 | `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
 | `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation |
 | `valuation-counts-bracket-children` | Valuation skips bracket children when adding reserved sells (`holdsOwnReservation`) | Holds |

@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { createTestApp } from '../helpers/app.js';
+import { createTestApp, createTestAppWithDb, type createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
+import { schema } from '../../src/db/index.js';
 
 async function registerUser(app: FastifyInstance, username: string) {
   const res = await app.inject({
@@ -124,13 +125,14 @@ describe('POST /games/:id/trades — limit order', () => {
 
 describe('POST /games/:id/trades — bracket order', () => {
   let app: FastifyInstance;
+  let db: Awaited<ReturnType<typeof createTestDb>>;
   let token: string;
   let gameId: string;
 
   beforeAll(async () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 100 });
-    app = await createTestApp(provider);
+    ({ app, db } = await createTestAppWithDb(provider));
     ({ token } = await registerUser(app, 'adv-bracket'));
     gameId = await createGame(app, token);
   });
@@ -158,6 +160,38 @@ describe('POST /games/:id/trades — bracket order', () => {
     expect(body.orders).toHaveLength(3);
     const roles = body.orders.map((o) => o.bracketRole).sort();
     expect(roles).toEqual(['entry', 'stop_loss', 'take_profit']);
+  });
+
+  it('leaves portfolio and leaderboard value unchanged by the resting bracket', async () => {
+    // The bracket above reserved 10 * 100 for its entry. Its two exit legs are
+    // open sells for shares that are not bought yet, so they must add nothing.
+    // The leaderboard prices from the cache only, so it needs a row to have
+    // anything to (wrongly) add.
+    await db
+      .insert(schema.stockPriceCache)
+      .values({ symbol: 'AAPL', price: 100, change: 0, changePercent: 0 })
+      .onConflictDoUpdate({ target: schema.stockPriceCache.symbol, set: { price: 100 } });
+
+    const portfolio = await app.inject({
+      method: 'GET',
+      url: `/games/${gameId}/portfolio`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(portfolio.statusCode).toBe(200);
+    const body = portfolio.json<{ cashBalance: number; totalValue: number; reservedValue: number }>();
+    expect(body.cashBalance).toBe(99000);
+    expect(body.reservedValue).toBe(1000);
+    expect(body.totalValue).toBe(100000);
+
+    const game = await app.inject({
+      method: 'GET',
+      url: `/games/${gameId}`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(game.statusCode).toBe(200);
+    const { leaderboard } = game.json<{ leaderboard: Array<{ totalValue: number }> }>();
+    expect(leaderboard).toHaveLength(1);
+    expect(leaderboard[0]?.totalValue).toBe(100000);
   });
 });
 

@@ -23,11 +23,12 @@ export interface EnrichedHolding {
 export interface PortfolioResponse {
   cashBalance: number;
   holdings: EnrichedHolding[];
-  /** Cash + held positions + value of any pending-trade reservations. */
+  /** Cash + held positions + `reservedValue`. */
   totalValue: number;
   /**
-   * Value tied up in pending orders: reservedCash for pending buys, plus
-   * (quantity × current price) for pending sells. Already included in `totalValue`.
+   * Value moved into open (pending or working) orders at placement: reservedCash
+   * for buys, plus (quantity × current price) for sells. Bracket take-profit/stop-loss
+   * legs reserve nothing and are excluded. Already included in `totalValue`.
    */
   reservedValue: number;
 }

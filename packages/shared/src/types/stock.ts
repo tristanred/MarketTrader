@@ -1,11 +1,18 @@
 /**
- * The trading session the quote was captured in, as reported by the upstream
- * provider. `REGULAR` is 9:30–16:00 ET on US markets; `PRE`/`POST` are extended
- * hours; `CLOSED` covers nights/weekends/holidays. Used by the chart to decide
- * whether to extend the price line — outside `REGULAR`, providers echo the last
- * close indefinitely and the line should freeze.
+ * A US trading session, in ET: `OVERNIGHT` 21:00–04:00 (the 23/5 night session,
+ * which belongs to the trading day it leads into), `PRE` 04:00–09:30, `REGULAR`
+ * 09:30–16:00, `POST` 16:00–20:00. `CLOSED` covers the 20:00–21:00 pause,
+ * weekends and holidays. `PREPRE` and `POSTPOST` are Yahoo's own names for the
+ * hours outside its pre/post sessions; treat them as closed.
  */
-export type MarketState = 'PRE' | 'REGULAR' | 'POST' | 'POSTPOST' | 'PREPRE' | 'CLOSED';
+export type MarketState =
+  | 'OVERNIGHT'
+  | 'PRE'
+  | 'REGULAR'
+  | 'POST'
+  | 'POSTPOST'
+  | 'PREPRE'
+  | 'CLOSED';
 
 /** Real-time stock quote as returned by the active {@link StockProvider}. */
 export interface StockQuote {

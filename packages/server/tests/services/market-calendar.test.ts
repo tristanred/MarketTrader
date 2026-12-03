@@ -3,6 +3,7 @@ import {
   isRegularSessionOpen,
   lastCompletedTradingSession,
   mostRecentTradingSession,
+  sessionWindowAt,
 } from '../../src/services/market-calendar.js';
 
 /**
@@ -118,5 +119,75 @@ describe('session boundaries', () => {
     const open = new Date(Date.UTC(2026, 4, 19, 13, 30, 0));
     expect(isRegularSessionOpen(open)).toBe(true);
     expect(lastCompletedTradingSession(open).isoDate).toBe('2026-05-18');
+  });
+});
+
+/** A UTC instant for an ET wall-clock time on a winter (EST, UTC-5) date. */
+function est(year: number, monthIdx: number, day: number, h: number, m: number): Date {
+  return new Date(Date.UTC(year, monthIdx, day, h + 5, m));
+}
+
+describe('sessionWindowAt (23/5 schedule)', () => {
+  const state = (d: Date) => sessionWindowAt(d).state;
+  const start = (d: Date) => {
+    const w = sessionWindowAt(d);
+    return w.state === 'CLOSED' ? null : w.start.toISOString();
+  };
+
+  it('opens the week with a night session on Sunday at 21:00 ET', () => {
+    // 2026-12-06 is the launch Sunday.
+    expect(state(est(2026, 11, 6, 20, 59))).toBe('CLOSED');
+    expect(state(est(2026, 11, 6, 21, 0))).toBe('OVERNIGHT');
+    expect(start(est(2026, 11, 6, 23, 30))).toBe(est(2026, 11, 6, 21, 0).toISOString());
+  });
+
+  it('runs the night session until 04:00 ET, anchored to the previous evening', () => {
+    expect(state(est(2026, 11, 7, 3, 59))).toBe('OVERNIGHT');
+    expect(start(est(2026, 11, 7, 3, 59))).toBe(est(2026, 11, 6, 21, 0).toISOString());
+    expect(state(est(2026, 11, 7, 4, 0))).toBe('PRE');
+    expect(start(est(2026, 11, 7, 4, 0))).toBe(est(2026, 11, 7, 4, 0).toISOString());
+  });
+
+  it('walks pre-market, regular and after-hours through a weekday', () => {
+    expect(state(est(2026, 11, 7, 9, 29))).toBe('PRE');
+    expect(state(est(2026, 11, 7, 9, 30))).toBe('REGULAR');
+    expect(start(est(2026, 11, 7, 12, 0))).toBe(est(2026, 11, 7, 9, 30).toISOString());
+    expect(state(est(2026, 11, 7, 16, 0))).toBe('POST');
+    expect(start(est(2026, 11, 7, 19, 59))).toBe(est(2026, 11, 7, 16, 0).toISOString());
+  });
+
+  it('pauses for an hour between 20:00 and 21:00 ET', () => {
+    expect(state(est(2026, 11, 8, 20, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 8, 20, 59))).toBe('CLOSED');
+    expect(state(est(2026, 11, 8, 21, 0))).toBe('OVERNIGHT');
+  });
+
+  it('closes the week on Friday at 20:00 ET and stays closed through the weekend', () => {
+    expect(state(est(2026, 11, 11, 19, 59))).toBe('POST');
+    expect(state(est(2026, 11, 11, 20, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 11, 22, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 12, 10, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 13, 10, 0))).toBe('CLOSED');
+  });
+
+  it('runs no night session into a holiday, nor any session on it', () => {
+    // Christmas 2026 is a Friday.
+    expect(state(est(2026, 11, 24, 21, 30))).toBe('CLOSED');
+    expect(state(est(2026, 11, 25, 2, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 25, 10, 0))).toBe('CLOSED');
+  });
+
+  it('keeps nights closed before the 23/5 launch', () => {
+    // The Wednesday and Thursday before launch.
+    expect(state(est(2026, 11, 2, 22, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 3, 1, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 3, 10, 0))).toBe('REGULAR');
+  });
+
+  it('anchors a summer night session to 21:00 EDT', () => {
+    // Monday 2027-06-14 22:00 EDT = 02:00 UTC on the 15th.
+    const night = new Date(Date.UTC(2027, 5, 15, 2, 0));
+    expect(state(night)).toBe('OVERNIGHT');
+    expect(start(night)).toBe('2027-06-15T01:00:00.000Z');
   });
 });

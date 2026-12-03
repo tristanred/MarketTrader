@@ -90,6 +90,53 @@ export function isRegularSessionOpen(now: Date = new Date()): boolean {
   return isTradingDay(p) && minutes >= 9 * 60 + 30 && minutes < 16 * 60;
 }
 
+/**
+ * When US exchanges began 23/5 trading: Sunday 2026-12-06 21:00 ET. Before this
+ * instant there was no night session, so earlier dates keep their old meaning
+ * and a build deployed ahead of the launch does not announce one early.
+ */
+export const NIGHT_SESSION_LAUNCH = new Date('2026-12-07T02:00:00Z');
+
+/** A session the schedule considers tradable, and the instant it began. */
+export interface OpenSessionWindow {
+  state: 'OVERNIGHT' | 'PRE' | 'REGULAR' | 'POST';
+  start: Date;
+}
+
+/** Where `now` falls in the 23/5 week. See {@link sessionWindowAt}. */
+export type SessionWindow = OpenSessionWindow | { state: 'CLOSED' };
+
+/**
+ * The session `now` falls in under the 23/5 schedule (ET): night 21:00–04:00,
+ * pre-market 04:00–09:30, regular 09:30–16:00, after-hours 16:00–20:00, closed
+ * for the 20:00–21:00 pause, weekends and NYSE holidays. A night session
+ * belongs to the day it leads into, so it only runs when that day is a trading
+ * day: Sunday evening opens the week, Friday evening does not.
+ *
+ * Half-day early closes are not modeled, as elsewhere in this module.
+ */
+export function sessionWindowAt(now: Date = new Date()): SessionWindow {
+  const today = nyParts(now);
+  const minutes = today.hour * 60 + today.minute;
+  const nightsRun = now.getTime() >= NIGHT_SESSION_LAUNCH.getTime();
+
+  if (minutes >= 21 * 60) {
+    return nightsRun && isTradingDay(nextDayParts(today))
+      ? { state: 'OVERNIGHT', start: nyDateAt(today, 21, 0) }
+      : { state: 'CLOSED' };
+  }
+  if (!isTradingDay(today)) return { state: 'CLOSED' };
+  if (minutes < 4 * 60) {
+    return nightsRun
+      ? { state: 'OVERNIGHT', start: nyDateAt(previousDayParts(today), 21, 0) }
+      : { state: 'CLOSED' };
+  }
+  if (minutes < 9 * 60 + 30) return { state: 'PRE', start: nyDateAt(today, 4, 0) };
+  if (minutes < 16 * 60) return { state: 'REGULAR', start: nyDateAt(today, 9, 30) };
+  if (minutes < 20 * 60) return { state: 'POST', start: nyDateAt(today, 16, 0) };
+  return { state: 'CLOSED' };
+}
+
 interface NyParts {
   year: number;
   /** 1-indexed month, matching humans (and the `Date` constructor wants 0-indexed). */

@@ -11,6 +11,11 @@ import type {
   StockSearchResult,
 } from '@markettrader/shared';
 
+/**
+ * The values yahoo-finance2's schema accepts for `marketState`. Keep it a mirror
+ * of that enum, not of {@link MarketState}: a value missing here is what tells
+ * `recoverUnknownMarketState` that validation failed for this reason.
+ */
 const MARKET_STATES = new Set<MarketState>([
   'PRE',
   'PREPRE',

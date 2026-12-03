@@ -120,7 +120,7 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 | `direct-pending-cancel` | Pending cancels go through `cancelPendingTrade` (releases cash *and* shares) | 2, in admin routes |
 | `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
 | `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation |
-| `valuation-counts-bracket-children` | Valuation skips bracket children when adding reserved sells | 2: portfolio and leaderboard |
+| `valuation-counts-bracket-children` | Valuation skips bracket children when adding reserved sells (`holdsOwnReservation`) | Holds |
 | `unbounded-quote-fan-out` | No per-item `getQuote` loops or unbounded `Promise.all` maps | 5 |
 
 ### bootstrap

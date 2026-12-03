@@ -1,5 +1,6 @@
 import { and, eq, inArray, or } from 'drizzle-orm';
 import { schema } from '../db/index.js';
+import { holdsOwnReservation, holdsOwnReservationFilter } from './order-reservation.js';
 
 const { portfolios, trades } = schema;
 
@@ -71,5 +72,29 @@ export async function realized(db: any, price: number) {
   let total = 0;
   const done = await db.select().from(trades).where(eq(trades.status, 'executed'));
   for (const row of done) total += row.quantity * price;
+  return total;
+}
+
+// NEGATIVE: the shared predicate as a query filter.
+export async function valueOfFiltered(db: any, id: string, price: number) {
+  let total = 0;
+  const open = await db
+    .select()
+    .from(trades)
+    .where(and(eq(trades.gamePlayerId, id), inArray(trades.status, ['pending', 'working']), holdsOwnReservationFilter()));
+  for (const row of open) {
+    if (row.direction === 'sell') total += row.quantity * price;
+  }
+  return total;
+}
+
+// NEGATIVE: the shared predicate as a row test.
+export async function valueOfRowTested(db: any, price: number) {
+  let total = 0;
+  const open = await db.select().from(trades).where(inArray(trades.status, ['pending', 'working']));
+  for (const row of open) {
+    if (!holdsOwnReservation(row)) continue;
+    if (row.direction === 'sell') total += row.quantity * price;
+  }
   return total;
 }

@@ -30,7 +30,8 @@ predicate bracketMention(Expr e) {
 
 /**
  * Holds if `f` tests for bracket children: a bracket column used in a
- * comparison, a branch condition, or a Drizzle predicate (`isNull`, `eq`, ...).
+ * comparison, a branch condition, or a Drizzle predicate (`isNull`, `eq`, ...),
+ * or a call to the shared predicate in `services/order-reservation.ts`.
  * A bare mention such as a `.select({ parentTradeId: ... })` projection does not count.
  */
 predicate excludesBracketChildren(Function f) {
@@ -49,6 +50,11 @@ predicate excludesBracketChildren(Function f) {
       c.getCalleeName() = ["isNull", "isNotNull", "eq", "ne", "inArray", "notInArray"] and
       e.getParent*() = c.getAnArgument()
     )
+  )
+  or
+  exists(CallExpr c |
+    c.getCalleeName() = ["holdsOwnReservation", "holdsOwnReservationFilter"] and
+    f = Business::enclosingContainer(c)
   )
 }
 
@@ -71,5 +77,5 @@ where
   f = loop.getContainer() and
   not excludesBracketChildren(f)
 select add,
-  "This adds quantity * price for every open sell order fetched in $@, including bracket take-profit/stop-loss children, which reserve no shares; their position is already counted in holdings. Skip rows where parentTradeId != null && bracketRole !== 'entry'.",
+  "This adds quantity * price for every open sell order fetched in $@, including bracket take-profit/stop-loss children, which reserve no shares; their position is already counted in holdings. Select only rows that pass holdsOwnReservation (services/order-reservation.ts).",
   decl, "this query"

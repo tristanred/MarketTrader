@@ -632,3 +632,112 @@ describe('YahooProvider.getFundamentals', () => {
     ).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
   });
 });
+
+describe('YahooProvider unknown marketState', () => {
+  function stubClient(provider: YahooProvider, stubs: Record<string, unknown>) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (provider as any).client = stubs;
+  }
+
+  /** What yahoo-finance2 throws when a row fails its schema: the raw, uncoerced rows ride along. */
+  function validationError(rows: unknown) {
+    return Object.assign(new Error('Failed Yahoo Schema validation'), {
+      name: 'FailedYahooValidationError',
+      result: rows,
+    });
+  }
+
+  const nightRow = (symbol: string, price: unknown) => ({
+    symbol,
+    regularMarketPrice: price,
+    regularMarketChange: -0.24,
+    regularMarketChangePercent: -0.07,
+    regularMarketPreviousClose: 351.19,
+    marketState: 'OVERNIGHT',
+  });
+
+  it('getQuote still returns the price when only marketState is unrecognised', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, {
+      quote: vi.fn().mockRejectedValue(validationError([nightRow('AAPL', 350.95)])),
+    });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.price).toBe(350.95);
+    expect(quote.changePercent).toBe(-0.07);
+    expect(quote.marketState).toBeUndefined();
+  });
+
+  it('getQuotes still returns every row when only marketState is unrecognised', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, {
+      quote: vi
+        .fn()
+        .mockRejectedValue(validationError([nightRow('AAPL', 350.95), nightRow('SPY', 738.86)])),
+    });
+
+    const quotes = await provider.getQuotes(['AAPL', 'SPY']);
+
+    expect(quotes.get('AAPL')?.price).toBe(350.95);
+    expect(quotes.get('SPY')?.price).toBe(738.86);
+  });
+
+  it('getDetails still returns the price when only marketState is unrecognised', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, {
+      quote: vi.fn().mockRejectedValue(validationError([nightRow('AAPL', 350.95)])),
+    });
+
+    const details = await provider.getDetails('AAPL');
+
+    expect(details.price).toBe(350.95);
+    expect(details.previousClose).toBe(351.19);
+  });
+
+  it('refuses a recovered row whose price is not a positive number', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, {
+      quote: vi.fn().mockRejectedValue(validationError([nightRow('AAPL', '350.95')])),
+    });
+
+    await expect(provider.getQuote('AAPL')).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+  });
+
+  it('drops a batch row whose recovered price is not a positive number', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, {
+      quote: vi
+        .fn()
+        .mockRejectedValue(validationError([nightRow('AAPL', 350.95), nightRow('SPY', -1)])),
+    });
+
+    const quotes = await provider.getQuotes(['AAPL', 'SPY']);
+
+    expect([...quotes.keys()]).toEqual(['AAPL']);
+  });
+
+  it('does not recover a validation failure when marketState is a known value', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    const knownState = { ...nightRow('AAPL', 350.95), marketState: 'REGULAR' };
+    stubClient(provider, {
+      quote: vi.fn().mockRejectedValue(validationError([knownState])),
+    });
+
+    await expect(provider.getQuote('AAPL')).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+  });
+
+  it('warns once per unknown marketState value', async () => {
+    const warn = vi.fn();
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment(), { warn });
+    stubClient(provider, {
+      quote: vi.fn().mockRejectedValue(validationError([nightRow('AAPL', 350.95)])),
+    });
+
+    await provider.getQuote('AAPL');
+    await provider.getQuote('AAPL');
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({ marketState: 'OVERNIGHT' });
+  });
+});

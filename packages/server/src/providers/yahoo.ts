@@ -81,6 +81,15 @@ const RANGE_PARAMS: Record<
   '1y': { lookbackDays: 366, interval: '1d' },
 };
 
+/** The slice of a logger {@link YahooProvider} uses. */
+export interface YahooProviderLogger {
+  warn(obj: Record<string, unknown>, msg: string): void;
+}
+
+function isPositiveFinite(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0;
+}
+
 function is429(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const m = err.message.toLowerCase();
@@ -97,7 +106,8 @@ function is429(err: unknown): boolean {
  *
  * Scoped to display- and analysis-only calls (`searchSymbols`, `getMarketMovers`,
  * `getFundamentals`) deliberately: recovering an unvalidated `getQuote` payload
- * could feed a subtly-wrong price into trade execution (business rule #1).
+ * could feed a subtly-wrong price into trade execution (business rule #1). The
+ * one exception on the quote path is {@link YahooProvider.recoverUnknownMarketState}.
  */
 function recoverYahooValidationResult(err: unknown): unknown {
   if (
@@ -126,12 +136,78 @@ function recoverYahooValidationResult(err: unknown): unknown {
 export class YahooProvider implements StockProvider {
   private readonly client: InstanceType<typeof YahooFinance>;
   private rateLimitedUntil = 0;
+  private readonly warnedMarketStates = new Set<string>();
 
-  constructor(private readonly config: ConfigReader) {
+  constructor(
+    private readonly config: ConfigReader,
+    private readonly logger?: YahooProviderLogger,
+  ) {
     this.client = new YahooFinance({
       validation: { logErrors: false },
       suppressNotices: ['yahooSurvey'],
     });
+  }
+
+  /**
+   * The raw rows of a quote call that failed validation while carrying a
+   * `marketState` the library's schema does not list, or `undefined` for any
+   * other failure. The schema pins that field to an enum, so a session name
+   * Yahoo adds (23/5 trading) would otherwise fail every quote for as long as
+   * it is reported. Rows come back unvalidated: callers must check each field
+   * they read. Each unknown value is logged once.
+   */
+  private recoverUnknownMarketState(err: unknown): Record<string, unknown>[] | undefined {
+    const result = recoverYahooValidationResult(err);
+    const rows = (Array.isArray(result) ? result : [result]).filter(
+      (row): row is Record<string, unknown> => row !== null && typeof row === 'object',
+    );
+    const unknownStates = new Set<string>();
+    for (const row of rows) {
+      const state = row.marketState;
+      if (typeof state === 'string' && !(MARKET_STATES as Set<string>).has(state)) {
+        unknownStates.add(state);
+      }
+    }
+    if (unknownStates.size === 0) return undefined;
+
+    for (const marketState of unknownStates) {
+      if (this.warnedMarketStates.has(marketState)) continue;
+      this.warnedMarketStates.add(marketState);
+      this.logger?.warn(
+        { marketState },
+        'Yahoo reported an unknown marketState; quotes are served without schema validation',
+      );
+    }
+    return rows;
+  }
+
+  /**
+   * One symbol's quote row for {@link getQuote} and {@link getDetails}. Throws
+   * `RATE_LIMITED` on a 429, `SYMBOL_NOT_FOUND` when the row has no price, and
+   * `PROVIDER_ERROR` otherwise — including a recovered row whose price is unusable.
+   */
+  private async fetchQuoteRow(symbol: string): Promise<Record<string, unknown>> {
+    let result: unknown;
+    let recovered = false;
+    try {
+      result = await this.client.quote(symbol);
+    } catch (err) {
+      if (is429(err)) this.trip429();
+      const rows = this.recoverUnknownMarketState(err);
+      if (!rows) throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
+      result = rows;
+      recovered = true;
+    }
+
+    // `quote()` may return undefined or an array when given a single string in some edge cases.
+    const row: unknown = Array.isArray(result) ? result[0] : result;
+    if (!row || typeof row !== 'object' || !('regularMarketPrice' in row) || row.regularMarketPrice == null) {
+      throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
+    }
+    if (recovered && !isPositiveFinite(row.regularMarketPrice)) {
+      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
+    }
+    return row as Record<string, unknown>;
   }
 
   private throwIfRateLimited(): void {
@@ -154,31 +230,17 @@ export class YahooProvider implements StockProvider {
   async getQuote(symbol: string): Promise<StockQuote> {
     this.throwIfRateLimited();
 
-    let result: Awaited<ReturnType<typeof this.client.quote>>;
-    try {
-      result = await this.client.quote(symbol);
-    } catch (err) {
-      if (is429(err)) this.trip429();
-      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
-    }
-
-    // `quote()` may return undefined or an array when given a single string in some edge cases.
-    const row = Array.isArray(result) ? result[0] : result;
-    if (!row || typeof row !== 'object' || !('regularMarketPrice' in row) || row.regularMarketPrice == null) {
-      throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
-    }
-
-    const marketState = asMarketState((row as { marketState?: unknown }).marketState);
-    const r = row as Record<string, unknown>;
+    const r = await this.fetchQuoteRow(symbol);
+    const marketState = asMarketState(r.marketState);
     const volume = r.regularMarketVolume;
     const open = r.regularMarketOpen;
     const high = r.regularMarketDayHigh;
     const low = r.regularMarketDayLow;
     return {
-      symbol: typeof row.symbol === 'string' ? row.symbol : symbol,
-      price: row.regularMarketPrice as number,
-      change: (row.regularMarketChange as number | undefined) ?? 0,
-      changePercent: (row.regularMarketChangePercent as number | undefined) ?? 0,
+      symbol: typeof r.symbol === 'string' ? r.symbol : symbol,
+      price: r.regularMarketPrice as number,
+      change: toNum(r.regularMarketChange) ?? 0,
+      changePercent: toNum(r.regularMarketChangePercent) ?? 0,
       fetchedAt: new Date().toISOString(),
       ...(marketState && { marketState }),
       ...(typeof volume === 'number' && { volume }),
@@ -196,6 +258,7 @@ export class YahooProvider implements StockProvider {
     this.throwIfRateLimited();
 
     let rows: Map<string, unknown>;
+    let recovered = false;
     try {
       // Validated batch (same trade-safety discipline as getQuote — these rows
       // are written into the shared price cache). `return: 'map'` keys by symbol.
@@ -218,7 +281,16 @@ export class YahooProvider implements StockProvider {
       );
     } catch (err) {
       if (is429(err)) this.trip429();
-      throw new StockProviderError('PROVIDER_ERROR', 'Yahoo Finance batch quote failed');
+      const recoveredRows = this.recoverUnknownMarketState(err);
+      if (!recoveredRows) {
+        throw new StockProviderError('PROVIDER_ERROR', 'Yahoo Finance batch quote failed');
+      }
+      // The error carries the rows as an array whatever `return` asked for.
+      rows = new Map();
+      for (const row of recoveredRows) {
+        if (typeof row.symbol === 'string') rows.set(row.symbol, row);
+      }
+      recovered = true;
     }
 
     const fetchedAt = new Date().toISOString();
@@ -227,6 +299,7 @@ export class YahooProvider implements StockProvider {
       const row = raw as Record<string, unknown>;
       // Skip rows without a usable price — no partial quotes in the cache.
       if (row.regularMarketPrice == null) continue;
+      if (recovered && !isPositiveFinite(row.regularMarketPrice)) continue;
       const marketState = asMarketState(row.marketState);
       const volume = row.regularMarketVolume;
       const open = row.regularMarketOpen;
@@ -235,8 +308,8 @@ export class YahooProvider implements StockProvider {
       out.set(sym, {
         symbol: typeof row.symbol === 'string' ? row.symbol : sym,
         price: row.regularMarketPrice as number,
-        change: (row.regularMarketChange as number | undefined) ?? 0,
-        changePercent: (row.regularMarketChangePercent as number | undefined) ?? 0,
+        change: toNum(row.regularMarketChange) ?? 0,
+        changePercent: toNum(row.regularMarketChangePercent) ?? 0,
         fetchedAt,
         ...(marketState && { marketState }),
         ...(typeof volume === 'number' && { volume }),
@@ -251,20 +324,7 @@ export class YahooProvider implements StockProvider {
   async getDetails(symbol: string): Promise<StockDetails> {
     this.throwIfRateLimited();
 
-    let result: Awaited<ReturnType<typeof this.client.quote>>;
-    try {
-      result = await this.client.quote(symbol);
-    } catch (err) {
-      if (is429(err)) this.trip429();
-      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
-    }
-
-    const row = Array.isArray(result) ? result[0] : result;
-    if (!row || typeof row !== 'object' || !('regularMarketPrice' in row) || row.regularMarketPrice == null) {
-      throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
-    }
-
-    const r = row as Record<string, unknown>;
+    const r = await this.fetchQuoteRow(symbol);
     const marketState = asMarketState(r.marketState);
     const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined);
     const str = (v: unknown): string | undefined =>

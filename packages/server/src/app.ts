@@ -107,14 +107,15 @@ export async function buildApp(
     llmClient = createLlmClient(),
     ...fastifyOpts
   } = opts;
-  const provider = injectedProvider ?? new CachedProvider(db, createProvider(runtimeConfig), runtimeConfig);
+  const app = Fastify(fastifyOpts);
+  const provider =
+    injectedProvider ?? new CachedProvider(db, createProvider(runtimeConfig, app.log), runtimeConfig);
   const marketStatusProvider =
     injectedMarketStatus ??
     new CachedMarketStatus(
       createMarketStatusProvider(provider),
       () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'),
     );
-  const app = Fastify(fastifyOpts);
 
   // @fastify/websocket MUST be registered before any routes
   await registerWebsocket(app);

@@ -18,6 +18,7 @@ A virtual stock trading tournament platform. Groups of friends create a **game**
 
 - Market, limit, stop, stop-limit, and bracket (take-profit + stop-loss) orders, day or GTC
 - Market-hours aware: orders placed while the market is closed settle at the next open
+- Ready for 23/5 trading: pre-market, after-hours and the night session can each count as open, and an order fills at that session's own price
 - Live portfolio value and P&L, plus full trade history
 
 **Research**

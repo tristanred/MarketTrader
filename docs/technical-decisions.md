@@ -491,3 +491,44 @@ Request-scoped failures (`TIMEOUT`, `TRUNCATED`, `INVALID_OUTPUT`, `REFUSED`, `U
 **Revisit when:** the deployment runs more than one server process (the busy set, single-flight, `lastFailure`, the breaker, and the ceiling then need a shared store or `pending`-row reservations), or the default moves to a paid model (the ceiling becomes a cost control and should probably be priced in tokens, not calls).
 
 **See also:** `docs/design.md` → Stock analysis; `docs/superpowers/specs/2026-10-17-stock-analysis-design.md`.
+
+---
+
+## ADR-020: 23/5 Trading — One Clock Schedule, Session Prices, and a Fill Gate
+
+**Date:** 2026-12-02
+**Status:** Accepted
+
+**Context:** Nasdaq and NYSE Arca start 23/5 trading on Sunday 2026-12-06 at 21:00 ET, conditional on market-data readiness. The week then runs Sunday 21:00 to Friday 20:00 ET: night 21:00–04:00, pre-market 04:00–09:30, regular 09:30–16:00, after-hours 16:00–20:00, and a pause from 20:00 to 21:00. A night session belongs to the trading day it leads into and runs only when that day is a business day. The official close is still the 16:00 auction. Before this change the code had no night state, kept its clock schedule in two places, and — with `MARKET_HOURS_INCLUDE_EXTENDED=true` — filled pre-market and after-hours orders at the last regular-session price, because the Yahoo provider read only `regularMarketPrice`.
+
+**Decision:** Support "23/5 where prices exist". An order fills in a session only at a price printed in that session. The night session is recognised everywhere, and it fills only when the provider returns a price printed that night; otherwise the order waits like any closed-market order.
+
+**One schedule.** `sessionWindowAt(now)` in `services/market-calendar.ts` is the only clock: it returns the session and the instant it began, and knows the pause, weekends, NYSE holidays, and the "night only before a business day" rule. `NIGHT_SESSION_LAUNCH` (`2026-12-07T02:00:00Z`) keeps nights `CLOSED` before the launch, so a build deployed early announces nothing. `MarketState` gains `OVERNIGHT`.
+
+**Status is the schedule first, the upstream inside the day.** `ScheduledMarketStatus` wraps the cached Yahoo or Alpaca status. The schedule answers `OVERNIGHT` and `CLOSED` itself and asks the upstream only inside the 04:00–20:00 trading day, where the upstream still decides, so half-days and unscheduled closures come through. If the upstream fails there, or Yahoo's probe quote is stale or names no session, the schedule answers. The wrapper sits outside the status cache: a session boundary is a clock fact, and a cached upstream answer must not carry the old session across it. The trade route uses the same fallback, where it used to fill as if the market were open when the status lookup failed.
+
+**Quotes say which session their price is from.** `StockQuote` gains `priceAt` (when the price was printed) and `priceSession`. With `MARKET_HOURS_INCLUDE_EXTENDED` on, `YahooProvider` returns the newest of the regular, pre-market and after-hours prints. `priceSession` comes from the **field** the price was read from, not from its timestamp: Yahoo stamps the regular close at or after 16:00:00 (SPY 16:00:00, F 16:04:14 on 2026-12-02), so a timestamp alone would pass the close off as an after-hours print. Yahoo has no overnight field; its client library documents that the after-hours fields carry the overnight price, so a print whose time falls in a night window is labelled `OVERNIGHT`. `change` and `changePercent` always describe the regular session (Discover, the analysis prompt, the ticker tape and search rely on that); `StockDetails` carries the session's own move as `sessionChange` / `sessionChangePercent`. With the option off, quotes are what they were. Both new fields are columns on `stock_price_cache`, written in the same statement as the price they describe.
+
+**The fill gate.** Outside the regular session a fill needs `priceSession` equal to the open session (when the provider names one) **and** `priceAt` no older than that session's start (`hasSessionPrice`, `services/trading-hours.ts`). Otherwise the symbol is treated as closed: the order is queued under `MARKET_HOURS_MODE=pending`, refused with `409 NO_SESSION_PRICE` under `disabled`, and skipped by the pending-order settler and the trigger evaluator until a later tick. The regular session, `instant` mode and the admin force-execute are unchanged.
+
+**Policy.** `MARKET_HOURS_INCLUDE_OVERNIGHT` (live, default `false`) counts the night session as open, and is effective only together with `MARKET_HOURS_INCLUDE_EXTENDED`. It is the off-switch if night prints turn out thin or wrong. `GET /market/status` returns `tradingOpen`, the policy applied to the current state, so the client does not re-derive it.
+
+**An unknown `marketState` no longer breaks quotes.** `yahoo-finance2` validates `marketState` against a six-value enum, and a validation failure used to become `PROVIDER_ERROR` for every quote. The provider now recovers the rows when the only unknown is that enum value, logs the value once, and checks every price it returns is finite and positive.
+
+**Alternatives considered:**
+- **Timestamp-only gate** (`priceAt` ≥ session start) — rejected. The 16:00+ stamp on the regular close passes it.
+- **Trust the upstream state at night** — rejected. Yahoo's night states were `POSTPOST`/`PREPRE` before the launch and are unverified after it; Alpaca's clock has no night state.
+- **Mirror the exchanges' limit-only rule for the night session** — rejected. Business Rule 1 (market orders fill at the last price, no order book) stays; the gate already demands a real night print.
+- **An in-memory map from symbol to print time**, like the one used for `marketState` — rejected. An admin price override, a failed upsert or interleaved writers can pair a price with the wrong print; columns on the row cannot.
+- **A second price source for nights** (Alpaca's overnight feed) — deferred until the night data check below says Yahoo is not enough.
+
+**Consequences:**
+- **Valuation follows the session price.** With extended hours on, the leaderboard, portfolio snapshots and final standings value holdings at pre-market, after-hours and night prints, because they read `stock_price_cache.price`. That is consistent with fills. Turning the option on mid-game changes the rules for every player.
+- **Night fills depend on unverified data.** Whether Yahoo's unofficial API publishes night prints is not yet observed. If it does, night trading works once the two options are on. If not, night orders keep queueing. The check: after 21:00 ET on a trading night, confirm `quote()` does not throw, what `marketState` reads, and whether `postMarketTime` advances.
+- **The schedule does not model half-days.** Under Yahoo status the early close comes from Yahoo, and the gate's `priceSession` check keeps the 13:00 close from filling as an after-hours price. Under `static` status a half-day is not seen.
+- **Alpaca quotes carry no `priceAt`,** so under `STOCK_PROVIDER=alpaca` nothing fills outside regular hours.
+- **Deployment.** No proxy route or process change. One optional environment variable, and one migration (two nullable columns) that runs at boot. Both options are live, so an admin turns them on in `/admin/config`.
+
+**Revisit when:** the exchanges move the launch (`NIGHT_SESSION_LAUNCH` is one line), the night data check fails (add a night price source), or half-days need to be right under the `static` status provider.
+
+**See also:** `docs/design.md` → Trading sessions; issue #46.

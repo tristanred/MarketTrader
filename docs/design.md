@@ -234,8 +234,8 @@ option in `packages/server/src/config/registry.ts` — with the effective value,
 from (default / environment / override), and whether it can change live. Secrets report only
 whether they are set; URL credentials are masked.
 
-Live options (cache TTLs, rate-limit backoff, stale-trade policy, market-hours mode and extended
-hours, login-throttle thresholds, worker intervals, watchlist and poller caps) live in
+Live options (cache TTLs, rate-limit backoff, stale-trade policy, market-hours mode, extended
+hours and the night session, login-throttle thresholds, worker intervals, watchlist and poller caps) live in
 `liveBootConfig` rather than `env` and are read through the app's injected `RuntimeConfig`. An
 override is a `system_settings` row keyed `config.override.<KEY>`, audited as
 `system.config.override` / `system.config.reset`, applied from the next read, re-applied at boot
@@ -355,7 +355,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 ## Key Business Rules
 
-1. **Trade execution is immediate.** Orders fill instantly at the last fetched price. No order book, no bid/ask spread (MVP).
+1. **Trade execution is immediate.** Orders fill instantly at the last fetched price. No order book, no bid/ask spread (MVP). Outside the regular session that price must have been printed in the session that is open (Trading sessions).
 2. **No short selling.** Players can only sell shares they own.
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
@@ -379,9 +379,36 @@ Both browser hooks (`useGameSocket`, `useIndicesSocket`) reconnect through `Reco
 
 Once the attempt budget is spent the hook stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
 
+### Trading sessions
+
+US exchanges trade 23 hours a day, five days a week (ADR-020). In Eastern Time:
+
+| Session | Hours | `MarketState` | Counts as open when |
+|---|---|---|---|
+| Night | 21:00–04:00, only before a trading day | `OVERNIGHT` | `MARKET_HOURS_INCLUDE_EXTENDED` and `MARKET_HOURS_INCLUDE_OVERNIGHT` |
+| Pre-market | 04:00–09:30 | `PRE` | `MARKET_HOURS_INCLUDE_EXTENDED` |
+| Regular | 09:30–16:00 | `REGULAR` | always |
+| After-hours | 16:00–20:00 | `POST` | `MARKET_HOURS_INCLUDE_EXTENDED` |
+| Pause, weekend, holiday | 20:00–21:00; Fri 20:00 to Sun 21:00 | `CLOSED` | never |
+
+`sessionWindowAt` (`services/market-calendar.ts`) is the one schedule. The market status asks it
+first and asks Yahoo or Alpaca only inside the 04:00–20:00 trading day (`ScheduledMarketStatus`).
+`GET /market/status` returns the state plus `tradingOpen`, the two options applied to it. Both
+options are live and default to off, so by default only the regular session is open.
+
+A quote says when and in which session its price was printed (`priceAt`, `priceSession`). Outside
+the regular session an order fills only at a price printed in the session that is open. If the
+stock has not traded in it yet, a market order is queued (`MARKET_HOURS_MODE=pending`) or refused
+with `409 NO_SESSION_PRICE` (`disabled`), and queued and resting orders wait for a later worker
+tick. With extended hours on, holdings are valued at those session prices too.
+
+The status pill names the session (`MARKET OPEN`, `PRE-MARKET`, `AFTER HOURS`, `NIGHT SESSION`,
+`MARKET CLOSED`) and its dot pulses while `tradingOpen` is true. The quote view tags a price from
+outside the regular session and shows that session's move under the day's.
+
 ### Price chart
 
-`ChartCanvas` (`frontend/src/components/StockChart.tsx`) draws `GET /stocks/:symbol/history` as a line, area or candlestick series, with an optional volume pane. The choice is a per-browser preference in `chartPrefsStore` (localStorage key `mt:chart`). History bars carry optional `open/high/low/volume`, and a provider that only has closes renders flat candles. The response's `barSeconds` (from `RANGE_BAR_SECONDS` in `providers/interface.ts`) lets the client fold live ticks into the current candle during regular hours.
+`ChartCanvas` (`frontend/src/components/StockChart.tsx`) draws `GET /stocks/:symbol/history` as a line, area or candlestick series, with an optional volume pane. The choice is a per-browser preference in `chartPrefsStore` (localStorage key `mt:chart`). History bars carry optional `open/high/low/volume`, and a provider that only has closes renders flat candles. The response's `barSeconds` (from `RANGE_BAR_SECONDS` in `providers/interface.ts`) lets the client fold live ticks into the current candle. A tick is drawn only while trading is open and only if it was printed in the open session, so a stock that has not traded after hours does not grow a flat line from its close. The `1d` range covers the sessions that count as open: 09:30–16:00 ET by default, 04:00–20:00 with extended hours, and from 21:00 the evening before with the night session.
 
 Inside a game the chart also overlays the viewer's own executed trades as buy/sell markers, snapped to the plotted bar at or before each fill, plus a dashed avg-cost line for a held position. A `trade_executed` event for the viewer's own user id refreshes both. Note that that event's `playerId` is a *user* id.
 
@@ -404,7 +431,7 @@ These are candidates for future design cycles. None are committed.
 | Question | Status |
 |---|---|
 | Should games be public (discoverable) or private (join by ID only)? | **Resolved 2026-08-13** — both. Public by default with a per-game private opt-out, plus invite links for either. Private games require the invite code to join (enforced server-side on `POST /games/:id/join`, not just at the `/games/by-code/:code` lookup) — raw ID alone is not sufficient once a game is private. |
-| What happens to stock price cache when market is closed? | Use last known price, mark as "stale" |
+| What happens to stock price cache when market is closed? | **Resolved 2026-12-02** — it keeps the last price, and each row records when and in which session that price was printed (`price_at`, `price_session`). Valuation uses it as is; a fill outside the regular session needs a print from the open session (Trading sessions, ADR-020). `stale` means something else: the row was served because the provider was rate-limited. |
 | Should there be a rate limit on trades per player per game? | **Resolved 2026-10-14** — per user rather than per game: `LIMIT_TRADES_PER_MINUTE` (60/min, live, overridable per user). See User limits. |
 
 ---
@@ -458,7 +485,8 @@ value, and any backfill of `expiresAt` for rows already resting in production.
 
 `expiresAt` for a `day`-TIF order is stamped from `nextSessionClose`
 (`services/market-calendar.ts`), which models regular and extended hours but not
-NYSE half-day early closes. A day order placed the day after Thanksgiving
+NYSE half-day early closes. (`sessionWindowAt` does not model them either; under
+Yahoo status the early close comes from Yahoo — see ADR-020.) A day order placed the day after Thanksgiving
 expires roughly three hours late. Bounded and documented at the call site;
 fixing it means teaching the market calendar about early closes.
 

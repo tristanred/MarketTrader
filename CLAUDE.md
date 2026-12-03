@@ -311,7 +311,7 @@ every client behind the proxy in one rate-limit bucket.
 
 Additional vars rarely need touching (defined in `env.ts`, most also documented
 in `.env.example`): the `MARKET_*` family (hours mode, status provider, extended
-hours), the `STOCK_*_MS` resilience tunables (cache TTLs, rate-limit backoff,
+hours, night session), the `STOCK_*_MS` resilience tunables (cache TTLs, rate-limit backoff,
 stale-trade policy), the `LOGIN_*` family (per-account login throttle),
 `PENDING_ORDERS_TICK_MS`, `PORTFOLIO_SNAPSHOT_INTERVAL_MS`, `DISCOVER_REFRESH_INTERVAL_MS`,
 `WS_HEARTBEAT_INTERVAL_MS`, `WS_REVALIDATE_INTERVAL_MS`, `PRICE_POLLER_MAX_SYMBOLS`,
@@ -382,7 +382,11 @@ pnpm --filter server db:studio     # open Drizzle Studio
 
 1. Market orders fill immediately at the last fetched price (no order book). Limit/stop/bracket
    orders rest as `working` rows filled by the trigger worker; orders placed while the market is
-   closed are `pending` and settle at next open (`services/working-order.ts`, `pending-trade.ts`)
+   closed are `pending` and settle at next open (`services/working-order.ts`, `pending-trade.ts`).
+   Outside the regular session a fill needs a price printed in the session that is open
+   (`hasSessionPrice`, `services/trading-hours.ts`): never fill a pre-market, after-hours or night
+   order at the last regular close. One schedule decides the session — `sessionWindowAt` in
+   `services/market-calendar.ts` (ADR-020); do not add a second clock.
 2. No short selling — players can only sell shares they own
 3. No fractional shares — quantity must be a positive integer ≥ 1
 4. Buy requires `quantity × price ≤ cashBalance`

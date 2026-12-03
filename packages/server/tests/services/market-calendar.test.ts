@@ -4,6 +4,7 @@ import {
   lastCompletedTradingSession,
   mostRecentTradingSession,
   sessionWindowAt,
+  tradingDayWindow,
 } from '../../src/services/market-calendar.js';
 
 /**
@@ -126,6 +127,78 @@ describe('session boundaries', () => {
 function est(year: number, monthIdx: number, day: number, h: number, m: number): Date {
   return new Date(Date.UTC(year, monthIdx, day, h + 5, m));
 }
+
+describe('tradingDayWindow', () => {
+  const REGULAR_ONLY = { includeExtended: false, includeOvernight: false };
+  const EXTENDED = { includeExtended: true, includeOvernight: false };
+  const ALL = { includeExtended: true, includeOvernight: true };
+
+  // Tuesday 2026-12-08 is two days after the 23/5 launch.
+  it('is the regular session when extended hours do not count', () => {
+    const now = est(2026, 11, 8, 18, 0);
+    expect(tradingDayWindow(now, REGULAR_ONLY)).toEqual(mostRecentTradingSession(now));
+    expect(tradingDayWindow(now, { includeExtended: false, includeOvernight: true })).toEqual(
+      mostRecentTradingSession(now),
+    );
+  });
+
+  it('runs from 04:00 to now while an extended day is in progress', () => {
+    const now = est(2026, 11, 8, 18, 0);
+    expect(tradingDayWindow(now, EXTENDED)).toEqual({
+      start: est(2026, 11, 8, 4, 0),
+      end: now,
+      isoDate: '2026-12-08',
+    });
+  });
+
+  it('is the whole previous 04:00–20:00 day before 04:00 and at the weekend', () => {
+    const monday = { start: est(2026, 11, 7, 4, 0), end: est(2026, 11, 7, 20, 0), isoDate: '2026-12-07' };
+    expect(tradingDayWindow(est(2026, 11, 8, 3, 0), EXTENDED)).toEqual(monday);
+
+    expect(tradingDayWindow(est(2026, 11, 12, 12, 0), EXTENDED)).toEqual({
+      start: est(2026, 11, 11, 4, 0),
+      end: est(2026, 11, 11, 20, 0),
+      isoDate: '2026-12-11',
+    });
+  });
+
+  it('ends at 20:00 once the extended day is over', () => {
+    expect(tradingDayWindow(est(2026, 11, 8, 20, 30), EXTENDED).end).toEqual(est(2026, 11, 8, 20, 0));
+  });
+
+  it('starts at 21:00 the evening before when the night session counts', () => {
+    const fromMondayNight = est(2026, 11, 7, 21, 0);
+    for (const now of [est(2026, 11, 8, 3, 0), est(2026, 11, 8, 12, 0)]) {
+      expect(tradingDayWindow(now, ALL)).toEqual({
+        start: fromMondayNight,
+        end: now,
+        isoDate: '2026-12-08',
+      });
+    }
+  });
+
+  it("moves to the next day's window when its night session opens", () => {
+    const now = est(2026, 11, 8, 22, 0);
+    expect(tradingDayWindow(now, ALL)).toEqual({
+      start: est(2026, 11, 8, 21, 0),
+      end: now,
+      isoDate: '2026-12-09',
+    });
+  });
+
+  it('stays on Friday after 21:00, when no night session follows', () => {
+    expect(tradingDayWindow(est(2026, 11, 11, 21, 30), ALL)).toEqual({
+      start: est(2026, 11, 10, 21, 0),
+      end: est(2026, 11, 11, 20, 0),
+      isoDate: '2026-12-11',
+    });
+  });
+
+  it('has no night part before the 23/5 launch, and one from the launch night on', () => {
+    expect(tradingDayWindow(est(2026, 11, 4, 12, 0), ALL).start).toEqual(est(2026, 11, 4, 4, 0));
+    expect(tradingDayWindow(est(2026, 11, 7, 10, 0), ALL).start).toEqual(est(2026, 11, 6, 21, 0));
+  });
+});
 
 describe('sessionWindowAt (23/5 schedule)', () => {
   const state = (d: Date) => sessionWindowAt(d).state;

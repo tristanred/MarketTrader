@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { YahooProvider } from '../../src/providers/yahoo.js';
 import { StockProviderError } from '../../src/providers/index.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
@@ -274,6 +274,57 @@ describe('YahooProvider.getHistory', () => {
       { time: 1000, open: 1, high: 3, low: 0.5, close: 2, volume: 100 },
       { time: 2000, close: 2.5 },
     ]);
+  });
+
+  describe('1d window', () => {
+    // Tuesday 2026-12-08 18:00 ET, after-hours, two days after the 23/5 launch.
+    const NOW = new Date('2026-12-08T23:00:00Z');
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(NOW);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function requestedWindow(config: RuntimeConfig): Promise<{ period1: Date; period2: Date }> {
+      const provider = new YahooProvider(config);
+      const chart = vi.fn().mockResolvedValue({ quotes: [] });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = { chart };
+      await provider.getHistory('AAPL', '1d');
+      return chart.mock.calls[0]![1] as { period1: Date; period2: Date };
+    }
+
+    it('asks for the regular session by default', async () => {
+      const window = await requestedWindow(RuntimeConfig.fromEnvironment());
+
+      expect(window.period1).toEqual(new Date('2026-12-08T14:30:00Z'));
+      expect(window.period2).toEqual(new Date('2026-12-08T21:00:00Z'));
+    });
+
+    it('asks for the day from 04:00 ET when extended hours count', async () => {
+      const window = await requestedWindow(
+        RuntimeConfig.fromEnvironment({ MARKET_HOURS_INCLUDE_EXTENDED: true }),
+      );
+
+      expect(window.period1).toEqual(new Date('2026-12-08T09:00:00Z'));
+      expect(window.period2).toEqual(NOW);
+    });
+
+    it('asks from 21:00 ET the evening before when the night session counts too', async () => {
+      const window = await requestedWindow(
+        RuntimeConfig.fromEnvironment({
+          MARKET_HOURS_INCLUDE_EXTENDED: true,
+          MARKET_HOURS_INCLUDE_OVERNIGHT: true,
+        }),
+      );
+
+      expect(window.period1).toEqual(new Date('2026-12-08T02:00:00Z'));
+      expect(window.period2).toEqual(NOW);
+    });
   });
 });
 

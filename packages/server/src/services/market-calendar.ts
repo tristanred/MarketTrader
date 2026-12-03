@@ -137,6 +137,54 @@ export function sessionWindowAt(now: Date = new Date()): SessionWindow {
   return { state: 'CLOSED' };
 }
 
+/** Which sessions beyond the regular one count as open for trading. */
+export interface SessionPolicy {
+  /** Pre-market and after-hours (`MARKET_HOURS_INCLUDE_EXTENDED`). */
+  includeExtended: boolean;
+  /** The night session (`MARKET_HOURS_INCLUDE_OVERNIGHT`); ignored unless `includeExtended`. */
+  includeOvernight: boolean;
+}
+
+/**
+ * The window a one-day chart covers under `policy`: the most recent trading
+ * day, up to `now` while it is in progress. Regular-only, that is
+ * {@link mostRecentTradingSession}. With extended hours it is 04:00–20:00 ET,
+ * and with the night session it starts at 21:00 ET the evening before and
+ * rolls to the next day when that day's night session opens.
+ */
+export function tradingDayWindow(now: Date, policy: SessionPolicy): TradingSession {
+  if (!policy.includeExtended) return mostRecentTradingSession(now);
+
+  const today = nyParts(now);
+  const minutes = today.hour * 60 + today.minute;
+  const withNight = policy.includeOvernight;
+  const dayStart = (day: NyParts): Date => {
+    const night = nyDateAt(previousDayParts(day), 21, 0);
+    return withNight && night.getTime() >= NIGHT_SESSION_LAUNCH.getTime()
+      ? night
+      : nyDateAt(day, 4, 0);
+  };
+
+  if (withNight && sessionWindowAt(now).state === 'OVERNIGHT' && minutes >= 21 * 60) {
+    const tomorrow = nextDayParts(today);
+    return { start: dayStart(tomorrow), end: now, isoDate: isoDate(tomorrow) };
+  }
+
+  const inProgress = isTradingDay(today) && minutes >= (withNight ? 0 : 4 * 60);
+  let day = today;
+  if (!inProgress) {
+    // 14 days covers the longest NYSE holiday gap, as in `mostRecentTradingSession`.
+    day = previousDayParts(today);
+    for (let i = 0; i < 14 && !isTradingDay(day); i += 1) day = previousDayParts(day);
+  }
+  const close = nyDateAt(day, 20, 0);
+  return {
+    start: dayStart(day),
+    end: inProgress && now.getTime() < close.getTime() ? now : close,
+    isoDate: isoDate(day),
+  };
+}
+
 interface NyParts {
   year: number;
   /** 1-indexed month, matching humans (and the `Date` constructor wants 0-indexed). */

@@ -33,7 +33,8 @@ function asMarketState(raw: unknown): MarketState | undefined {
 import type { StockFundamentals, StockProvider } from './interface.js';
 import { StockProviderError } from './interface.js';
 import type { ConfigReader } from '../config/runtime-config.js';
-import { mostRecentTradingSession, sessionWindowAt } from '../services/market-calendar.js';
+import { sessionWindowAt, tradingDayWindow } from '../services/market-calendar.js';
+import { sessionPolicy } from '../services/trading-hours.js';
 import { isTradableSymbol } from '../services/symbol.js';
 
 const SCREENER_IDS = {
@@ -479,13 +480,15 @@ export class YahooProvider implements StockProvider {
     const { lookbackDays, interval } = RANGE_PARAMS[range];
 
     // For the intraday "1D" range, anchor the window to the most recent
-    // NYSE regular session instead of "now − 1 day". Without this, weekend
-    // and pre-market viewers get an empty chart — Yahoo returns no bars
-    // when the requested window covers no trading minutes.
+    // trading day instead of "now − 1 day". Without this, weekend and
+    // closed-hours viewers get an empty chart — Yahoo returns no bars
+    // when the requested window covers no trading minutes. The day is as
+    // wide as the sessions that count as open, so the chart shows the
+    // prints orders fill at.
     let period1: Date;
     let period2: Date | undefined;
     if (range === '1d') {
-      const session = mostRecentTradingSession();
+      const session = tradingDayWindow(new Date(), sessionPolicy(this.config));
       period1 = session.start;
       period2 = session.end;
     } else {

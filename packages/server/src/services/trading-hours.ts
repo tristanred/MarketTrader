@@ -1,14 +1,8 @@
 import type { MarketState, StockQuote } from '@markettrader/shared';
 import type { ConfigReader } from '../config/runtime-config.js';
-import { sessionWindowAt } from './market-calendar.js';
+import { sessionWindowAt, type SessionPolicy } from './market-calendar.js';
 
-/** Which sessions beyond the regular one count as open for trading. */
-export interface SessionPolicy {
-  /** Pre-market and after-hours (`MARKET_HOURS_INCLUDE_EXTENDED`). */
-  includeExtended: boolean;
-  /** The night session (`MARKET_HOURS_INCLUDE_OVERNIGHT`); ignored unless `includeExtended`. */
-  includeOvernight: boolean;
-}
+export type { SessionPolicy };
 
 /** The live {@link SessionPolicy}. Read it per use, so an admin override applies at once. */
 export function sessionPolicy(config: ConfigReader): SessionPolicy {

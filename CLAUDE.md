@@ -387,7 +387,9 @@ pnpm --filter server db:studio     # open Drizzle Studio
 3. No fractional shares — quantity must be a positive integer ≥ 1
 4. Buy requires `quantity × price ≤ cashBalance`
 5. Trades only accepted when `game.status === 'active'`
-6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`
+6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`, plus the cash and shares open orders
+   took out of those at placement. A bracket's take-profit/stop-loss legs took nothing
+   (`holdsOwnReservation` in `services/order-reservation.ts`) — never add them back
 7. Leaderboard rank = descending portfolio value
 
 ---

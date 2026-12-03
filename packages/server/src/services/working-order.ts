@@ -15,6 +15,7 @@ import { executeTrade, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
+import type { FillOptions } from './trading-hours.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -611,7 +612,7 @@ export type EvaluateOutcome =
 
 /**
  * Walks every eligible `working` row in active games, fetches a fresh quote
- * per symbol, and:
+ * per symbol (skipping symbols whose quote `options.canFill` refuses), and:
  *  - fills orders whose trigger condition is met (uses `executeTrade` with
  *    `existingTradeId` so reservations are released atomically),
  *  - flips a stop_limit's `stopTriggeredAt` on first cross (no fill yet —
@@ -626,6 +627,7 @@ export type EvaluateOutcome =
 export async function evaluateTriggers(
   db: Db,
   provider: StockProvider,
+  options: FillOptions = {},
 ): Promise<EvaluateOutcome[]> {
   const { games, trades } = schema;
   const outcomes: EvaluateOutcome[] = [];
@@ -670,6 +672,9 @@ export async function evaluateTriggers(
     symbols.map(async (s) => {
       try {
         const q = await provider.getQuote(s);
+        // A quote the caller cannot fill against is treated like a missing
+        // one: nothing triggers on a price from an earlier session.
+        if (options.canFill && !options.canFill(q)) return [s, null] as const;
         return [s, q.price] as const;
       } catch {
         return [s, null] as const;

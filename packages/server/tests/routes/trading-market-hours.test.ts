@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { createTestApp, createTestAppWithDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
@@ -194,6 +194,10 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
   let marketStatus: MockMarketStatusProvider;
 
   beforeEach(async () => {
+    // Tuesday 2026-12-08 08:00 ET: the gate checks the quote against the clock's
+    // pre-market window, so the clock has to be inside one.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-08T13:00:00Z'));
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 100 });
     marketStatus = new MockMarketStatusProvider();
@@ -210,6 +214,7 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
 
   afterEach(async () => {
     await app.close();
+    vi.useRealTimers();
   });
 
   it('allows trade during PRE when extended hours are enabled', async () => {
@@ -231,5 +236,100 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
       payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
     });
     expect(res.statusCode).toBe(409);
+  });
+});
+
+describe('extended-hours fills need a price printed in the open session', () => {
+  // Tuesday 2026-12-08 19:50 ET: late after-hours, two days after the 23/5 launch.
+  const NOW = new Date('2026-12-09T00:50:00Z');
+  const AFTER_HOURS_PRINT = {
+    price: 105,
+    priceAt: '2026-12-09T00:30:00.000Z',
+    priceSession: 'POST' as const,
+  };
+  // Yahoo stamps the closing print a few minutes after 16:00 ET.
+  const REGULAR_CLOSE = {
+    price: 100,
+    priceAt: '2026-12-08T21:04:00.000Z',
+    priceSession: 'REGULAR' as const,
+  };
+
+  let app: FastifyInstance;
+  let config: RuntimeConfig;
+  let token: string;
+  let gameId: string;
+  let provider: MockStockProvider;
+  let marketStatus: MockMarketStatusProvider;
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    provider = new MockStockProvider();
+    marketStatus = new MockMarketStatusProvider();
+    marketStatus.setResult({ state: 'POST' });
+    ({ app, config } = await createTestAppWithDb(provider, marketStatus, {
+      runtimeConfig: RuntimeConfig.fromEnvironment({
+        MARKET_HOURS_MODE: 'pending',
+        MARKET_HOURS_INCLUDE_EXTENDED: true,
+      }),
+    }));
+    ({ token } = await registerUser(app, `tr-gate-${Math.random().toString(36).slice(2, 8)}`));
+    ({ id: gameId } = await createActiveGame(app, token));
+  });
+
+  afterEach(async () => {
+    await app.close();
+    vi.useRealTimers();
+  });
+
+  const buy = () =>
+    app.inject({
+      method: 'POST',
+      url: `/games/${gameId}/trades`,
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
+    });
+
+  it('fills at the after-hours price when it was printed this session', async () => {
+    provider.setQuote('AAPL', AFTER_HOURS_PRINT);
+
+    const res = await buy();
+
+    expect(res.statusCode).toBe(201);
+    expect(Number(res.json<{ trade: { price: number } }>().trade.price)).toBe(105);
+  });
+
+  it('queues the order when the only price is the regular close', async () => {
+    provider.setQuote('AAPL', REGULAR_CLOSE);
+
+    const res = await buy();
+
+    expect(res.statusCode).toBe(202);
+    expect(res.json<{ pending?: { reservedPrice: number } }>().pending?.reservedPrice).toBe(100);
+  });
+
+  it('rejects with NO_SESSION_PRICE when queueing is disabled', async () => {
+    config.set('MARKET_HOURS_MODE', 'disabled');
+    provider.setQuote('AAPL', REGULAR_CLOSE);
+
+    const res = await buy();
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ code: string }>().code).toBe('NO_SESSION_PRICE');
+  });
+
+  it('goes by the schedule when the market status lookup fails', async () => {
+    config.set('MARKET_HOURS_MODE', 'disabled');
+    marketStatus.setError('PROVIDER_ERROR');
+    provider.setQuote('AAPL', AFTER_HOURS_PRINT);
+
+    expect((await buy()).statusCode).toBe(201);
+
+    // 20:01 ET: the evening pause, no session on the schedule. (Kept within the
+    // access token's 15 minutes.)
+    vi.setSystemTime(new Date('2026-12-09T01:01:00Z'));
+    const closed = await buy();
+    expect(closed.statusCode).toBe(409);
+    expect(closed.json<{ code: string }>().code).toBe('MARKET_CLOSED');
   });
 });

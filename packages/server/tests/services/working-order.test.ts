@@ -352,6 +352,27 @@ describe('evaluateTriggers — limit', () => {
     expect(await getQty(db, gamePlayerId, 'AAPL')).toBe(5);
   });
 
+  it('leaves a triggered order working when its quote cannot fill in the open session', async () => {
+    const { db, gamePlayerId } = await seed();
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 5,
+      orderType: 'limit',
+      timeInForce: 'day',
+      limitPrice: 100,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('AAPL', { price: 95 });
+
+    const outcomes = await evaluateTriggers(db, provider, { canFill: () => false });
+
+    expect(ownedBy(outcomes, gamePlayerId)).toHaveLength(0);
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
+    expect(row?.status).toBe('working');
+  });
+
   it('does not fill a limit buy when quote > limit', async () => {
     const { db, gamePlayerId } = await seed();
     await placeWorkingOrder(db, {

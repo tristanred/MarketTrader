@@ -9,8 +9,8 @@ import { StockProviderError, TradeError } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import type { MarketState } from '@markettrader/shared';
 import { recomputeGameStatus } from '../services/game-status.js';
-import { nextSessionClose } from '../services/market-calendar.js';
-import { isTradingOpen } from '../services/trading-hours.js';
+import { nextSessionClose, sessionWindowAt } from '../services/market-calendar.js';
+import { hasSessionPrice, isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
@@ -320,57 +320,26 @@ export function tradingRoutes(
         // backwards compatibility. `disabled` rejects out-of-hours; `pending`
         // queues the order for settlement at next market open.
         const marketHoursMode = config.get('MARKET_HOURS_MODE');
+        const now = new Date();
+        let marketState: MarketState | null = null;
+        let closedCode: 'MARKET_CLOSED' | 'NO_SESSION_PRICE' | null = null;
         if (marketHoursMode !== 'instant') {
-          let marketState: MarketState | null = null;
           try {
-            const ms = await marketStatusProvider.getStatus();
-            marketState = ms.state;
+            marketState = (await marketStatusProvider.getStatus()).state;
           } catch {
-            // If we can't determine market state, fall through to instant
-            // semantics — better to accept the trade than to silently break
-            // when the upstream is flaky. Operators who care can set the
-            // static provider for a guaranteed answer.
+            // The schedule is the fallback, not "open": with sessions running
+            // 23 hours a day, treating an unknown state as open would fill at
+            // night against whatever price is cached.
+            marketState = sessionWindowAt(now).state;
           }
-
-          if (
-            marketState !== null &&
-            !isTradingOpen(marketState, config.get('MARKET_HOURS_INCLUDE_EXTENDED'))
-          ) {
-            if (marketHoursMode === 'disabled') {
-              return reply.status(409).send({
-                code: 'MARKET_CLOSED',
-                message: 'Market is closed and pending orders are disabled on this server.',
-              });
-            }
-            // MARKET_HOURS_MODE === 'pending': reserve and queue.
-            let reservedQuote;
-            try {
-              reservedQuote = await provider.getQuote(symbol);
-            } catch (err) {
-              if (err instanceof StockProviderError) {
-                if (err.code === 'SYMBOL_NOT_FOUND') {
-                  return reply.status(404).send({ error: err.message });
-                }
-                return reply.status(502).send({ error: err.message });
-              }
-              throw err;
-            }
-            try {
-              const pending = await reservePendingTrade(db, {
-                gamePlayerId: gamePlayer.id,
-                symbol,
-                direction: direction as TradeDirection,
-                quantity,
-                reservedPrice: reservedQuote.price,
-                openOrderLimit,
-              });
-              return reply.status(202).send({ pending });
-            } catch (err) {
-              if (err instanceof TradeError) {
-                return reply.status(422).send({ code: err.code, message: err.message });
-              }
-              throw err;
-            }
+          if (!isTradingOpen(marketState, config.get('MARKET_HOURS_INCLUDE_EXTENDED'))) {
+            closedCode = 'MARKET_CLOSED';
+          }
+          if (closedCode && marketHoursMode === 'disabled') {
+            return reply.status(409).send({
+              code: closedCode,
+              message: 'Market is closed and pending orders are disabled on this server.',
+            });
           }
         }
 
@@ -390,6 +359,37 @@ export function tradingRoutes(
             return reply.status(502).send({ error: err.message });
           }
           throw err;
+        }
+
+        // An open extended session still needs a price printed in it: outside
+        // regular hours the provider's last price may be the 16:00 close.
+        if (marketState !== null && !closedCode && !hasSessionPrice(quote, marketState, now)) {
+          closedCode = 'NO_SESSION_PRICE';
+        }
+        if (closedCode) {
+          if (marketHoursMode === 'disabled') {
+            return reply.status(409).send({
+              code: closedCode,
+              message: `${symbol} has not traded in the current session and pending orders are disabled on this server.`,
+            });
+          }
+          // MARKET_HOURS_MODE === 'pending': reserve and queue.
+          try {
+            const pending = await reservePendingTrade(db, {
+              gamePlayerId: gamePlayer.id,
+              symbol,
+              direction: direction as TradeDirection,
+              quantity,
+              reservedPrice: quote.price,
+              openOrderLimit,
+            });
+            return reply.status(202).send({ pending });
+          } catch (err) {
+            if (err instanceof TradeError) {
+              return reply.status(422).send({ code: err.code, message: err.message });
+            }
+            throw err;
+          }
         }
 
         // Stale-price gate. CachedProvider sets `stale:true` when it fell back

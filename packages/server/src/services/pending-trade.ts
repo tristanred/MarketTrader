@@ -10,6 +10,7 @@ import { applyTradeStats } from './game-player-stats.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
 import { onPositionOpened } from './position-high-water.js';
+import type { FillOptions } from './trading-hours.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
 export interface ReservePendingParams {
@@ -251,11 +252,14 @@ export type SettleOutcome =
  * refuses with `GAME_NOT_ACTIVE`.
  *
  * Quote failures for one symbol do not abort the others — they leave that row
- * in `pending` so the next tick can retry.
+ * in `pending` so the next tick can retry. The same goes for a quote
+ * `options.canFill` refuses: outside regular hours the caller passes the
+ * session-price check, so an order waits until its symbol trades.
  */
 export async function settlePendingTrades(
   db: Db,
   provider: StockProvider,
+  options: FillOptions = {},
 ): Promise<SettleOutcome[]> {
   const { games, gamePlayers, portfolios, trades } = schema;
 
@@ -276,6 +280,7 @@ export async function settlePendingTrades(
       // Skip — leave pending; next tick will retry.
       continue;
     }
+    if (options.canFill && !options.canFill(quote)) continue;
     const price = quote.price;
 
     try {

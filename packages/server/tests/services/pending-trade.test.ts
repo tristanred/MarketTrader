@@ -196,6 +196,47 @@ describe('settlePendingTrades', () => {
     expect(Number(row?.price)).toBe(90);
   });
 
+  it('leaves the order pending when its quote cannot fill in the open session', async () => {
+    const { db, gamePlayerId } = env;
+    const pending = await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 5,
+      reservedPrice: 100,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('AAPL', { price: 90 });
+
+    await settlePendingTrades(db, provider, { canFill: () => false });
+
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
+    expect(row?.status).toBe('pending');
+    const [player] = await db
+      .select({ cash: schema.gamePlayers.cashBalance })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.id, gamePlayerId));
+    expect(Number(player?.cash)).toBe(9500);
+  });
+
+  it('settles the orders whose quote canFill accepts', async () => {
+    const { db, gamePlayerId } = env;
+    const pending = await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 5,
+      reservedPrice: 100,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('AAPL', { price: 90, priceSession: 'POST' });
+
+    await settlePendingTrades(db, provider, { canFill: (q) => q.priceSession === 'POST' });
+
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
+    expect(row?.status).toBe('executed');
+  });
+
   it('cancels and refunds when actual cost exceeds reservation + remaining cash', async () => {
     const { db, gamePlayerId } = env;
     // Drain cash so the buy can't be topped up. Place buy first, then null out the rest.

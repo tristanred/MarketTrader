@@ -14,7 +14,8 @@ type ProviderErrorCode = 'SYMBOL_NOT_FOUND' | 'PROVIDER_ERROR' | 'RATE_LIMITED';
 /**
  * In-memory StockProvider used by integration tests.
  *
- * In addition to fixed quotes, supports:
+ * Quotes are stamped `priceAt = now` unless a test sets it, so they can fill in
+ * whichever session the test puts the market in. In addition to fixed quotes, supports:
  *  - `setError(symbol, code)` — make `getQuote(symbol)` throw a StockProviderError
  *  - `setStale(symbol, ageMs)` — return a quote whose `fetchedAt` is N ms in the past with `stale:true`
  *  - `setFundamentals(symbol, f)` / `setFundamentalsError(symbol, code)` — control
@@ -58,12 +59,14 @@ export class MockStockProvider implements StockProvider {
   }
 
   setQuote(symbol: string, quote: Partial<StockQuote> = {}): void {
+    const now = new Date().toISOString();
     this.quotes.set(symbol, {
       symbol,
       price: 100,
       change: 0,
       changePercent: 0,
-      fetchedAt: new Date().toISOString(),
+      fetchedAt: now,
+      priceAt: now,
       ...quote,
     });
   }
@@ -97,13 +100,15 @@ export class MockStockProvider implements StockProvider {
   async getQuote(symbol: string): Promise<StockQuote> {
     const errCode = this.errors.get(symbol);
     if (errCode) throw new StockProviderError(errCode, `mock ${errCode}`);
+    const now = new Date().toISOString();
     return (
       this.quotes.get(symbol) ?? {
         symbol,
         price: 100,
         change: 0,
         changePercent: 0,
-        fetchedAt: new Date().toISOString(),
+        fetchedAt: now,
+        priceAt: now,
       }
     );
   }

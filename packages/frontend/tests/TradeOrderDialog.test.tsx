@@ -15,6 +15,12 @@ vi.mock('../src/api/trades', () => ({
   usePortfolio: vi.fn(),
   usePlaceTrade: vi.fn(),
 }));
+const market = vi.hoisted(() => ({
+  status: undefined as { state: 'CLOSED' | 'POST'; tradingOpen: boolean } | undefined,
+}));
+vi.mock('../src/api/market-status', () => ({
+  useMarketStatus: () => ({ data: market.status }),
+}));
 
 import {
   useStockSearch,
@@ -24,6 +30,7 @@ import {
 import { usePortfolio, usePlaceTrade } from '../src/api/trades';
 import { useLiveStore } from '../src/stores/liveStore';
 import { TradeOrderDialog } from '../src/components/TradeOrderDialog';
+import { useToastStore } from '../src/components/ui/toast';
 
 const PRICE = 100;
 const SYMBOL = 'AAPL';
@@ -411,6 +418,33 @@ describe('TradeOrderDialog', () => {
 
       expect(sharesInput()).toHaveValue(50);
       expect(submitBtn()).toHaveTextContent(`Sell 50 ${SYMBOL}`);
+    });
+  });
+
+  describe('a market order the server queued', () => {
+    async function queuedToastDescription(): Promise<string | undefined> {
+      useToastStore.setState({ toasts: [] });
+      placeMutate.mockResolvedValue({ kind: 'pending', pending: { reservedPrice: PRICE } });
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await user.click(submitBtn());
+      return useToastStore.getState().toasts[0]?.description;
+    }
+
+    it('says it waits for the open when the market is closed', async () => {
+      market.status = { state: 'CLOSED', tradingOpen: false };
+
+      expect(await queuedToastDescription()).toBe(
+        'Order will execute at next market open (~ $100.00).',
+      );
+    });
+
+    it('says it waits for a trade when the session is open but the stock has no price in it', async () => {
+      market.status = { state: 'POST', tradingOpen: true };
+
+      expect(await queuedToastDescription()).toBe(
+        `${SYMBOL} has not traded after hours yet. Order will execute when it does (~ $100.00).`,
+      );
     });
   });
 });

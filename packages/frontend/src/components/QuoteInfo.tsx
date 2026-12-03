@@ -14,6 +14,7 @@ import { ChartCanvas, RANGES } from '@/components/StockChart';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { EtfBadge } from '@/components/search/EtfBadge';
 import { cn, formatCompactNumber, formatPct, formatUSD, tradingViewUrl } from '@/lib/utils';
+import { EXTENDED_SESSION_LABELS, isTradingOpen } from '@/lib/marketSession';
 import type { StockHistoryRange } from '@markettrader/shared';
 
 export interface QuoteInfoProps {
@@ -66,8 +67,13 @@ export function QuoteInfo({
   const change = data?.change ?? 0;
   const changePercent = data?.changePercent ?? 0;
   const priceUp = change >= 0;
+  // `change` is always the regular session's move, so a price printed in
+  // another session gets a line of its own saying which, and how far it moved.
+  const extendedSession =
+    data?.priceSession && data.priceSession !== 'REGULAR' ? data.priceSession : undefined;
+  const sessionChange = data?.sessionChange;
 
-  const marketOpen = marketStatus.data?.state === 'REGULAR';
+  const marketOpen = isTradingOpen(marketStatus.data);
   const lastUpdatedLabel = useMemo(() => {
     if (!data?.fetchedAt) return '—';
     return new Date(data.fetchedAt).toLocaleString(undefined, {
@@ -183,6 +189,34 @@ export function QuoteInfo({
               {change >= 0 ? '+' : ''}
               {change.toFixed(2)} {formatPct(changePercent)}{' '}
               <span className="font-normal text-muted">today</span>
+            </div>
+          )}
+          {extendedSession && (
+            <div
+              data-testid="session-change"
+              className={cn(
+                'mt-1 font-mono text-xs tabular-nums',
+                sessionChange === undefined
+                  ? 'text-muted'
+                  : sessionChange >= 0
+                    ? 'text-gain'
+                    : 'text-loss',
+              )}
+            >
+              <span className="font-sans uppercase tracking-[0.14em] text-muted">
+                {EXTENDED_SESSION_LABELS[extendedSession]}
+                {sessionChange === undefined && ' price'}
+              </span>
+              {sessionChange !== undefined && (
+                <>
+                  {' '}
+                  <span aria-hidden>{sessionChange >= 0 ? '▲' : '▼'}</span>{' '}
+                  {sessionChange >= 0 ? '+' : ''}
+                  {sessionChange.toFixed(2)}
+                  {data?.sessionChangePercent !== undefined &&
+                    ` ${formatPct(data.sessionChangePercent)}`}
+                </>
+              )}
             </div>
           )}
         </div>

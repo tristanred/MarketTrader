@@ -10,7 +10,11 @@ test.describe('Market status', () => {
 
   test('UI: status strip renders a market value', async ({ playerPage }) => {
     await playerPage.goto('/games');
-    await expect(playerPage.getByText(/market/i).first()).toBeVisible();
+    await expect(
+      playerPage
+        .getByText(/market open|pre-market|after hours|night session|market closed/i)
+        .first(),
+    ).toBeVisible();
   });
 
   test('API: GET /system-settings/ticker-tape reachable', async ({ apiClient, playerUser }) => {

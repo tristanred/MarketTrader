@@ -4,6 +4,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useStockSearch, useStockDetails, useStockQuote } from '@/api/stocks';
 import { usePlaceTrade, usePortfolio } from '@/api/trades';
+import { useMarketStatus } from '@/api/market-status';
+import { queuedOrderNote } from '@/lib/marketSession';
 import { useLiveStore } from '@/stores/liveStore';
 import { toast } from '@/components/ui/toast';
 import { extractApiMessage } from '@/lib/extractApiMessage';
@@ -110,6 +112,7 @@ export function TradeOrderDialog({
   const quote = useStockQuote(activeSymbol ?? '', { enabled: livePrice === undefined });
   const portfolio = usePortfolio(gameId);
   const place = usePlaceTrade(gameId);
+  const marketStatus = useMarketStatus();
 
   const displayPrice = livePrice ?? quote.data?.price ?? details.data?.price;
 
@@ -295,7 +298,7 @@ export function TradeOrderDialog({
         const verb = tradeDirection === 'buy' ? 'Buy' : 'Sell';
         toast({
           title: `${verb} ${effectiveQuantity} ${activeSymbol} queued`,
-          description: `Order will execute at next market open (~ ${formatUSD(result.pending.reservedPrice * effectiveQuantity)}).`,
+          description: `${queuedOrderNote(activeSymbol, marketStatus.data)} (~ ${formatUSD(result.pending.reservedPrice * effectiveQuantity)}).`,
           variant: 'success',
         });
       } else if (result.kind === 'working') {

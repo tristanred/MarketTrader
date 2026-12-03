@@ -10,6 +10,7 @@ import { useSetSelectedSymbol } from '@/contexts/SelectedSymbolContext';
 import { selectConnectionStatus, useConnectionStore } from '@/stores/connectionStore';
 import type { GameStatus, IndexQuote } from '@markettrader/shared';
 import { cn } from '@/lib/utils';
+import { isTradingOpen, marketSessionLabel } from '@/lib/marketSession';
 
 export interface StatusStripGameContext {
   gameId: string;
@@ -26,7 +27,8 @@ export interface StatusStripProps {
 }
 
 /**
- * Second row of global chrome. Left: market-open pulse dot, ticking ET clock,
+ * Second row of global chrome. Left: the running market session (its dot
+ * pulses while that session is open for trading), ticking ET clock,
  * a {@link ConnectionPill} reflecting live-socket health, three major index
  * quotes. Right (only inside a game): the DAY n/N marker, or NOT STARTED
  * before the start, and an info button that opens {@link AboutGameModal}.
@@ -48,7 +50,7 @@ export function StatusStrip({ gameContext }: StatusStripProps) {
     initialData: false,
   });
 
-  const isOpen = marketStatus.data?.state === 'REGULAR';
+  const isOpen = isTradingOpen(marketStatus.data);
   const [aboutOpen, setAboutOpen] = useState(false);
   const params = useParams();
   const inGame = !!params.gameId;
@@ -67,7 +69,7 @@ export function StatusStrip({ gameContext }: StatusStripProps) {
             )}
             aria-hidden
           />
-          MARKET {isOpen ? 'OPEN' : 'CLOSED'}
+          {marketSessionLabel(marketStatus.data?.state)}
         </span>
         <span className="shrink-0">{clock} ET</span>
         <ConnectionPill />

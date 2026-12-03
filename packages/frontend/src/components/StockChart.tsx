@@ -9,6 +9,7 @@ import {
 } from 'lightweight-charts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useLiveStore, type PriceTick } from '@/stores/liveStore';
+import { isLiveTick, isTradingOpen } from '@/lib/marketSession';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { useStockHistory } from '@/api/stocks';
@@ -149,7 +150,8 @@ export function ChartCanvas({
   const liveHistory = useLiveStore((s) => s.historyBySymbol[symbol]);
   const ticks: PriceTick[] = liveHistory ?? EMPTY_TICKS;
   const marketStatus = useMarketStatus();
-  const marketOpen = marketStatus.data?.state === 'REGULAR';
+  const sessionState = marketStatus.data?.state;
+  const tradingOpen = isTradingOpen(marketStatus.data);
 
   const chartType = useChartPrefsStore((s) => s.type);
   const showVolume = useChartPrefsStore((s) => s.showVolume);
@@ -260,13 +262,17 @@ export function ChartCanvas({
 
   // After the market closes the upstream just echoes the last regular close
   // every poll; appending those ticks produces a meaningless horizontal line
-  // that keeps growing. Outside REGULAR hours we ignore live ticks entirely.
+  // that keeps growing. So a tick is drawn only while trading is open, and only
+  // if it was printed in the session that is open — in an extended session a
+  // stock that has not traded yet still echoes its regular close.
   useEffect(() => {
     const main = mainRef.current;
-    if (!main || !marketOpen) return;
+    if (!main || !tradingOpen || !sessionState) return;
+    const status = { state: sessionState, tradingOpen };
     let added = false;
     for (const t of ticks) {
       if (t.time <= lastAppendedTimeRef.current) continue;
+      if (!isLiveTick(t.priceSession, status)) continue;
       if (main.kind === 'candles') {
         const prev = lastCandleRef.current;
         // An older server sends no barSeconds; each tick then gets its own candle.
@@ -285,7 +291,7 @@ export function ChartCanvas({
       lastAppendedTimeRef.current = t.time;
     }
     if (added) setPointsVersion((v) => v + 1);
-  }, [ticks, marketOpen, barSeconds, seriesVersion]);
+  }, [ticks, tradingOpen, sessionState, barSeconds, seriesVersion]);
 
   useEffect(() => {
     const chart = chartRef.current;

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { LeaderboardEntry, StockQuote } from '@markettrader/shared';
+import type { LeaderboardEntry, PriceSession, StockQuote } from '@markettrader/shared';
 import type { WsTradeExecutedEvent } from '@markettrader/shared';
 
 const HISTORY_LIMIT = 200;
@@ -9,6 +9,8 @@ export type TradeTick = WsTradeExecutedEvent['data'];
 export interface PriceTick {
   time: number;
   price: number;
+  /** Session the price was printed in, when the server says; the chart drops ticks from a session that is not open. */
+  priceSession?: PriceSession;
 }
 
 interface LiveState {
@@ -41,7 +43,12 @@ export const useLiveStore = create<LiveState>((set) => ({
       for (const q of quotes) {
         nextPrices[q.symbol] = q;
         const prev = nextHistory[q.symbol] ?? [];
-        const updated = [...prev, { time: now, price: q.price }];
+        const tick: PriceTick = {
+          time: now,
+          price: q.price,
+          ...(q.priceSession && { priceSession: q.priceSession }),
+        };
+        const updated = [...prev, tick];
         nextHistory[q.symbol] = updated.length > HISTORY_LIMIT ? updated.slice(-HISTORY_LIMIT) : updated;
       }
       return { pricesBySymbol: nextPrices, historyBySymbol: nextHistory };

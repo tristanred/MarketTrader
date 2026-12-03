@@ -633,6 +633,183 @@ describe('YahooProvider.getFundamentals', () => {
   });
 });
 
+describe('YahooProvider session prices', () => {
+  function stubClient(provider: YahooProvider, stubs: Record<string, unknown>) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (provider as any).client = stubs;
+  }
+
+  const extendedOn = () =>
+    new YahooProvider(RuntimeConfig.fromEnvironment({ MARKET_HOURS_INCLUDE_EXTENDED: true }));
+
+  // Tuesday 2026-12-08, after the 23/5 launch. ET is UTC-5.
+  const MON_CLOSE = new Date('2026-12-07T21:00:00Z');
+  const MON_POST = new Date('2026-12-08T00:59:00Z');
+  const TUE_PRE = new Date('2026-12-08T13:00:00Z');
+  const TUE_CLOSE = new Date('2026-12-08T21:00:00Z');
+  const TUE_POST = new Date('2026-12-08T23:30:00Z');
+  const TUE_NIGHT = new Date('2026-12-09T03:00:00Z');
+
+  /** A row as Yahoo reports it on Tuesday evening: closed at 350, trading after hours at 355. */
+  const eveningRow = {
+    symbol: 'AAPL',
+    regularMarketPrice: 350,
+    regularMarketChange: -1,
+    regularMarketChangePercent: -0.28,
+    regularMarketPreviousClose: 351,
+    regularMarketTime: TUE_CLOSE,
+    postMarketPrice: 355,
+    postMarketChange: 5,
+    postMarketChangePercent: 1.43,
+    postMarketTime: TUE_POST,
+    marketState: 'POST',
+  };
+
+  it('keeps the regular-session price when extended hours are off', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, { quote: vi.fn().mockResolvedValue(eveningRow) });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.price).toBe(350);
+    expect(quote.priceSession).toBe('REGULAR');
+    expect(quote.priceAt).toBe(TUE_CLOSE.toISOString());
+  });
+
+  it('uses the after-hours print when it is newer than the close', async () => {
+    const provider = extendedOn();
+    stubClient(provider, { quote: vi.fn().mockResolvedValue(eveningRow) });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.price).toBe(355);
+    expect(quote.priceSession).toBe('POST');
+    expect(quote.priceAt).toBe(TUE_POST.toISOString());
+  });
+
+  it('leaves change and changePercent on the regular session', async () => {
+    const provider = extendedOn();
+    stubClient(provider, { quote: vi.fn().mockResolvedValue(eveningRow) });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.change).toBe(-1);
+    expect(quote.changePercent).toBe(-0.28);
+  });
+
+  it('uses the pre-market print over an older close and after-hours print', async () => {
+    const provider = extendedOn();
+    stubClient(provider, {
+      quote: vi.fn().mockResolvedValue({
+        ...eveningRow,
+        regularMarketTime: MON_CLOSE,
+        postMarketTime: MON_POST,
+        preMarketPrice: 348,
+        preMarketTime: TUE_PRE,
+        marketState: 'PRE',
+      }),
+    });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.price).toBe(348);
+    expect(quote.priceSession).toBe('PRE');
+  });
+
+  it('returns to the regular price once it is the newest print', async () => {
+    const provider = extendedOn();
+    stubClient(provider, {
+      quote: vi.fn().mockResolvedValue({
+        ...eveningRow,
+        postMarketTime: MON_POST,
+        preMarketPrice: 348,
+        preMarketTime: TUE_PRE,
+        marketState: 'REGULAR',
+      }),
+    });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.price).toBe(350);
+    expect(quote.priceSession).toBe('REGULAR');
+  });
+
+  it('labels an after-hours field printed during the night session as OVERNIGHT', async () => {
+    const provider = extendedOn();
+    stubClient(provider, {
+      quote: vi.fn().mockResolvedValue({ ...eveningRow, postMarketTime: TUE_NIGHT, marketState: 'PREPRE' }),
+    });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.price).toBe(355);
+    expect(quote.priceSession).toBe('OVERNIGHT');
+  });
+
+  it('ignores an extended print that has no usable price or time', async () => {
+    const provider = extendedOn();
+    stubClient(provider, {
+      quote: vi
+        .fn()
+        .mockResolvedValueOnce({ ...eveningRow, postMarketPrice: 0 })
+        .mockResolvedValueOnce({ ...eveningRow, postMarketTime: undefined }),
+    });
+
+    expect((await provider.getQuote('AAPL')).price).toBe(350);
+    expect((await provider.getQuote('AAPL')).price).toBe(350);
+  });
+
+  it('applies the same selection on the batch path', async () => {
+    const provider = extendedOn();
+    const quote = vi.fn().mockResolvedValue(new Map([['AAPL', eveningRow]]));
+    stubClient(provider, { quote });
+
+    const quotes = await provider.getQuotes(['AAPL']);
+
+    expect(quotes.get('AAPL')).toMatchObject({
+      price: 355,
+      priceSession: 'POST',
+      priceAt: TUE_POST.toISOString(),
+    });
+    const fields = (quote.mock.calls[0]?.[1] as { fields?: string[] } | undefined)?.fields ?? [];
+    expect(fields).toEqual(
+      expect.arrayContaining([
+        'regularMarketTime',
+        'preMarketPrice',
+        'preMarketTime',
+        'postMarketPrice',
+        'postMarketTime',
+      ]),
+    );
+  });
+
+  it('refuses a price that is not positive', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    stubClient(provider, {
+      quote: vi.fn().mockResolvedValue({ symbol: 'AAPL', regularMarketPrice: 0 }),
+    });
+
+    await expect(provider.getQuote('AAPL')).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+  });
+
+  it('getDetails reports the session price with its change since the close', async () => {
+    const provider = extendedOn();
+    stubClient(provider, { quote: vi.fn().mockResolvedValue(eveningRow) });
+
+    const details = await provider.getDetails('AAPL');
+
+    expect(details).toMatchObject({
+      price: 355,
+      priceSession: 'POST',
+      priceAt: TUE_POST.toISOString(),
+      sessionChange: 5,
+      sessionChangePercent: 1.43,
+      change: -1,
+      previousClose: 351,
+    });
+  });
+});
+
 describe('YahooProvider unknown marketState', () => {
   function stubClient(provider: YahooProvider, stubs: Record<string, unknown>) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -725,6 +902,16 @@ describe('YahooProvider unknown marketState', () => {
     });
 
     await expect(provider.getQuote('AAPL')).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
+  });
+
+  it('reads epoch-second times from a recovered row', async () => {
+    const provider = new YahooProvider(RuntimeConfig.fromEnvironment());
+    const row = { ...nightRow('AAPL', 350.95), regularMarketTime: 1796245201 };
+    stubClient(provider, { quote: vi.fn().mockRejectedValue(validationError([row])) });
+
+    const quote = await provider.getQuote('AAPL');
+
+    expect(quote.priceAt).toBe('2026-12-02T21:00:01.000Z');
   });
 
   it('warns once per unknown marketState value', async () => {

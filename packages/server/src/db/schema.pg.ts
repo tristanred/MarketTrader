@@ -260,6 +260,14 @@ export const stockPriceCache = pgTable('stock_price_cache', {
   open: decimal('open', { precision: 15, scale: 4 }),
   high: decimal('high', { precision: 15, scale: 4 }),
   low: decimal('low', { precision: 15, scale: 4 }),
+  /**
+   * ISO time `price` last traded upstream; null when the provider did not say.
+   * Text, not timestamp: it is compared against session boundaries and must
+   * round-trip exactly.
+   */
+  priceAt: text('price_at'),
+  /** Session `price` was printed in (`PriceSession`); null when unknown. */
+  priceSession: text('price_session'),
   fetchedAt: timestamp('fetched_at', { mode: 'string' }).defaultNow().notNull(),
 });
 

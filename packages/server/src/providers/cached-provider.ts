@@ -4,6 +4,7 @@ import type {
   DiscoverItem,
   MarketMoverKind,
   MarketState,
+  PriceSession,
   StockDetails,
   StockHistoryBar,
   StockHistoryRange,
@@ -63,6 +64,17 @@ const MAX_SINGLE_FETCH_CONCURRENCY = 8;
 const CACHE_READ_CHUNK = 200;
 
 /** Splits `items` into consecutive runs of at most `size`. */
+const PRICE_SESSIONS: readonly string[] = [
+  'OVERNIGHT',
+  'PRE',
+  'REGULAR',
+  'POST',
+] satisfies PriceSession[];
+
+function asPriceSession(raw: string | null): PriceSession | undefined {
+  return raw !== null && PRICE_SESSIONS.includes(raw) ? (raw as PriceSession) : undefined;
+}
+
 function chunk<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
@@ -257,12 +269,15 @@ export class CachedProvider implements StockProvider {
     stale = false,
   ): StockQuote {
     const marketState = this.marketStateBySymbol.get(symbol);
+    const priceSession = asPriceSession(row.priceSession);
     return {
       symbol,
       price: Number(row.price),
       change: Number(row.change),
       changePercent: Number(row.changePercent),
       fetchedAt: row.fetchedAt,
+      ...(row.priceAt != null && { priceAt: row.priceAt }),
+      ...(priceSession && { priceSession }),
       ...(stale && { stale: true }),
       ...(marketState && { marketState }),
       ...(row.volume != null && { volume: Number(row.volume) }),
@@ -394,6 +409,8 @@ export class CachedProvider implements StockProvider {
         open: quote.open ?? null,
         high: quote.high ?? null,
         low: quote.low ?? null,
+        priceAt: quote.priceAt ?? null,
+        priceSession: quote.priceSession ?? null,
         fetchedAt: quote.fetchedAt,
       })
       .onConflictDoUpdate({
@@ -406,6 +423,10 @@ export class CachedProvider implements StockProvider {
           open: quote.open ?? null,
           high: quote.high ?? null,
           low: quote.low ?? null,
+          // Always written, null included: the row must never pair a new price
+          // with the print time of the one it replaced.
+          priceAt: quote.priceAt ?? null,
+          priceSession: quote.priceSession ?? null,
           fetchedAt: quote.fetchedAt,
         },
       });

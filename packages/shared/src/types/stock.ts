@@ -14,15 +14,32 @@ export type MarketState =
   | 'PREPRE'
   | 'CLOSED';
 
+/** A session a price can be printed in — every {@link MarketState} that trades. */
+export type PriceSession = 'OVERNIGHT' | 'PRE' | 'REGULAR' | 'POST';
+
 /** Real-time stock quote as returned by the active {@link StockProvider}. */
 export interface StockQuote {
   symbol: string;
-  /** Latest market price in USD. */
+  /**
+   * The price the game trades and values at, in USD: the regular-session price,
+   * or the newest pre-market / after-hours / night print when the server counts
+   * extended hours as open. {@link priceSession} says which.
+   */
   price: number;
-  /** Absolute price change since previous close (may be 0 for some providers). */
+  /**
+   * Regular-session change since the previous close (may be 0 for some
+   * providers). Stays on the regular session even when `price` does not.
+   */
   change: number;
-  /** Percentage change since previous close (may be 0 for some providers). */
+  /** Regular-session percentage change since the previous close. See {@link change}. */
   changePercent: number;
+  /**
+   * ISO 8601 time `price` last traded upstream. Undefined when the provider does
+   * not report it; outside regular hours such a quote cannot fill an order.
+   */
+  priceAt?: string;
+  /** Session `price` was printed in, when the provider can tell. */
+  priceSession?: PriceSession;
   /** ISO 8601 timestamp of when this quote was fetched from the provider. */
   fetchedAt: string;
   /**
@@ -110,10 +127,21 @@ export interface StockDetails {
   symbol: string;
   /** Latest price in USD. Same semantics as {@link StockQuote.price}. */
   price?: number;
-  /** Absolute price change since previous close. */
+  /** Regular-session price change since previous close. */
   change?: number;
-  /** Percentage change since previous close. */
+  /** Regular-session percentage change since previous close. */
   changePercent?: number;
+  /** When `price` last traded upstream. See {@link StockQuote.priceAt}. */
+  priceAt?: string;
+  /** Session `price` was printed in. See {@link StockQuote.priceSession}. */
+  priceSession?: PriceSession;
+  /**
+   * Change of `price` since the most recent regular close, in USD. Set only when
+   * `price` is not a regular-session price.
+   */
+  sessionChange?: number;
+  /** Percentage form of {@link sessionChange}. */
+  sessionChangePercent?: number;
   /** Previous regular-session close in USD. */
   previousClose?: number;
   /** Today's cumulative regular-session volume, in shares. */

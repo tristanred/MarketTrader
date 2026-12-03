@@ -12,6 +12,12 @@ describe('MockProvider.getQuote', () => {
     expect(Number.isNaN(Date.parse(q.fetchedAt))).toBe(false);
   });
 
+  it('stamps the price as printed now, so it can fill in any open session', async () => {
+    const p = new MockProvider();
+    const q = await p.getQuote('AAPL');
+    expect(q.priceAt).toBe(q.fetchedAt);
+  });
+
   it('returns $100 for unknown symbols', async () => {
     const p = new MockProvider();
     const q = await p.getQuote('ZZZZ');

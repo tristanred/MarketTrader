@@ -80,12 +80,16 @@ export class MockProvider implements StockProvider {
   async getQuote(symbol: string): Promise<StockQuote> {
     const sym = symbol.toUpperCase();
     const price = this.prices[sym] ?? 100;
+    const fetchedAt = new Date().toISOString();
     return {
       symbol: sym,
       price,
       change: 0,
       changePercent: 0,
-      fetchedAt: new Date().toISOString(),
+      fetchedAt,
+      // A mock price is always "just printed", so offline dev and e2e can fill
+      // in whichever session the clock says is open.
+      priceAt: fetchedAt,
       marketState: 'REGULAR',
     };
   }

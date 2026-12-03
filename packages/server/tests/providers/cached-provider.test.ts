@@ -95,6 +95,80 @@ describe('CachedProvider', () => {
     provider = new CachedProvider(db, inner, RuntimeConfig.fromEnvironment());
   });
 
+  describe('price provenance (priceAt / priceSession)', () => {
+    const PRINTED_AT = '2026-12-08T23:30:00.000Z';
+    const afterHours = (symbol: string): StockQuote => ({
+      symbol,
+      price: 355,
+      change: -1,
+      changePercent: -0.28,
+      fetchedAt: new Date().toISOString(),
+      priceAt: PRINTED_AT,
+      priceSession: 'POST',
+    });
+    const backdate = (symbol: string, ageMs: number) =>
+      db
+        .update(schema.stockPriceCache)
+        .set({ fetchedAt: new Date(Date.now() - ageMs).toISOString() })
+        .where(eq(schema.stockPriceCache.symbol, symbol));
+
+    it('a cache hit keeps the print time and session of the price it serves', async () => {
+      inner.nextQuote = afterHours('AAPL');
+      await provider.getQuote('AAPL');
+
+      const hit = await provider.getQuote('AAPL');
+
+      expect(inner.quoteCalls).toBe(1);
+      expect(hit).toMatchObject({ price: 355, priceAt: PRINTED_AT, priceSession: 'POST' });
+    });
+
+    it('survives a restart, because it is stored with the price', async () => {
+      inner.nextQuote = afterHours('AAPL');
+      await provider.getQuote('AAPL');
+
+      const restarted = new CachedProvider(db, inner, RuntimeConfig.fromEnvironment());
+      const hit = await restarted.getQuote('AAPL');
+
+      expect(hit).toMatchObject({ priceAt: PRINTED_AT, priceSession: 'POST' });
+    });
+
+    it('a later quote without provenance clears what the row held', async () => {
+      inner.nextQuote = afterHours('AAPL');
+      await provider.getQuote('AAPL');
+      await backdate('AAPL', 90_000);
+      inner.nextQuote = { symbol: 'AAPL', price: 351, change: 0, changePercent: 0, fetchedAt: new Date().toISOString() };
+      await provider.getQuote('AAPL');
+
+      const hit = await provider.getQuote('AAPL');
+
+      expect(hit.price).toBe(351);
+      expect(hit.priceAt).toBeUndefined();
+      expect(hit.priceSession).toBeUndefined();
+    });
+
+    it('the rate-limited stale fallback keeps it', async () => {
+      inner.nextQuote = afterHours('AAPL');
+      await provider.getQuote('AAPL');
+      await backdate('AAPL', 90_000);
+      inner.nextQuote = null;
+      inner.nextError = new StockProviderError('RATE_LIMITED', 'mock');
+
+      const stale = await provider.getQuote('AAPL');
+
+      expect(stale).toMatchObject({ stale: true, priceAt: PRINTED_AT, priceSession: 'POST' });
+    });
+
+    it('the batch path stores and serves it', async () => {
+      inner.getQuotesImpl = async (symbols) => new Map(symbols.map((s) => [s, afterHours(s)]));
+      await provider.getQuotes(['AAPL']);
+
+      const hit = await provider.getQuotes(['AAPL']);
+
+      expect(inner.getQuotesCalls).toBe(1);
+      expect(hit.get('AAPL')).toMatchObject({ priceAt: PRINTED_AT, priceSession: 'POST' });
+    });
+  });
+
   describe('getQuote stale fallback', () => {
     it('on RATE_LIMITED with a recent cache row, returns the cached quote with stale:true', async () => {
       // Prime the cache with a successful fetch.

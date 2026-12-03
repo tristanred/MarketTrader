@@ -284,6 +284,10 @@ export const stockPriceCache = sqliteTable('stock_price_cache', {
   open: real('open'),
   high: real('high'),
   low: real('low'),
+  /** ISO time `price` last traded upstream; null when the provider did not say. */
+  priceAt: text('price_at'),
+  /** Session `price` was printed in (`PriceSession`); null when unknown. */
+  priceSession: text('price_session'),
   fetchedAt: text('fetched_at')
     .default(sql`(datetime('now'))`)
     .notNull(),

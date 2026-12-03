@@ -10,6 +10,7 @@ import {
   WorkingOrderNotFoundError,
 } from '../../services/working-order.js';
 import { executeTrade } from '../../services/trade.js';
+import { holdsOwnReservation } from '../../services/order-reservation.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import type { EventBus } from '../../events/bus.js';
@@ -120,7 +121,7 @@ export function adminTradesRoutes(
           // Bracket TP/SL children weren't share-reserved at placement, so a
           // force-execute must decrement their shares now (mirrors the trigger
           // worker). Without this an admin fill of a bracket child leaks shares.
-          sharesAlreadyReserved: !(trade.parentTradeId != null && trade.bracketRole !== 'entry'),
+          sharesAlreadyReserved: holdsOwnReservation(trade),
         });
         const executed = result.trade;
 

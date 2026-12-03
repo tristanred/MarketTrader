@@ -3,6 +3,7 @@ import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { computeUnrealizedPnL } from './trade.js';
+import { holdsOwnReservationFilter } from './order-reservation.js';
 
 /** One holding enriched with the latest quote and unrealized P&L. */
 export interface EnrichedHolding {
@@ -19,18 +20,19 @@ export interface EnrichedHolding {
 export interface PlayerPortfolio {
   cashBalance: number;
   holdings: EnrichedHolding[];
-  /** Cash + held positions + value of any pending-trade reservations. */
+  /** Cash + held positions + {@link reservedValue}. */
   totalValue: number;
   /**
-   * Value tied up in pending orders: reservedCash for pending buys, plus
-   * (quantity × current price) for pending sells. Already included in {@link totalValue}.
+   * Value moved into open (`pending` or `working`) orders at placement: reservedCash
+   * for buys, plus (quantity × current price) for sells. Bracket take-profit/stop-loss
+   * legs reserve nothing and are excluded. Already included in {@link totalValue}.
    */
   reservedValue: number;
 }
 
 /**
  * Builds the enriched portfolio view for a single game-player. Fetches live
- * quotes for every held symbol and every pending-sell reservation; falls back
+ * quotes for every held symbol and every open sell that holds shares; falls back
  * to cost basis / reservedPrice when a quote fetch fails.
  *
  * Caller is responsible for fetching the game-player row first (membership /
@@ -82,6 +84,9 @@ export async function loadPlayerPortfolio(
       and(
         eq(trades.gamePlayerId, gamePlayerId),
         inArray(trades.status, ['pending', 'working']),
+        // A bracket leg's shares are still in `holdings` above (or not bought
+        // yet); adding them here would count the position once per open leg.
+        holdsOwnReservationFilter(),
       ),
     );
 

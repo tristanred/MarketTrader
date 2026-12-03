@@ -360,7 +360,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
 5. **Trades only accepted while game is `active`.** Rejected with 409 if the game is `pending` or `ended`.
-6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings.
+6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus whatever open orders moved out of those two at placement: the cash a resting buy reserved, and the shares a resting sell took out of `portfolios`, at the current price. A bracket's take-profit and stop-loss legs move nothing — only the entry reserves (`holdsOwnReservation`, `services/order-reservation.ts`) — so they add nothing.
 7. **Leaderboard rank** = descending order of portfolio value.
 
 ---
@@ -491,6 +491,28 @@ already gone. Consequence:
 Acceptable for now; revisit by capturing the cost basis at placement time
 (e.g. snapshot `avgCostBasis` onto the working/pending `trades` row) once
 resting orders become more common.
+
+### Shares held by an open sell order leave the holdings list
+
+A plain limit/stop sell, a pending-market sell and a short bracket's entry all
+decrement `portfolios.quantity` at placement and delete the row at zero. The
+shares still count toward portfolio value (rule 6, reported as `reservedValue`),
+but until the order fills or is cancelled:
+
+- The holdings list, the "Your position" card, the chart's cost-basis line and
+  the trade dialog's "Held" figure do not show them; `reservedValue` is only
+  displayed on the admin portfolio page.
+- Cancelling an order that emptied the row recreates it with the order's
+  trigger price as `avgCostBasis` and no `openedAt` (`releaseReservation` in
+  `services/working-order.ts`, `cancelPendingTrade`) — the real cost basis and
+  open date are gone, the same root cause as the realized-P&L gap above.
+- The two valuation paths price these shares differently: the leaderboard and
+  snapshots read `stock_price_cache` only and skip the add-back when the symbol
+  has no cache row; the portfolio endpoint quotes the provider and falls back
+  to `reservedPrice`. The totals can disagree briefly for an uncached symbol.
+
+The fix for all three is to keep the lot's cost basis and open date when its
+shares move into an order (planned as its own change).
 
 ### Login throttle state is per-process
 

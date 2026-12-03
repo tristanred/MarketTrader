@@ -1,6 +1,7 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
+import { holdsOwnReservationFilter } from './order-reservation.js';
 
 /** A single player's position on the leaderboard for a given game. */
 export interface LeaderboardEntry {
@@ -10,7 +11,7 @@ export interface LeaderboardEntry {
   gamePlayerId: string;
   username: string;
   cashBalance: number;
-  /** Cash balance + current market value of all holdings. */
+  /** Cash + market value of holdings + cash and shares moved into open orders. */
   totalValue: number;
 }
 
@@ -85,6 +86,10 @@ export async function computeLeaderboard(db: Db, gameId: string): Promise<Leader
   // (market-on-open) and `working` (resting limit/stop) orders. Add them back
   // so a queued order doesn't masquerade as a loss / rank drop.
   //
+  // Bracket take-profit/stop-loss legs are the exception: they set nothing
+  // aside, so their shares are already in the holdings sum above (or not
+  // bought yet). Adding them back counted a bracketed position once per leg.
+  //
   // Scope to this game's players: without it the query pulled every open order
   // platform-wide on each call (this runs on every snapshot tick) and then
   // discarded non-members below. playerMap already holds the game's players.
@@ -103,6 +108,7 @@ export async function computeLeaderboard(db: Db, gameId: string): Promise<Leader
       and(
         inArray(schema.trades.status, ['pending', 'working']),
         inArray(schema.trades.gamePlayerId, [...playerMap.keys()]),
+        holdsOwnReservationFilter(),
       ),
     );
 

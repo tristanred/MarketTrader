@@ -162,6 +162,20 @@
       "when": 1792281294356,
       "tag": "0022_stock_analyses",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796321286270,
+      "tag": "0023_reserved_quantity",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796321305875,
+      "tag": "0024_portfolios_reserved_check",
+      "breakpoints": true
     }
   ]
 }

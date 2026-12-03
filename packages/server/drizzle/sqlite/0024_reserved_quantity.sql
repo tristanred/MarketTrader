@@ -1,0 +1,1 @@
+ALTER TABLE `portfolios` ADD `reserved_quantity` integer DEFAULT 0 NOT NULL;

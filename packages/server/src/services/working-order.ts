@@ -15,6 +15,7 @@ import { executeTrade, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
+import { holdsOwnReservation } from './order-reservation.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -538,10 +539,10 @@ export async function cancelWorkingOrder(
     // Bracket children rest without a reservation of their own — placement
     // neither deducts cash nor decrements the holding for them (see the
     // insert block in `placeWorkingOrder`), and the fill path compensates by
-    // passing `sharesAlreadyReserved: false`. This predicate is the exact
-    // negation of that one; gating on the *parent's* status instead would
-    // credit shares/cash the row never took.
-    if (row.parentTradeId != null && row.bracketRole !== 'entry') return;
+    // passing `sharesAlreadyReserved: false` from the same predicate. Gating
+    // on the *parent's* status instead would credit shares/cash the row
+    // never took.
+    if (!holdsOwnReservation(row)) return;
 
     if (row.direction === 'buy' && row.reservedCash != null) {
       const refund = Number(row.reservedCash);
@@ -718,7 +719,7 @@ export async function evaluateTriggers(
         // Bracket TP/SL children rest without their own share reservation
         // (only the entry reserves), so their shares must be decremented at
         // fill rather than assumed already taken at placement.
-        sharesAlreadyReserved: !(row.parentTradeId != null && row.bracketRole !== 'entry'),
+        sharesAlreadyReserved: holdsOwnReservation(row),
       });
       outcomes.push({ kind: 'filled', trade: result.trade, row, result });
 

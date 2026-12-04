@@ -3,7 +3,6 @@ import type { EventBus } from '../events/bus.js';
 import type { StockProvider } from '../providers/index.js';
 import type { ExecuteTradeResult } from './trade.js';
 import { loadPlayerPortfolio } from './portfolio.js';
-import { onPositionClosed } from './position-high-water.js';
 
 /** Inputs needed to emit the follow-on domain events after a committed trade. */
 export interface EmitTradeEventsParams {
@@ -17,27 +16,14 @@ export interface EmitTradeEventsParams {
   symbol: string;
   direction: 'buy' | 'sell';
   quantity: number;
-  /**
-   * Full trade result from {@link executeTrade}. Pass a synthesized object with
-   * zeroed P&L / hold-duration for paths that don't go through `executeTrade`
-   * (pending-trade settle); set `isResting` on the call site so we know to
-   * suppress `position.closed`.
-   */
+  /** The fill's own result, from {@link executeTrade} or `fillOpenOrder`; never a stand-in. */
   result: ExecuteTradeResult;
   executedAt: string;
-  /**
-   * When true, the sell came from a resting/pending order whose cost basis
-   * was lost at placement. `position.closed` is suppressed because realized
-   * P&L and hold duration cannot be computed — emitting zeros would unlock
-   * duration-based achievements (e.g. paper-hands) on every fill. See
-   * `docs/design.md` → "Known gap: resting-sell realized P&L".
-   */
-  isResting?: boolean;
 }
 
 /**
- * Emits `holdings.changed` (always) and `position.closed` (non-resting sells
- * only) after a trade commit. Holdings metrics (`topConcentrationRatio`,
+ * Emits `holdings.changed` (always) and `position.closed` (every sell, however
+ * it was placed) after a trade commit. Holdings metrics (`topConcentrationRatio`,
  * `cashRatio`) are derived from {@link loadPlayerPortfolio}, which falls back
  * to cost basis on quote-fetch failure — so emits cannot block on a flaky
  * price provider.
@@ -70,11 +56,8 @@ export async function emitTradeEvents(p: EmitTradeEventsParams): Promise<void> {
     cashRatio,
     changedAt: p.executedAt,
   });
-  if (p.direction === 'sell' && !p.isResting) {
-    // Await this emit (not the usual void fire-and-forget) so that all
-    // achievement handlers reading position_high_water (e.g. Diamond-Plated
-    // Hands) complete before the row is deleted below.
-    await p.bus.emit({
+  if (p.direction === 'sell') {
+    void p.bus.emit({
       type: 'position.closed',
       gameId: p.gameId,
       gamePlayerId: p.gamePlayerId,
@@ -84,10 +67,8 @@ export async function emitTradeEvents(p: EmitTradeEventsParams): Promise<void> {
       realizedPnlPct: p.result.realizedPnlPct,
       holdDurationMs: p.result.holdDurationMs,
       fullyClosed: p.result.fullyClosed,
+      troughPnlPct: p.result.troughPnlPct,
       closedAt: p.executedAt,
     });
-    if (p.result.fullyClosed) {
-      await onPositionClosed(p.db, p.gamePlayerId, p.symbol);
-    }
   }
 }

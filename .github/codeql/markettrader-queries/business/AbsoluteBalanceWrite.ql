@@ -1,6 +1,6 @@
 /**
  * @name Absolute cash or share-count write
- * @description gamePlayers.cashBalance and portfolios.quantity must be updated relative to the stored value (a sql`` expression), because an absolute value computed from an earlier read loses concurrent updates under READ COMMITTED.
+ * @description gamePlayers.cashBalance, portfolios.quantity and portfolios.reservedQuantity must be updated relative to the stored value (a sql`` expression), because an absolute value computed from an earlier read loses concurrent updates under READ COMMITTED.
  * @kind problem
  * @problem.severity warning
  * @id markettrader/absolute-balance-write
@@ -35,6 +35,17 @@ predicate intentionalAbsoluteWrite(Business::DrizzleWrite w, DataFlow::Node valu
   )
 }
 
+/**
+ * The one-time reserved-quantity conversion writes each holding as rebuilt from
+ * the player's executed trades. It runs once, before any worker or route
+ * exists, in a single transaction: there is no concurrent update to lose, and
+ * no stored value the result could be expressed relative to (the row may not
+ * exist at all).
+ */
+predicate inOneTimeConversion(Business::DrizzleWrite w) {
+  MarketTrader::serverFile(w.getFile(), "db/backfill-reserved-quantity.ts")
+}
+
 /** Holds if `v` is `request.body.x`, or a variable destructured from `request.body`. */
 predicate fromRequestBody(DataFlow::Node v) {
   exists(MarketTrader::RequestInput b, DataFlow::PropRead pr |
@@ -51,11 +62,12 @@ where
   (
     w.getTable() = "gamePlayers" and column = "cashBalance"
     or
-    w.getTable() = "portfolios" and column = "quantity"
+    w.getTable() = "portfolios" and column = ["quantity", "reservedQuantity"]
   ) and
   value = Business::payloadValue(w, column) and
   not Business::isSqlTemplate(value.asExpr()) and
-  not intentionalAbsoluteWrite(w, value)
+  not intentionalAbsoluteWrite(w, value) and
+  not inOneTimeConversion(w)
 select value,
   "Absolute write to " + w.getTable() + "." + column +
     ": a value computed from an earlier read overwrites concurrent changes. Write it relative to the column, e.g. sql`${" +

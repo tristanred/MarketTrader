@@ -187,6 +187,7 @@ function ArenaBody({
       // suppresses the name line while it equals the symbol.
       name: h.symbol,
       quantity: h.quantity,
+      reservedQuantity: h.reservedQuantity,
       avgCost: h.avgCostBasis,
       marketValue: h.currentPrice * h.quantity,
       pnlPct:

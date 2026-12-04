@@ -77,6 +77,7 @@ describe('emitTradeEvents', () => {
       realizedPnlPct: 0,
       holdDurationMs: 0,
       fullyClosed: false,
+      troughPnlPct: null,
       distinctSymbols: 1,
     };
 
@@ -92,7 +93,6 @@ describe('emitTradeEvents', () => {
       quantity: 10,
       result,
       executedAt,
-      isResting: false,
     });
 
     expect(captured).toHaveLength(1);
@@ -107,7 +107,7 @@ describe('emitTradeEvents', () => {
     expect(ev.changedAt).toBe(executedAt);
   });
 
-  it('emits both holdings.changed and position.closed for a non-resting sell with realized P&L', async () => {
+  it('emits both holdings.changed and position.closed for a sell with realized P&L', async () => {
     // No remaining holdings post-sell — distinctSymbols=0 means no quote fetch.
     provider.setQuote('AAPL', { price: 150 });
 
@@ -120,6 +120,7 @@ describe('emitTradeEvents', () => {
       realizedPnlPct: 0.5,
       holdDurationMs: 86_400_000,
       fullyClosed: true,
+      troughPnlPct: null,
       distinctSymbols: 0,
     };
 
@@ -135,7 +136,6 @@ describe('emitTradeEvents', () => {
       quantity: 10,
       result,
       executedAt,
-      isResting: false,
     });
 
     expect(captured).toHaveLength(2);
@@ -162,22 +162,23 @@ describe('emitTradeEvents', () => {
     expect(closed!.closedAt).toBe(executedAt);
   });
 
-  it('suppresses position.closed for a resting sell (still emits holdings.changed)', async () => {
+  it('emits position.closed for a partial sell, whatever kind of order filled it', async () => {
     provider.setQuote('AAPL', { price: 150 });
 
     const bus = new EventBus();
     const captured = captureBus(bus);
 
-    // Resting-sell path: realized P&L is unavailable (cost basis was lost at
-    // placement) so executeTrade returns zeros. The emitter must drop the
-    // position.closed entirely rather than emit zeros.
+    // The emitter no longer knows or cares whether the sell was immediate or
+    // came from a stop, a pending order or a bracket leg: every fill carries
+    // its own realized P&L, so every sell reports its close.
     const result: ExecuteTradeResult = {
-      trade: { id: 't3', gamePlayerId: gpId, symbol: 'AAPL', direction: 'sell', quantity: 10, price: 150, executedAt },
-      realizedPnl: 0,
-      realizedPnlPct: 0,
-      holdDurationMs: 0,
+      trade: { id: 't3', gamePlayerId: gpId, symbol: 'AAPL', direction: 'sell', quantity: 4, price: 150, executedAt },
+      realizedPnl: 200,
+      realizedPnlPct: 0.5,
+      holdDurationMs: 3_600_000,
       fullyClosed: false,
-      distinctSymbols: 0,
+      troughPnlPct: null,
+      distinctSymbols: 1,
     };
 
     await emitTradeEvents({
@@ -186,16 +187,27 @@ describe('emitTradeEvents', () => {
       provider,
       gameId,
       gamePlayerId: gpId,
-      cashAfter: 11500,
+      cashAfter: 9600,
       symbol: 'AAPL',
       direction: 'sell',
-      quantity: 10,
+      quantity: 4,
       result,
       executedAt,
-      isResting: true,
     });
 
-    expect(captured).toHaveLength(1);
-    expect(captured[0]!.type).toBe('holdings.changed');
+    expect(captured.map((e) => e.type).sort()).toEqual(['holdings.changed', 'position.closed']);
+    const closed = captured.find((e) => e.type === 'position.closed') as Extract<
+      DomainEvent,
+      { type: 'position.closed' }
+    >;
+    expect(closed).toMatchObject({
+      symbol: 'AAPL',
+      quantity: 4,
+      realizedPnl: 200,
+      realizedPnlPct: 0.5,
+      holdDurationMs: 3_600_000,
+      fullyClosed: false,
+      troughPnlPct: null,
+    });
   });
 });

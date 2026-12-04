@@ -1,4 +1,4 @@
-import { sqliteTable, text, real, integer, unique, primaryKey, index } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, real, integer, unique, primaryKey, index, check } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 
 /** Registered platform accounts. One user can participate in many games. */
@@ -183,8 +183,9 @@ export const gamePlayers = sqliteTable(
 
 /**
  * Current stock holdings per player per game. One row per (gamePlayerId, symbol).
- * `quantity` is always a positive integer; the row is deleted when shares reach 0.
- * `avgCostBasis` is recalculated as a weighted average on each buy.
+ * `quantity` is the shares the player owns, always a positive integer; the row is deleted
+ * when it reaches 0. Shares committed to open sell orders stay here, counted in
+ * `reservedQuantity`. `avgCostBasis` is recalculated as a weighted average on each buy.
  */
 export const portfolios = sqliteTable(
   'portfolios',
@@ -197,6 +198,12 @@ export const portfolios = sqliteTable(
       .references(() => gamePlayers.id, { onDelete: 'cascade' }),
     symbol: text('symbol').notNull(),
     quantity: integer('quantity').notNull(),
+    /**
+     * How many of `quantity` are committed to the player's open sell orders (pending or
+     * working, excluding bracket take-profit/stop-loss legs). `quantity - reservedQuantity`
+     * is what can still be sold.
+     */
+    reservedQuantity: integer('reserved_quantity').notNull().default(0),
     avgCostBasis: real('avg_cost_basis').notNull(),
     /**
      * ISO 8601 timestamp captured on the buy that transitions quantity from 0 → positive.
@@ -205,7 +212,15 @@ export const portfolios = sqliteTable(
      */
     openedAt: text('opened_at'),
   },
-  (t) => [unique().on(t.gamePlayerId, t.symbol)],
+  (t) => [
+    unique().on(t.gamePlayerId, t.symbol),
+    // An open sell order can never hold more shares than the position has, whichever
+    // code path wrote the row.
+    check(
+      'portfolios_reserved_within_quantity',
+      sql`${t.reservedQuantity} >= 0 AND ${t.reservedQuantity} <= ${t.quantity}`,
+    ),
+  ],
 );
 
 /**

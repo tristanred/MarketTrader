@@ -40,6 +40,12 @@ rest of the deployment configuration.
 - **Logs** — `{service_name="markettrader-server"}`. Every request log carries `trace_id`, so a
   log line pivots to its trace. `{service_name="markettrader-frontend"}` holds uncaught browser
   errors.
+- **A stuck order** — the settler logs `pending order failed to settle; left pending` or
+  `working order failed to fill; left working` at error level, with the `tradeId`, when one order
+  fails for a reason that is not an ordinary refusal. The order is left open and retried next
+  tick, so the line repeats every tick until it is dealt with. A `HoldingInvariantError` here
+  means a holding's `reserved_quantity` no longer matches its open sell orders: stop and look,
+  rather than cancel the order (`docs/design.md` → Holdings and open sell orders).
 
 ---
 
@@ -65,7 +71,7 @@ Every signal carries the ADR-014 build stamp as resource attributes — `service
 
 | Metric | Type | Attributes |
 |---|---|---|
-| `markettrader.trades.executed` | Counter | `side`, `mode` (`immediate`/`resting`) |
+| `markettrader.trades.executed` | Counter | `side`, `mode` (`immediate`/`resting`). `resting` is every fill of an order that waited: triggered limit/stop/bracket orders, admin force-executes, and — since v1.5.0 — market-closed orders settling at the open, which were not counted before |
 | `markettrader.trade.duration` | Histogram (ms) | `side` |
 | `markettrader.trades.rejected` | Counter | `reason` (e.g. `INSUFFICIENT_FUNDS`, `MARKET_CLOSED`) |
 | `markettrader.provider.requests` | Counter | `provider`, `operation`, `outcome` (`ok`/`error`/`rate_limited`) |

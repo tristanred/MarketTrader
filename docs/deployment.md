@@ -199,3 +199,32 @@ docker compose up -d --build
 ```
 
 The Postgres volume persists across container rebuilds, so the rollback is cheap as long as schema changes are backwards-compatible (additive). For destructive schema changes, take a `pg_dump` first.
+
+### Releases that convert data
+
+Most releases only add tables or columns, and the paragraph above holds. A release that changes what existing rows **mean** is different: the previous build cannot run on the converted data, so "check out the old tag" is not a rollback by itself. Such a release says so in its changelog. v1.5.0 is the first (ADR-020): `portfolios.quantity` changes from "shares not in an open order" to "shares owned".
+
+The conversion runs automatically at first boot, after migrations and before the server accepts anything, in one transaction. It is idempotent (a marker row in `system_settings` makes later boots skip it) and it refuses to guess: if a position's trade history does not reconcile with its stored shares, nothing is written and the process exits. For a deployment with data you care about, run it by hand so you can look at the result before the app starts:
+
+1. Stop the server. Nothing may write to the database during the conversion.
+2. Back up the database (`pg_dump`, or a copy of the SQLite file with the server stopped).
+3. Build the new release, then run migrations and the conversion only:
+
+   ```sh
+   node dist/index.js --migrate-only
+   ```
+
+   It prints the migrations applied, one line per rebuilt position (shares owned, shares reserved, average cost, open date), and `reservation check: ok`. It exits non-zero if any holding's reserved count disagrees with its open sell orders. A second run prints "already applied".
+4. Check what it printed against what you expect — each player's total value is the same before and after — then start the new build.
+
+If step 3 fails or the result looks wrong, restore the backup and start the **old** build.
+
+**Undo, once the new build has run.** Stop the server, then either restore the backup, or — to keep trades made since — put the data back in the old shape and start the old build:
+
+```sql
+UPDATE portfolios SET quantity = quantity - reserved_quantity, reserved_quantity = 0;
+DELETE FROM portfolios WHERE quantity = 0;
+DELETE FROM system_settings WHERE key = 'data_migration.reserved_quantity';
+```
+
+This restores what the old build expects, with one known loss: a holding whose shares are all in orders is deleted again, as the old build would have had it, and the old build hands such shares back at the order's trigger price on cancel. The `reserved_quantity` column and its CHECK can stay; the old build ignores them.

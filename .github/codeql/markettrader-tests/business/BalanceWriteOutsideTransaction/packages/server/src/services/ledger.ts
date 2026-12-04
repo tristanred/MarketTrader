@@ -79,3 +79,14 @@ export async function createGameAtomically(userId: string) {
 export async function ackUnlock(id: string) {
   await db.update(gamePlayers).set({ lastSeenUnlockAt: 'now' }).where(eq(gamePlayers.id, id));
 }
+
+// NEGATIVE: every caller in src feeds this helper a tx; the only other caller is a test
+// (tests/services/ledger.test.ts), which goes through its own wrapper.
+export async function credit(handle: Db, id: string) {
+  await handle.update(gamePlayers).set({ cashBalance: sql`${gamePlayers.cashBalance} + ${1}` }).where(eq(gamePlayers.id, id));
+}
+export async function creditInTx(id: string) {
+  await db.transaction(async (tx: Db) => {
+    await credit(tx, id);
+  });
+}

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gte, sql } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
@@ -9,10 +9,13 @@ import {
   cancelWorkingOrder,
   WorkingOrderNotFoundError,
 } from '../../services/working-order.js';
-import { executeTrade } from '../../services/trade.js';
-import { holdsOwnReservation } from '../../services/order-reservation.js';
+import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
+import { fillOpenOrder } from '../../services/trade.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
+import { TradeError } from '../../providers/index.js';
+import { addShares, removeAvailableShares } from '../../services/holdings.js';
+import { AdminRefusal } from './refusal.js';
 import type { EventBus } from '../../events/bus.js';
 import type { GameClientRegistry } from '../../ws/registry.js';
 import type { TradeDirection } from '@markettrader/shared';
@@ -26,7 +29,8 @@ const priceBody = z.object({ price: z.number().positive() });
  *   DELETE /admin/trades/:id           — cancel a working/pending trade
  *   POST   /admin/trades/:id/force-execute  — fill a working/pending trade now
  *   POST   /admin/trades/:id/reverse   — undo an executed trade (refuses if
- *                                        it would violate cash/holding invariants)
+ *                                        it would violate cash/holding invariants,
+ *                                        or take shares an open sell order holds)
  *   PATCH  /admin/trades/:id/price     — adjust the recorded fill price; cash
  *                                        delta is applied, holdings unchanged.
  *                                        Refuses if it would push cash < 0.
@@ -54,30 +58,19 @@ export function adminTradesRoutes(
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
 
-      if (trade.status === 'working') {
-        try {
+      // Both go through the service that placed the reservation, so whatever
+      // the order holds (cash for a buy, shares for a sell) is released with it.
+      try {
+        if (trade.status === 'working') {
           await cancelWorkingOrder(db, trade.gamePlayerId, id, 'admin_cancel');
-        } catch (err) {
-          if (err instanceof WorkingOrderNotFoundError) return reply.status(409).send({ error: 'race_lost' });
-          throw err;
+        } else {
+          await cancelPendingTrade(db, trade.gamePlayerId, id, 'admin_cancel');
         }
-      } else {
-        // Pending market-hours order: refund reservedCash for buys, then flip.
-        await db.transaction(async (tx) => {
-          if (trade.direction === 'buy' && trade.reservedCash != null) {
-            const [pl] = await tx.select({ cashBalance: gamePlayers.cashBalance }).from(gamePlayers).where(eq(gamePlayers.id, trade.gamePlayerId)).limit(1);
-            if (pl) {
-              await tx
-                .update(gamePlayers)
-                .set({ cashBalance: Number(pl.cashBalance) + Number(trade.reservedCash) })
-                .where(eq(gamePlayers.id, trade.gamePlayerId));
-            }
-          }
-          await tx
-            .update(trades)
-            .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_cancel' })
-            .where(and(eq(trades.id, id), eq(trades.status, 'pending')));
-        });
+      } catch (err) {
+        if (err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError) {
+          return reply.status(409).send({ error: 'race_lost' });
+        }
+        throw err;
       }
 
       await db.transaction(async (tx) => {
@@ -110,19 +103,7 @@ export function adminTradesRoutes(
       const price = overridePrice ?? (await provider.getQuote(trade.symbol)).price;
 
       try {
-        const result = await executeTrade(db, {
-          gamePlayerId: trade.gamePlayerId,
-          symbol: trade.symbol,
-          direction: trade.direction,
-          quantity: trade.quantity,
-          price,
-          existingTradeId: id,
-          reservedCash: trade.reservedCash == null ? 0 : Number(trade.reservedCash),
-          // Bracket TP/SL children weren't share-reserved at placement, so a
-          // force-execute must decrement their shares now (mirrors the trigger
-          // worker). Without this an admin fill of a bracket child leaks shares.
-          sharesAlreadyReserved: holdsOwnReservation(trade),
-        });
+        const result = await fillOpenOrder(db, trade, price);
         const executed = result.trade;
 
         await db.transaction(async (tx) => {
@@ -165,10 +146,6 @@ export function adminTradesRoutes(
                 executedAt: executed.executedAt!,
                 origin: 'admin',
               });
-              // Forced fills always come from a resting `working`/`pending`
-              // trade — the cost basis for the sell side is already gone, so
-              // we mark isResting=true to suppress `position.closed` and
-              // avoid false-positive duration achievements on stale data.
               const [updated] = await db
                 .select({ cashBalance: gamePlayers.cashBalance })
                 .from(gamePlayers)
@@ -186,7 +163,6 @@ export function adminTradesRoutes(
                 quantity: trade.quantity,
                 result,
                 executedAt: executed.executedAt!,
-                isResting: true,
               }).catch((err) => {
                 request.log?.error({ err }, 'failed to emit trade follow-on events');
               });
@@ -228,64 +204,94 @@ export function adminTradesRoutes(
       }
 
       const price = Number(trade.price);
-      const [pl] = await db.select({ cashBalance: gamePlayers.cashBalance }).from(gamePlayers).where(eq(gamePlayers.id, trade.gamePlayerId)).limit(1);
-      if (!pl) return reply.status(404).send({ error: 'Player not found for this trade' });
-      const [hold] = await db
-        .select()
-        .from(portfolios)
-        .where(and(eq(portfolios.gamePlayerId, trade.gamePlayerId), eq(portfolios.symbol, trade.symbol)))
-        .limit(1);
-      const currentQty = hold?.quantity ?? 0;
-      const currentCash = Number(pl.cashBalance);
+      const amount = price * trade.quantity;
+      const undoingBuy = trade.direction === 'buy';
+      const position = { gamePlayerId: trade.gamePlayerId, symbol: trade.symbol };
 
-      let newCash: number;
-      let newQty: number;
-      if (trade.direction === 'buy') {
-        // Undoing a buy: refund cash, remove shares.
-        newCash = currentCash + price * trade.quantity;
-        newQty = currentQty - trade.quantity;
-      } else {
-        // Undoing a sell: charge cash, restore shares.
-        newCash = currentCash - price * trade.quantity;
-        newQty = currentQty + trade.quantity;
-      }
+      try {
+        await db.transaction(async (tx) => {
+          // Read inside the transaction, so the refusals below describe the
+          // rows the guarded writes are about to change.
+          const [pl] = await tx
+            .select({ cashBalance: gamePlayers.cashBalance })
+            .from(gamePlayers)
+            .where(eq(gamePlayers.id, trade.gamePlayerId))
+            .limit(1);
+          if (!pl) throw new AdminRefusal(404, { error: 'Player not found for this trade' });
+          const [hold] = await tx
+            .select({ quantity: portfolios.quantity, reservedQuantity: portfolios.reservedQuantity })
+            .from(portfolios)
+            .where(and(eq(portfolios.gamePlayerId, trade.gamePlayerId), eq(portfolios.symbol, trade.symbol)))
+            .limit(1);
+          const currentQty = hold?.quantity ?? 0;
+          const reserved = hold?.reservedQuantity ?? 0;
+          const currentCash = Number(pl.cashBalance);
 
-      if (newCash < 0 || newQty < 0) {
-        return reply.status(409).send({
-          error: 'would_violate_invariants',
-          message: 'Reversing this trade would push cash or holdings negative.',
-          projected: { cashBalance: newCash, quantity: newQty },
-        });
-      }
+          // Undoing a buy refunds cash and removes shares; undoing a sell
+          // charges cash and hands the shares back.
+          const newCash = undoingBuy ? currentCash + amount : currentCash - amount;
+          const newQty = undoingBuy ? currentQty - trade.quantity : currentQty + trade.quantity;
 
-      await db.transaction(async (tx) => {
-        await tx.update(gamePlayers).set({ cashBalance: newCash }).where(eq(gamePlayers.id, trade.gamePlayerId));
-        if (newQty === 0 && hold) {
-          await tx.delete(portfolios).where(eq(portfolios.id, hold.id));
-        } else if (hold) {
-          await tx.update(portfolios).set({ quantity: newQty }).where(eq(portfolios.id, hold.id));
-        } else if (newQty > 0) {
-          // Reversing a sell when the player no longer holds this symbol: re-create the row at the trade's price as cost basis.
-          await tx.insert(portfolios).values({
-            gamePlayerId: trade.gamePlayerId,
-            symbol: trade.symbol,
-            quantity: newQty,
-            avgCostBasis: price,
+          if (newCash < 0 || newQty < 0) {
+            throw new AdminRefusal(409, {
+              error: 'would_violate_invariants',
+              message: 'Reversing this trade would push cash or holdings negative.',
+              projected: { cashBalance: newCash, quantity: newQty },
+            });
+          }
+          if (newQty < reserved) {
+            throw new AdminRefusal(409, {
+              error: 'shares_reserved',
+              message: `Open sell orders hold ${reserved} of these ${currentQty} share(s). Cancel those orders before reversing this buy.`,
+              reservedQuantity: reserved,
+            });
+          }
+
+          if (undoingBuy) {
+            await tx
+              .update(gamePlayers)
+              .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${amount}` })
+              .where(eq(gamePlayers.id, trade.gamePlayerId));
+            await removeAvailableShares(tx, position, trade.quantity);
+          } else {
+            const charged = await tx
+              .update(gamePlayers)
+              .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${amount}` })
+              .where(and(eq(gamePlayers.id, trade.gamePlayerId), gte(gamePlayers.cashBalance, amount)))
+              .returning({ id: gamePlayers.id });
+            if (charged.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
+            // A holding that still exists keeps its average cost. One that the
+            // sale closed is re-opened at the sale price: the trade row does
+            // not record what the shares it sold had cost.
+            await addShares(tx, position, trade.quantity, price, new Date().toISOString(), { keepAverage: true });
+          }
+
+          // Guarded on the status this handler validated, so two reversals of
+          // one trade cannot both apply.
+          const flipped = await tx
+            .update(trades)
+            .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_reverse' })
+            .where(and(eq(trades.id, id), eq(trades.status, 'executed')))
+            .returning({ id: trades.id });
+          if (flipped.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
+
+          await recordAdminAction(tx, {
+            adminUserId: adminId,
+            action: 'trade.reverse',
+            targetType: 'trade',
+            targetId: id,
+            before: { status: 'executed', cashBalance: currentCash, quantity: currentQty },
+            after: { status: 'cancelled', cashBalance: newCash, quantity: newQty },
           });
-        }
-        await tx
-          .update(trades)
-          .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_reverse' })
-          .where(eq(trades.id, id));
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'trade.reverse',
-          targetType: 'trade',
-          targetId: id,
-          before: { status: 'executed', cashBalance: currentCash, quantity: currentQty },
-          after: { status: 'cancelled', cashBalance: newCash, quantity: newQty },
         });
-      });
+      } catch (err) {
+        if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
+        // The guarded share write lost to an order or trade that committed after the read.
+        if (err instanceof TradeError && err.code === 'INSUFFICIENT_SHARES') {
+          return reply.status(409).send({ error: 'race_lost' });
+        }
+        throw err;
+      }
 
       return reply.status(204).send();
     });

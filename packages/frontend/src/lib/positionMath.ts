@@ -1,7 +1,7 @@
 /**
  * Pure derivations for the Trade dialog's "Current → After" preview and
  * the segmented portfolio-allocation bar. All inputs come from
- * {@link PortfolioResponse} + the live or quoted display price.
+ * {@link PlayerPortfolio} + the live or quoted display price.
  */
 
 export interface PositionSnapshot {

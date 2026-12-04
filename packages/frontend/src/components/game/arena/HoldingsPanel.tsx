@@ -6,7 +6,10 @@ import { cn } from '@/lib/utils';
 export interface HoldingRow {
   symbol: string;
   name: string;
+  /** Shares owned, including those open sell orders hold. */
   quantity: number;
+  /** How many of `quantity` open sell orders hold. */
+  reservedQuantity: number;
   avgCost: number;
   /** Last-known market value (qty × price). Live ticks override this per-row. */
   marketValue: number;
@@ -121,6 +124,9 @@ const HoldingRowItem = memo(function HoldingRowItem({
           ) : null}
           <span className="text-text">{row.quantity}</span>
           <span className="text-muted"> @ {PRICE_FMT.format(row.avgCost)}</span>
+          {row.reservedQuantity > 0 ? (
+            <span className="text-muted"> · {row.reservedQuantity} in orders</span>
+          ) : null}
         </span>
         <span className="shrink-0">
           <span className={tone}>{fmtSignedUsd(pnlAbs)}</span>
@@ -136,7 +142,9 @@ const HoldingRowItem = memo(function HoldingRowItem({
         <button
           type="button"
           onClick={() => onSelect(row.symbol)}
-          aria-label={`${row.symbol}, ${sharePct.toFixed(0)}% of holdings, ${fmtPct(pnlPct)}`}
+          aria-label={`${row.symbol}, ${sharePct.toFixed(0)}% of holdings, ${fmtPct(pnlPct)}${
+            row.reservedQuantity > 0 ? `, ${row.reservedQuantity} shares in open orders` : ''
+          }`}
           className="block w-full rounded-chip px-1 py-1.5 text-left hover:bg-hairline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
         >
           {content}

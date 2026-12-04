@@ -5,33 +5,10 @@ import { gameKeys } from '@/api/games';
 import type {
   PendingTrade,
   PlaceTradeRequest,
+  PlayerPortfolio,
   Trade,
   WorkingOrder,
 } from '@markettrader/shared';
-
-/** Server response shape for `GET /games/:id/portfolio` — enriched with live prices and P&L. */
-export interface EnrichedHolding {
-  symbol: string;
-  quantity: number;
-  avgCostBasis: number;
-  currentPrice: number;
-  marketValue: number;
-  unrealizedPnL: number;
-  unrealizedPnLPercent: number;
-}
-
-export interface PortfolioResponse {
-  cashBalance: number;
-  holdings: EnrichedHolding[];
-  /** Cash + held positions + `reservedValue`. */
-  totalValue: number;
-  /**
-   * Value moved into open (pending or working) orders at placement: reservedCash
-   * for buys, plus (quantity × current price) for sells. Bracket take-profit/stop-loss
-   * legs reserve nothing and are excluded. Already included in `totalValue`.
-   */
-  reservedValue: number;
-}
 
 export const tradeKeys = {
   portfolio: (gameId: string) => ['portfolio', gameId] as const,
@@ -43,7 +20,7 @@ export const tradeKeys = {
 export function usePortfolio(gameId: string) {
   return useQuery({
     queryKey: tradeKeys.portfolio(gameId),
-    queryFn: () => apiFetch<PortfolioResponse>(`/games/${gameId}/portfolio`),
+    queryFn: () => apiFetch<PlayerPortfolio>(`/games/${gameId}/portfolio`),
     enabled: !!gameId,
     // Live updates arrive via the per-game WebSocket invalidating this query
     // on trade_executed / order_cancelled. The 5-min interval is a stale-tab

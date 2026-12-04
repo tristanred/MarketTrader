@@ -27,6 +27,7 @@ async function fireClose(h: Awaited<ReturnType<typeof makeAchievementHarness>>):
     realizedPnlPct: 0.1,
     holdDurationMs: 1000,
     fullyClosed: true,
+    troughPnlPct: null,
     closedAt: new Date().toISOString(),
   });
 }

@@ -1,0 +1,1 @@
+ALTER TABLE "portfolios" ADD CONSTRAINT "portfolios_reserved_within_quantity" CHECK ("portfolios"."reserved_quantity" >= 0 AND "portfolios"."reserved_quantity" <= "portfolios"."quantity");

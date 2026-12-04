@@ -26,12 +26,14 @@ class ActiveGameFilter extends DataFlow::CallNode {
 }
 
 /**
- * Holds if `f` fills or settles orders: it calls `executeTrade`, or writes
+ * Holds if `f` fills or settles orders: it calls `executeTrade` or
+ * `fillOpenOrder` (the resting-order wrapper around it), or writes
  * `status: 'executed'` to a trade row itself.
  */
 predicate isFillPath(Function f) {
   exists(DataFlow::CallNode c |
-    c.getCalleeName() = "executeTrade" and f = Business::enclosingContainer(c.asExpr())
+    c.getCalleeName() = ["executeTrade", "fillOpenOrder"] and
+    f = Business::enclosingContainer(c.asExpr())
   )
   or
   exists(Business::DrizzleWrite w |

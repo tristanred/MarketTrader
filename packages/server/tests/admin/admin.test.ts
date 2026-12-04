@@ -440,12 +440,12 @@ describe('admin player portfolio read', () => {
       cashBalance: number;
       holdings: unknown[];
       totalValue: number;
-      reservedValue: number;
+      reservedCash: number;
     }>();
     expect(body.cashBalance).toBe(25000);
     expect(body.holdings.length).toBe(0);
     expect(body.totalValue).toBe(25000);
-    expect(body.reservedValue).toBe(0);
+    expect(body.reservedCash).toBe(0);
 
     const notFound = await app.inject({
       method: 'GET',

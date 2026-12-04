@@ -25,6 +25,7 @@ async function fireClose(
     realizedPnlPct: realizedPnl < 0 ? -0.5 : 0.5,
     holdDurationMs: 60_000,
     fullyClosed: true,
+    troughPnlPct: null,
     closedAt,
   });
 }

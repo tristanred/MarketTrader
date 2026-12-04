@@ -3,8 +3,8 @@ import { apiFetch } from '@/lib/api';
 import type {
   AdminUpdateCashRequest,
   AdminAdjustHoldingsRequest,
+  PlayerPortfolio,
 } from '@markettrader/shared';
-import type { PortfolioResponse } from '@/api/trades';
 import { adminGameKeys } from './games';
 
 export const adminPortfolioKeys = {
@@ -17,7 +17,7 @@ export function useAdminPlayerPortfolio(playerId: string) {
   return useQuery({
     queryKey: adminPortfolioKeys.portfolio(playerId),
     queryFn: () =>
-      apiFetch<PortfolioResponse>(`/admin/players/${playerId}/portfolio`),
+      apiFetch<PlayerPortfolio>(`/admin/players/${playerId}/portfolio`),
     enabled: !!playerId,
     refetchInterval: 30_000,
   });

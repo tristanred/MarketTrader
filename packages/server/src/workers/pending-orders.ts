@@ -38,27 +38,18 @@ export async function runPendingOrdersTick(deps: {
   logger?: FastifyBaseLogger;
 }): Promise<void> {
   const { db, provider, marketStatusProvider, registry, bus, logger } = deps;
-  const { gamePlayers, portfolios } = schema;
-
-  // Synthesize an ExecuteTradeResult for settle-path fills (which don't go
-  // through executeTrade) so emitTradeEvents has the shape it expects. P&L
-  // and hold-duration are zeroed because the cost basis was lost when the
-  // sell was queued — see docs/design.md "Known gap: resting-sell realized
-  // P&L". The isResting flag at the call site suppresses position.closed.
-  async function countDistinctSymbols(gamePlayerId: string): Promise<number> {
-    const rows = await db
-      .select({ id: portfolios.id })
-      .from(portfolios)
-      .where(eq(portfolios.gamePlayerId, gamePlayerId));
-    return rows.length;
-  }
+  const { gamePlayers } = schema;
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.
-  let expired: { cancelledIds: string[] } = { cancelledIds: [] };
+  let expired: Awaited<ReturnType<typeof expireDayOrders>> = { cancelledIds: [], failures: [] };
   try {
     expired = await expireDayOrders(db);
-  } catch {
-    // Swallow — a failed expiry must not block settlement.
+  } catch (err) {
+    // A failed expiry must not block settlement.
+    logger?.error({ err }, 'expiring day orders failed');
+  }
+  for (const f of expired.failures) {
+    logger?.error({ err: f.error, tradeId: f.tradeId }, 'expired order could not be cancelled; left open');
   }
 
   let state: MarketState | null = null;
@@ -73,6 +64,19 @@ export async function runPendingOrdersTick(deps: {
 
   const settleOutcomes = marketOpen ? await settlePendingTrades(db, provider) : [];
   const triggerOutcomes = marketOpen ? await evaluateTriggers(db, provider) : [];
+
+  // Before the early return below: an order that cannot settle or fill must
+  // be reported even when nothing is listening for broadcasts.
+  for (const o of settleOutcomes) {
+    if (o.kind === 'failed') {
+      logger?.error({ err: o.error, tradeId: o.pendingId }, 'pending order failed to settle; left pending');
+    }
+  }
+  for (const o of triggerOutcomes) {
+    if (o.kind === 'failed') {
+      logger?.error({ err: o.error, tradeId: o.tradeId }, 'working order failed to fill; left working');
+    }
+  }
 
   if (!registry && !bus) return;
 
@@ -126,7 +130,6 @@ export async function runPendingOrdersTick(deps: {
         .from(gamePlayers)
         .where(eq(gamePlayers.id, o.trade.gamePlayerId))
         .limit(1);
-      const distinctSymbols = await countDistinctSymbols(o.trade.gamePlayerId);
       void emitTradeEvents({
         bus,
         db,
@@ -137,16 +140,8 @@ export async function runPendingOrdersTick(deps: {
         symbol: o.trade.symbol,
         direction: o.trade.direction as 'buy' | 'sell',
         quantity: o.trade.quantity,
-        result: {
-          trade: o.trade,
-          realizedPnl: 0,
-          realizedPnlPct: 0,
-          holdDurationMs: 0,
-          fullyClosed: false,
-          distinctSymbols,
-        },
+        result: o.result,
         executedAt: o.trade.executedAt,
-        isResting: true,
       }).catch((err) => {
         logger?.error({ err }, 'failed to emit trade follow-on events (settle)');
       });
@@ -155,6 +150,7 @@ export async function runPendingOrdersTick(deps: {
 
   // Broadcasts: trigger evaluator outcomes (limit/stop fills, OCO cancels, stop_limit triggers).
   for (const o of triggerOutcomes) {
+    if (o.kind === 'failed') continue;
     // `o.kind` is already the settlement outcome taxonomy (filled / cancelled /
     // triggered), so the metric tracks it directly rather than inventing one.
     meters.pendingOrdersSettled.add(1, { outcome: o.kind });
@@ -195,10 +191,6 @@ export async function runPendingOrdersTick(deps: {
           .from(gamePlayers)
           .where(eq(gamePlayers.id, o.row.gamePlayerId))
           .limit(1);
-        // Triggered fills are always resting orders — suppress position.closed
-        // on sells (cost basis was lost at placement). Buys still emit
-        // holdings.changed with accurate metrics; their distinctSymbols and
-        // openedAt are tracked correctly inside executeTrade.
         void emitTradeEvents({
           bus,
           db,
@@ -211,7 +203,6 @@ export async function runPendingOrdersTick(deps: {
           quantity: o.trade.quantity,
           result: o.result,
           executedAt: o.trade.executedAt,
-          isResting: true,
         }).catch((err) => {
           logger?.error({ err }, 'failed to emit trade follow-on events (trigger)');
         });

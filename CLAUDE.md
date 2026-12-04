@@ -105,6 +105,11 @@ Every exported function, class, and interface must have a JSDoc comment unless t
 - **Migrations**: `pnpm --filter server db:generate` (create), `db:migrate` (apply), `db:studio` (inspect). Never hand-edit migration files.
   `drizzle.config.ts` picks dialect from `DATABASE_URL`, so a schema change needs **two** generates —
   once with a SQLite URL (→ `drizzle/sqlite/`) and once with `DATABASE_URL=postgres://...` (→ `drizzle/pg/`).
+- **`portfolios` is written only by `services/holdings.ts`** (ADR-020). `quantity` is shares owned,
+  `reserved_quantity` those open sell orders hold; use `reserveShares` / `releaseShares` /
+  `removeReservedShares` / `removeAvailableShares` / `addShares` inside the caller's transaction. A
+  reservation that does not match its open order throws `HoldingInvariantError` — never clamp or
+  re-create the row.
 - `db` is typed as `LibSQLDatabase` everywhere, but on Postgres numeric columns come back as **strings**
   at runtime — wrap monetary reads (`cashBalance`, `price`, `avgCostBasis`) in `Number(...)`.
 - Driver selection at startup:
@@ -387,9 +392,9 @@ pnpm --filter server db:studio     # open Drizzle Studio
 3. No fractional shares — quantity must be a positive integer ≥ 1
 4. Buy requires `quantity × price ≤ cashBalance`
 5. Trades only accepted when `game.status === 'active'`
-6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`, plus the cash and shares open orders
-   took out of those at placement. A bracket's take-profit/stop-loss legs took nothing
-   (`holdsOwnReservation` in `services/order-reservation.ts`) — never add them back
+6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`, plus the cash open buy orders took
+   out of `cashBalance` at placement. Shares in an open sell order never leave the holding
+   (`portfolios.reserved_quantity` marks them) — never add open sells back
 7. Leaderboard rank = descending portfolio value
 
 ---

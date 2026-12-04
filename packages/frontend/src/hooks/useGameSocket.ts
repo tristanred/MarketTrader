@@ -144,6 +144,11 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
             }
           } else if (parsed.event === 'order_placed') {
             void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
+            // Our own new order holds cash or shares, so buying power and the
+            // "N in orders" marks change — also in the tabs that did not place it.
+            if (parsed.data.playerId === myUserIdRef.current) {
+              void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
+            }
           } else if (parsed.event === 'order_cancelled') {
             void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
             void qcRef.current.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });

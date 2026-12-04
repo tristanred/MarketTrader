@@ -550,3 +550,7 @@ worth remembering when changing code:
   the deployment side gets updated too.
 - `request.ip` drives the privileged-IP allowlist and every per-IP limit, so `TRUST_PROXY` on the host must
   match the real proxy hop. Changing the proxy topology is a limits change too.
+
+# General instructions
+
+- When asked to start on a new feature or bugfix, prefer using worktrees.

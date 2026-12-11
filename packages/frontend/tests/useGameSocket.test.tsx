@@ -9,6 +9,7 @@ import { useConnectionStore } from '../src/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL } from '../src/lib/wsAuth';
 import { tryRefresh } from '../src/lib/api';
 import { gameKeys } from '../src/api/games';
+import { tradeKeys } from '../src/api/trades';
 import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
 
 vi.mock('../src/lib/api', async (importOriginal) => {
@@ -340,30 +341,25 @@ describe('useGameSocket', () => {
     expect(detail?.leaderboard).toEqual(after);
   });
 
-  it("refreshes the portfolio when one of the player's own orders starts resting, not for anyone else's", async () => {
+  // What each event refreshes is applyGameEvent's (tests/api/gameEvents.test.ts);
+  // the hook's part is handing it the signed-in user as the viewer.
+  it('tells game events apart by whether the signed-in user made them', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const invalidate = vi.spyOn(qc, 'invalidateQueries');
-    // The signed-in user is `u1` (see beforeEach); `playerId` on the frame is a user id.
+    qc.setQueryData(tradeKeys.portfolio('game-1'), { seeded: true });
     render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
-    await act(async () => {
-      await vi.runAllTimersAsync();
-    });
+    await tick(0);
     const ws = MockWebSocket.instances[0]!;
-    const portfolioRefreshes = () =>
-      invalidate.mock.calls.filter(([filters]) => {
-        const key = filters?.queryKey;
-        return Array.isArray(key) && key[0] === 'portfolio' && key[1] === 'game-1';
-      }).length;
     const orderPlacedBy = (playerId: string) => ({
       event: 'order_placed',
       data: { playerId, order: { id: 'o1', symbol: 'AAPL', direction: 'sell', quantity: 10 } },
     });
 
     act(() => ws.receive(orderPlacedBy('someone-else')));
-    expect(portfolioRefreshes()).toBe(0);
+    expect(qc.getQueryState(tradeKeys.portfolio('game-1'))?.isInvalidated).toBe(false);
 
+    // The signed-in user is `u1` (see beforeEach); `playerId` on the frame is a user id.
     act(() => ws.receive(orderPlacedBy('u1')));
-    expect(portfolioRefreshes()).toBe(1);
+    expect(qc.getQueryState(tradeKeys.portfolio('game-1'))?.isInvalidated).toBe(true);
   });
 
   it('grows the reconnect delay across successive open-then-close cycles', async () => {

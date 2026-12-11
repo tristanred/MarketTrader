@@ -290,8 +290,7 @@ export async function buildApp(
       db,
       provider,
       marketStatusProvider,
-      registry,
-      bus,
+      announcer,
       config: runtimeConfig,
       logger: app.log,
     });

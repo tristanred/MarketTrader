@@ -16,6 +16,7 @@ import type { DomainEvent } from '../../src/events/types.js';
 import { schema } from '../../src/db/index.js';
 import type { Db } from '../../src/db/index.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
+import { OrderAnnouncer } from '../../src/services/order-announcer.js';
 import { meters } from '../../src/observability/telemetry.js';
 
 /**
@@ -121,8 +122,9 @@ describe('order outcomes — what each transition announces', () => {
       db,
       provider,
       marketStatusProvider: openMarket,
-      registry: new GameClientRegistry(),
-      bus: new EventBus(),
+      announcer: new OrderAnnouncer({
+        db, provider, registry: new GameClientRegistry(), bus: new EventBus(), leaderboardThrottleMs: 0,
+      }),
       config,
     });
 
@@ -263,7 +265,7 @@ describe('order outcomes — what each transition announces', () => {
       expect(socketNames(gameId)).toEqual([]);
     });
 
-    it('a day order that expires sends order_cancelled TIF_EXPIRED and meters expired', async () => {
+    it('a day order that expires sends order_cancelled TIF_EXPIRED, meters expired, and leaves the board alone', async () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);
       await db.update(schema.trades).set({ expiresAt: '2020-01-01T00:00:00.000Z' }).where(eq(schema.trades.id, tradeId));
@@ -271,7 +273,6 @@ describe('order outcomes — what each transition announces', () => {
       await tick();
       expect(socketEvents(gameId)).toEqual([
         { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'TIF_EXPIRED' }) },
-        expect.objectContaining({ event: 'leaderboard_update' }),
       ]);
       expect(settledOutcomes()).toContain('expired');
     });
@@ -328,7 +329,7 @@ describe('order outcomes — what each transition announces', () => {
   });
 
   describe('triggered', () => {
-    it('a stop_limit crossing its stop sends order_triggered and meters triggered', async () => {
+    it('a stop_limit crossing its stop sends order_triggered, meters triggered, and leaves the board alone', async () => {
       const { gameId, headers } = await seedGame();
       const res = await place(gameId, headers, {
         symbol: 'AAPL', direction: 'buy', quantity: 1, orderType: 'stop_limit',
@@ -338,7 +339,7 @@ describe('order outcomes — what each transition announces', () => {
       broadcast.mockClear();
       provider.setQuote('AAPL', { price: 165 });
       await tick();
-      expect(socketNames(gameId)).toEqual(['order_triggered', 'leaderboard_update']);
+      expect(socketNames(gameId)).toEqual(['order_triggered']);
       expect(settledOutcomes()).toContain('triggered');
     });
   });

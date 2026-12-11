@@ -6,15 +6,12 @@ import type { StockProvider } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import { settlePendingTrades } from '../services/pending-trade.js';
 import { evaluateTriggers, expireDayOrders } from '../services/working-order.js';
-import { recordSnapshot } from '../services/portfolio-snapshot.js';
-import { emitTradeEvents } from '../services/trade-emit.js';
-import type { GameClientRegistry } from '../ws/registry.js';
-import type { EventBus } from '../events/bus.js';
+import type { OrderAnnouncer } from '../services/order-announcer.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import { isTradingOpen } from '../services/trading-hours.js';
 import { startIntervalWorker, type IntervalWorker } from './interval-worker.js';
 import { meters } from '../observability/telemetry.js';
-import type { MarketState, TradeDirection } from '@markettrader/shared';
+import type { MarketState } from '@markettrader/shared';
 
 /**
  * One tick of the pending-orders worker. Does, in order:
@@ -24,21 +21,19 @@ import type { MarketState, TradeDirection } from '@markettrader/shared';
  *  2. Settle market-hours pending orders (existing behaviour; gated on market open).
  *  3. Evaluate triggers for resting limit/stop/bracket orders (gated on market
  *     open — we don't fire stops on stale data when the market is closed).
- *  4. Broadcast `trade_executed`, `order_cancelled`, `order_triggered` events
- *     and a per-game `leaderboard_update`.
+ *  4. Hand every outcome to `announcer`, and wait for its follow-on work, so
+ *     a stopped worker leaves no snapshot write behind it.
  * `config` is read every tick, so the live extended-hours policy applies at once.
  */
 export async function runPendingOrdersTick(deps: {
   db: Db;
   provider: StockProvider;
   marketStatusProvider: MarketStatusProvider;
-  registry?: GameClientRegistry;
-  bus?: EventBus;
+  announcer?: OrderAnnouncer;
   config: ConfigReader;
   logger?: FastifyBaseLogger;
 }): Promise<void> {
-  const { db, provider, marketStatusProvider, registry, bus, logger } = deps;
-  const { gamePlayers } = schema;
+  const { db, provider, marketStatusProvider, announcer, logger } = deps;
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.
   let expired: Awaited<ReturnType<typeof expireDayOrders>> = { cancelledIds: [], failures: [] };
@@ -75,185 +70,54 @@ export async function runPendingOrdersTick(deps: {
   for (const o of triggerOutcomes) {
     if (o.kind === 'failed') {
       logger?.error({ err: o.error, tradeId: o.tradeId }, 'working order failed to fill; left working');
-    }
-  }
-
-  if (!registry && !bus) return;
-
-  const gameIdsTouched = new Set<string>();
-  const playerCache = new Map<string, { gameId: string; userId: string }>();
-  async function resolvePlayer(gamePlayerId: string) {
-    const cached = playerCache.get(gamePlayerId);
-    if (cached) return cached;
-    const [row] = await db
-      .select({ gameId: gamePlayers.gameId, userId: gamePlayers.userId })
-      .from(gamePlayers)
-      .where(eq(gamePlayers.id, gamePlayerId))
-      .limit(1);
-    if (!row) return null;
-    playerCache.set(gamePlayerId, row);
-    return row;
-  }
-
-  // Broadcasts: settled market-pending fills.
-  for (const o of settleOutcomes) {
-    if (o.kind !== 'executed') continue;
-    const player = await resolvePlayer(o.trade.gamePlayerId);
-    if (!player) continue;
-    gameIdsTouched.add(player.gameId);
-    registry?.broadcast(player.gameId, {
-      event: 'trade_executed',
-      data: {
-        playerId: player.userId,
-        symbol: o.trade.symbol,
-        direction: o.trade.direction as TradeDirection,
-        quantity: o.trade.quantity,
-        price: o.trade.price,
-        executedAt: o.trade.executedAt,
-      },
-    });
-    if (bus) {
-      void bus.emit({
-        type: 'trade.executed',
-        gameId: player.gameId,
-        gamePlayerId: o.trade.gamePlayerId,
-        symbol: o.trade.symbol,
-        direction: o.trade.direction as 'buy' | 'sell',
-        quantity: o.trade.quantity,
-        price: o.trade.price,
-        tradeId: o.trade.id,
-        executedAt: o.trade.executedAt,
-        origin: 'settler',
-      });
-      const [updated] = await db
-        .select({ cashBalance: gamePlayers.cashBalance })
-        .from(gamePlayers)
-        .where(eq(gamePlayers.id, o.trade.gamePlayerId))
-        .limit(1);
-      void emitTradeEvents({
-        bus,
-        db,
-        provider,
-        gameId: player.gameId,
-        gamePlayerId: o.trade.gamePlayerId,
-        cashAfter: Number(updated?.cashBalance ?? 0),
-        symbol: o.trade.symbol,
-        direction: o.trade.direction as 'buy' | 'sell',
-        quantity: o.trade.quantity,
-        result: o.result,
-        executedAt: o.trade.executedAt,
-      }).catch((err) => {
-        logger?.error({ err }, 'failed to emit trade follow-on events (settle)');
-      });
-    }
-  }
-
-  // Broadcasts: trigger evaluator outcomes (limit/stop fills, OCO cancels, stop_limit triggers).
-  for (const o of triggerOutcomes) {
-    if (o.kind === 'failed') continue;
-    // `o.kind` is already the settlement outcome taxonomy (filled / cancelled /
-    // triggered), so the metric tracks it directly rather than inventing one.
-    meters.pendingOrdersSettled.add(1, { outcome: o.kind });
-
-    const gamePlayerId =
-      o.kind === 'filled' ? o.row.gamePlayerId : o.gamePlayerId;
-    const player = await resolvePlayer(gamePlayerId);
-    if (!player) continue;
-    gameIdsTouched.add(player.gameId);
-
-    if (o.kind === 'filled') {
-      registry?.broadcast(player.gameId, {
-        event: 'trade_executed',
-        data: {
-          playerId: player.userId,
-          symbol: o.trade.symbol,
-          direction: o.trade.direction as TradeDirection,
-          quantity: o.trade.quantity,
-          price: o.trade.price,
-          executedAt: o.trade.executedAt,
-        },
-      });
-      if (bus) {
-        void bus.emit({
-          type: 'trade.executed',
-          gameId: player.gameId,
-          gamePlayerId: o.row.gamePlayerId,
-          symbol: o.trade.symbol,
-          direction: o.trade.direction as 'buy' | 'sell',
-          quantity: o.trade.quantity,
-          price: o.trade.price,
-          tradeId: o.trade.id,
-          executedAt: o.trade.executedAt,
-          origin: 'settler',
-        });
-        const [updated] = await db
-          .select({ cashBalance: gamePlayers.cashBalance })
-          .from(gamePlayers)
-          .where(eq(gamePlayers.id, o.row.gamePlayerId))
-          .limit(1);
-        void emitTradeEvents({
-          bus,
-          db,
-          provider,
-          gameId: player.gameId,
-          gamePlayerId: o.row.gamePlayerId,
-          cashAfter: Number(updated?.cashBalance ?? 0),
-          symbol: o.trade.symbol,
-          direction: o.trade.direction as 'buy' | 'sell',
-          quantity: o.trade.quantity,
-          result: o.result,
-          executedAt: o.trade.executedAt,
-        }).catch((err) => {
-          logger?.error({ err }, 'failed to emit trade follow-on events (trigger)');
-        });
-      }
-    } else if (o.kind === 'cancelled') {
-      registry?.broadcast(player.gameId, {
-        event: 'order_cancelled',
-        data: { playerId: player.userId, tradeId: o.tradeId, reason: o.reason },
-      });
     } else {
-      registry?.broadcast(player.gameId, {
-        event: 'order_triggered',
-        data: {
-          playerId: player.userId,
-          tradeId: o.tradeId,
-          triggerPrice: o.triggerPrice,
-        },
+      // `o.kind` is already the settlement outcome taxonomy (filled / cancelled /
+      // triggered), so the metric tracks it directly rather than inventing one.
+      meters.pendingOrdersSettled.add(1, { outcome: o.kind });
+    }
+  }
+  for (let i = 0; i < expired.cancelledIds.length; i++) {
+    meters.pendingOrdersSettled.add(1, { outcome: 'expired' });
+  }
+
+  if (!announcer) return;
+
+  for (const o of settleOutcomes) {
+    if (o.kind === 'executed') await announcer.announce({ kind: 'filled', result: o.result, origin: 'settler' });
+  }
+
+  for (const o of triggerOutcomes) {
+    if (o.kind === 'filled') {
+      await announcer.announce({ kind: 'filled', result: o.result, origin: 'settler' });
+    } else if (o.kind === 'cancelled') {
+      await announcer.announce({
+        kind: 'cancelled',
+        gamePlayerId: o.gamePlayerId,
+        tradeIds: [o.tradeId],
+        reason: o.reason,
       });
+    } else if (o.kind === 'triggered') {
+      await announcer.announce(o);
     }
   }
 
-  // Broadcasts: TIF expiry cancellations.
   for (const tradeId of expired.cancelledIds) {
-    meters.pendingOrdersSettled.add(1, { outcome: 'expired' });
-    // Look up the player by trade id (small N — only the rows we cancelled this tick).
+    // expireDayOrders reports ids only; small N — the rows cancelled this tick.
     const [t] = await db
       .select({ gamePlayerId: schema.trades.gamePlayerId })
       .from(schema.trades)
       .where(eq(schema.trades.id, tradeId))
       .limit(1);
     if (!t) continue;
-    const player = await resolvePlayer(t.gamePlayerId);
-    if (!player) continue;
-    gameIdsTouched.add(player.gameId);
-    registry?.broadcast(player.gameId, {
-      event: 'order_cancelled',
-      data: { playerId: player.userId, tradeId, reason: 'TIF_EXPIRED' },
+    await announcer.announce({
+      kind: 'cancelled',
+      gamePlayerId: t.gamePlayerId,
+      tradeIds: [tradeId],
+      reason: 'TIF_EXPIRED',
     });
   }
 
-  // One leaderboard refresh per touched game. recordSnapshot internally calls
-  // computeLeaderboard and writes a portfolio_snapshots row per player, so the
-  // chart sees a fresh point at every settle without a second leaderboard query.
-  for (const gameId of gameIdsTouched) {
-    try {
-      const entries = await recordSnapshot(db, gameId, bus);
-      registry?.broadcast(gameId, { event: 'leaderboard_update', data: entries });
-    } catch {
-      // Swallow — a failed leaderboard broadcast must not affect settlement.
-    }
-  }
+  await announcer.settled();
 }
 
 /**
@@ -266,8 +130,7 @@ export function startPendingOrdersWorker(deps: {
   db: Db;
   provider: StockProvider;
   marketStatusProvider: MarketStatusProvider;
-  registry?: GameClientRegistry;
-  bus?: EventBus;
+  announcer?: OrderAnnouncer;
   config: ConfigReader;
   logger?: FastifyBaseLogger;
   intervalMs?: number;

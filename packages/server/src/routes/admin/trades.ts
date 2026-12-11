@@ -18,7 +18,7 @@ import { TradeError } from '../../providers/index.js';
 import { creditCash, debitCash } from '../../services/cash.js';
 import { holdsOwnReservation, reverseFill } from '../../services/order-reservation.js';
 import { statusAt } from '../../services/game-lifecycle.js';
-import { HoldingHistoryMismatchError, repriceBuyInHolding } from '../../services/holdings.js';
+import { HoldingHistoryMismatchError, repriceBuyInHolding, type HoldingsTx } from '../../services/holdings.js';
 import { AdminRefusal } from './refusal.js';
 import type { OrderAnnouncer } from '../../services/order-announcer.js';
 import type { TradeDirection } from '@markettrader/shared';
@@ -105,15 +105,22 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
       if (!isOpenOrderStatus(trade.status)) {
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
-      const refusal = await forceExecuteRefusal(trade);
+      const refusal = await forceExecuteRefusal(db, trade);
       if (refusal) return reply.status(409).send(refusal);
 
       const price = overridePrice ?? (await provider.getQuote(trade.symbol)).price;
 
       let result;
       try {
-        result = await fillOpenOrder(db, trade, price);
+        result = await db.transaction(async (tx) => {
+          // Again inside the fill's transaction: the quote above was a network
+          // round-trip, and the game may have ended or the entry been reversed.
+          const late = await forceExecuteRefusal(tx, trade);
+          if (late) throw new AdminRefusal(409, late);
+          return fillOpenOrder(tx, trade, price);
+        });
       } catch (err: unknown) {
+        if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
         const msg = err instanceof Error ? err.message : String(err);
         return reply.status(409).send({ error: 'execute_failed', message: msg });
       }
@@ -149,9 +156,12 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
      * of an unfilled bracket would sell shares the bracket never bought and
      * cancel its sibling, leaving the entry with no exits.
      */
-    async function forceExecuteRefusal(trade: typeof trades.$inferSelect): Promise<{ error: string; message: string } | null> {
+    async function forceExecuteRefusal(
+      reader: Db | HoldingsTx,
+      trade: typeof trades.$inferSelect,
+    ): Promise<{ error: string; message: string } | null> {
       const { games } = schema;
-      const [game] = await db
+      const [game] = await reader
         .select({ id: games.id, startDate: games.startDate, endDate: games.endDate, status: games.status })
         .from(gamePlayers)
         .innerJoin(games, eq(gamePlayers.gameId, games.id))
@@ -162,7 +172,7 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
         return { error: 'game_not_active', message: `Orders can only be filled in an active game; this game is ${status ?? 'gone'}.` };
       }
       if (!holdsOwnReservation(trade) && trade.parentTradeId != null) {
-        const [entry] = await db
+        const [entry] = await reader
           .select({ status: trades.status })
           .from(trades)
           .where(eq(trades.id, trade.parentTradeId))

@@ -24,9 +24,9 @@ type OwnOutcome = Extract<GameEvent['event'], 'trade_executed' | 'order_placed' 
  * event it amounts to, so a confirmed change refreshes the same caches whether
  * or not the socket is up to echo it.
  */
-function useApplyOwnOutcome(gameId: string): (outcome: OwnOutcome) => void {
+function useApplyOwnOutcome(): (gameId: string, outcome: OwnOutcome) => void {
   const qc = useQueryClient();
-  return (outcome) => {
+  return (gameId, outcome) => {
     const viewerUserId = useAuthStore.getState().user?.id;
     // The session ended while the request was in flight; nothing is "ours" to refresh.
     if (!viewerUserId) return;
@@ -122,10 +122,14 @@ async function placeTradeRaw(gameId: string, body: PlaceTradeRequest): Promise<P
 
 /** Places an order; a fill counts as `trade_executed`, a resting or queued order as `order_placed`. */
 export function usePlaceTrade(gameId: string) {
-  const applyOwnOutcome = useApplyOwnOutcome(gameId);
+  const applyOwnOutcome = useApplyOwnOutcome();
   return useMutation({
     mutationFn: (body: PlaceTradeRequest) => placeTradeRaw(gameId, body),
-    onSuccess: (res) => applyOwnOutcome(res.kind === 'executed' ? 'trade_executed' : 'order_placed'),
+    // A pending mutation takes each new render's options, onSuccess included,
+    // so the game is pinned when the request starts (see sentFor).
+    onMutate: () => gameId,
+    onSuccess: (res, _body, sentFor) =>
+      applyOwnOutcome(sentFor, res.kind === 'executed' ? 'trade_executed' : 'order_placed'),
   });
 }
 
@@ -140,12 +144,14 @@ export function useWorkingOrders(gameId: string) {
   });
 }
 
+/** Cancels a resting order; on success it counts as the viewer's own `order_cancelled`. */
 export function useCancelWorkingOrder(gameId: string) {
-  const applyOwnOutcome = useApplyOwnOutcome(gameId);
+  const applyOwnOutcome = useApplyOwnOutcome();
   return useMutation({
     mutationFn: (tradeId: string) =>
       apiFetch<void>(`/games/${gameId}/trades/${tradeId}`, { method: 'DELETE' }),
-    onSuccess: () => applyOwnOutcome('order_cancelled'),
+    onMutate: () => gameId,
+    onSuccess: (_res, _tradeId, sentFor) => applyOwnOutcome(sentFor, 'order_cancelled'),
   });
 }
 
@@ -160,11 +166,13 @@ export function usePendingTrades(gameId: string) {
   });
 }
 
+/** Cancels an order queued for the open; on success it counts as the viewer's own `order_cancelled`. */
 export function useCancelPendingTrade(gameId: string) {
-  const applyOwnOutcome = useApplyOwnOutcome(gameId);
+  const applyOwnOutcome = useApplyOwnOutcome();
   return useMutation({
     mutationFn: (pendingId: string) =>
       apiFetch<void>(`/games/${gameId}/trades/pending/${pendingId}`, { method: 'DELETE' }),
-    onSuccess: () => applyOwnOutcome('order_cancelled'),
+    onMutate: () => gameId,
+    onSuccess: (_res, _pendingId, sentFor) => applyOwnOutcome(sentFor, 'order_cancelled'),
   });
 }

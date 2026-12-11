@@ -244,6 +244,29 @@ describe('trade mutations refresh what their outcome changes', () => {
     }
   });
 
+  // The game page is reused across /games/:id, and a pending mutation takes the
+  // options of each new render — onSuccess included.
+  it('refreshes the game the request was sent for when the page moves on before it answers', async () => {
+    const request: { answer?: (res: Response) => void } = {};
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => (request.answer = resolve))));
+    const qc = seededClient();
+    for (const key of [gameKeys.detail('g2'), tradeKeys.portfolio('g2')]) qc.setQueryData(key, { seeded: true });
+    const { result, rerender } = renderHook(({ gameId }) => useCancelWorkingOrder(gameId), {
+      wrapper: wrapperFor(qc),
+      initialProps: { gameId: GAME },
+    });
+
+    const cancelled = result.current.mutateAsync('id-1');
+    await waitFor(() => expect(request.answer).toBeDefined());
+    rerender({ gameId: 'g2' });
+    request.answer?.(new Response(null, { status: 204 }));
+    await cancelled;
+
+    expect(stale(qc)).toEqual(['games/detail/g1', 'portfolio/g1', 'trades/g1/pending', 'trades/g1/working']);
+    expect(qc.getQueryState(gameKeys.detail('g2'))?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(tradeKeys.portfolio('g2'))?.isInvalidated).toBe(false);
+  });
+
   it('is unchanged by the socket echoing the same outcome afterwards', async () => {
     respond(201, filled);
     const qc = seededClient();

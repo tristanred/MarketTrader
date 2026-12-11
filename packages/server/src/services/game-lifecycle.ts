@@ -89,11 +89,9 @@ export type ResetResult =
   | { kind: 'reset' };
 
 /**
- * The status a game should have at `now`, without writing it. Once a game is
- * stored as `'ended'` it stays ended regardless of dates. Code outside the
- * server process (which has no bus subscribers) uses this rather than
- * {@link GameLifecycle.recomputeStatus}, leaving the transition to the server.
- * Throws when a date cannot be read.
+ * The status a game should have at `now`, without writing it; `'ended'` is final.
+ * Code without the server's bus uses this rather than {@link GameLifecycle.recomputeStatus},
+ * leaving the transition to the server. Throws when a date cannot be read.
  */
 export function statusAt(game: GameRecord, now: string): GameStatus {
   if (game.status === 'ended') return 'ended';
@@ -327,11 +325,10 @@ export class GameLifecycle {
   }
 
   /**
-   * Admin: deletes every trade, holding and order of the game's players and
-   * restores each player's cash to the starting balance, audited in the same
-   * transaction. Refuses with `has_dependents` when trades exist unless `force`.
-   * Status, snapshots, stats and achievements are left as they are, so an ended
-   * game stays ended and its finale is neither undone nor run again.
+   * Admin: deletes the players' trades, holdings and orders and restores their
+   * starting cash, audited in the same transaction; `has_dependents` when trades
+   * exist unless `force`. Status, snapshots, stats and achievements are kept, so
+   * an ended game stays ended and its finale is neither undone nor re-run.
    */
   async reset(adminId: string, gameId: string, force: boolean): Promise<ResetResult> {
     const { db } = this;

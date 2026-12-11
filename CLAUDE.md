@@ -410,8 +410,9 @@ pnpm --filter server db:studio     # open Drizzle Studio
   run twice or never.
 - **The finale is delivered at most once.** It runs after the write commits, so a crash between
   the two loses it. At-least-once would need a persisted "finale done" marker; there is none.
-- **The pending-orders tick sweeps statuses first** (`sweepStatuses`), so a game ends on time —
-  and stops filling orders — whether or not anyone requests it.
+- **The pending-orders tick sweeps statuses first** (`sweepStatuses`), so a game ends within one
+  tick of its end date whether or not anyone requests it. The fill paths still trust the stored
+  status, so an order can fill in that same tick (the open `fill-ignores-end-date` warnings).
 - **`ended` is final.** Admin force-status runs the same transition (a forced end gets its
   finale), refuses to leave `ended` (409 `game_ended`), and refuses a `pending`/`active` the dates
   would undo (409 `status_contradicts_dates`). Reset leaves the status alone.

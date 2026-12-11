@@ -46,11 +46,12 @@ async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise<boolea
 
 /*
  * What an open order holds — cash for a buy, shares for a sell — moves through
- * the three operations below, never through `services/cash.ts` or
- * `services/holdings.ts` directly. Each runs inside the caller's transaction
- * and must come *before* the statement that inserts the order or flips its
- * status, so every order path takes its row locks in one order: the player's
- * cash row, then the holding, then the `trades` row (ADR-020).
+ * reserveForOrder, releaseOrderHold and settleFill, never through
+ * `services/cash.ts` or `services/holdings.ts` directly; reverseFill undoes an
+ * executed fill the same way. Each runs inside the caller's transaction and
+ * must come *before* the statement that inserts the order or flips its status,
+ * so every order path takes its row locks in one order: the player's cash row,
+ * then the holding, then the `trades` row (ADR-020).
  */
 
 /** The `trades` values of an order about to be placed, as far as its reservation is concerned. */

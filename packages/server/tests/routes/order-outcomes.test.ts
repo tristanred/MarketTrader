@@ -36,7 +36,7 @@ describe('order outcomes — what each transition announces', () => {
 
   const broadcast = vi.spyOn(GameClientRegistry.prototype, 'broadcast');
   const emit = vi.spyOn(EventBus.prototype, 'emit');
-  let settled: ReturnType<typeof vi.spyOn>;
+  let settled: { mock: { calls: unknown[][] }; mockClear: () => void };
 
   beforeAll(async () => {
     // A real provider before the first instrument is built, so the settlement
@@ -110,7 +110,7 @@ describe('order outcomes — what each transition announces', () => {
       .map((e) => e.type);
   }
   function settledOutcomes(): string[] {
-    return settled.mock.calls.map((c) => String((c[1] as { outcome: string }).outcome));
+    return settled.mock.calls.map((c: unknown[]) => String((c[1] as { outcome: string }).outcome));
   }
   /** Gives fire-and-forget work time to land before asserting it did not happen. */
   const quiet = () => new Promise((r) => setTimeout(r, 50));

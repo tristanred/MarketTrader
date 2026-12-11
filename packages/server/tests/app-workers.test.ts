@@ -25,6 +25,8 @@ describe('buildApp background work', () => {
     const app = await appWith(false);
     try {
       expect(app.backgroundWork.running()).toEqual([
+        'ws-revalidation',
+        'global-ws-revalidation',
         'indices-broadcaster',
         'ws-heartbeat',
         'price-poller',
@@ -51,10 +53,12 @@ describe('buildApp background work', () => {
     }
   });
 
-  it('starts nothing under disablePoller', async () => {
+  // The sweeps are access controls, and the suites that test revocation build
+  // their apps with disablePoller.
+  it('starts only the two WebSocket revalidation sweeps under disablePoller', async () => {
     const app = await appWith(true);
     try {
-      expect(app.backgroundWork.running()).toEqual([]);
+      expect(app.backgroundWork.running()).toEqual(['ws-revalidation', 'global-ws-revalidation']);
     } finally {
       await app.close();
     }

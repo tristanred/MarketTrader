@@ -20,6 +20,7 @@ import { EventBus } from '../../src/events/bus.js';
 import { SystemSettingsService } from '../../src/services/system-settings.js';
 import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
 import { wsLimitsFor } from '../helpers/ws-limits.js';
+import { decorateBackgroundWork } from '../helpers/background-work.js';
 
 /**
  * F8 — a live socket's authorization was decided once at upgrade and never
@@ -88,6 +89,7 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
     await registerWebsocket(wsApp);
     await registerJwt(wsApp, db);
     await registerSwagger(wsApp, { exposeDocs: false });
+    decorateBackgroundWork(wsApp);
     registry = new GameClientRegistry();
     const globalRegistry = new GlobalClientRegistry();
     const engine = new AchievementEngine(
@@ -219,6 +221,7 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
     await registerWebsocket(local);
     await registerJwt(local, db);
     await registerSwagger(local, { exposeDocs: false });
+    decorateBackgroundWork(local);
 
     // Counted on the registry, not on the database: closing the app empties
     // the registry, so a leaked sweep short-circuits before it ever queries

@@ -11,6 +11,7 @@ import { loadPlayerPortfolio } from '../../services/portfolio.js';
 import { addShares, removeAvailableShares, SharesReservedError, wipeHoldings } from '../../services/holdings.js';
 import { TradeError } from '../../providers/index.js';
 import { AdminRefusal } from './refusal.js';
+import { errorResponseSchema, playerPortfolioSchema } from '../_common-schemas.js';
 
 const playerParams = z.object({ playerId: z.string() });
 
@@ -47,8 +48,11 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
       schema: {
         tags: ['Admin'],
         summary: 'Read a player\'s enriched portfolio (cash + holdings + live quotes).',
+        description:
+          'Same body as GET /games/:id/portfolio. A holding whose priceStatus is "unavailable" is carried at cost.',
         security: [{ bearerAuth: [] }],
         params: playerParams,
+        response: { 200: playerPortfolioSchema, 404: errorResponseSchema },
       },
     }, async (request, reply) => {
       const { playerId } = request.params;

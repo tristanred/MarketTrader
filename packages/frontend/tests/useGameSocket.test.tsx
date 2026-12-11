@@ -420,6 +420,32 @@ describe('useGameSocket', () => {
       expect(qc.getQueryState(tradeKeys.working('game-1'))?.isInvalidated).toBe(true);
     });
 
+    // Handlers are read from the latest render. Between a render for another
+    // game and the commit that replaces the socket, the old socket is still
+    // open; a frame it delivers then belongs to the old game.
+    it('drops a frame from the previous game’s socket that lands before the switch commits', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(gameKeys.detail('game-1'), gameDetail);
+      qc.setQueryData(gameKeys.detail('game-2'), { ...gameDetail, id: 'game-2' });
+      const standings = [
+        { playerId: 'u2', gamePlayerId: 'gp2', username: 'bob', cashBalance: 1, totalValue: 1, rank: 1 },
+      ];
+      let oldSocket: FakeWebSocket | null = null;
+      function Switching({ gameId }: { gameId: string }) {
+        useGameSocket(gameId, ['AAPL'], null);
+        // Rendered, not yet committed: the socket for game-1 is still open.
+        if (gameId === 'game-2') oldSocket?.receive({ event: 'leaderboard_update', data: standings });
+        return null;
+      }
+      const view = render(withQueryClient(<Switching gameId="game-1" />, qc));
+      await tick(1);
+      oldSocket = FakeWebSocket.latest();
+
+      view.rerender(withQueryClient(<Switching gameId="game-2" />, qc));
+
+      expect(qc.getQueryData<GameWithLeaderboard>(gameKeys.detail('game-2'))?.leaderboard).toEqual([]);
+    });
+
     it('drops a malformed frame without throwing or reporting it', async () => {
       const { ws } = await mountOpen(['AAPL']);
       expect(() => ws.receiveRaw('not-json')).not.toThrow();

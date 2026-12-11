@@ -96,7 +96,13 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
     if (socket.send(JSON.stringify(msg))) lastSentKeyRef.current = key;
   };
 
-  const handleMessage = (data: string) => {
+  const path = gameId ? `/api/games/${gameId}/live` : null;
+
+  const handleMessage = (data: string, socketPath: string) => {
+    // This handler is the latest render's. Until the commit that replaces the
+    // socket, the previous game's socket is still open, and its frames are
+    // not this game's.
+    if (socketPath !== path) return;
     // Only the parse is caught here: a handler's own throw is left to
     // openLiveSocket, which reports it once and keeps the socket open.
     let parsed: WsServerEvent;
@@ -135,7 +141,7 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
     applyGameEvent(qcRef.current, scope, parsed);
   };
 
-  const socketRef = useLiveSocket('game', gameId ? `/api/games/${gameId}/live` : null, {
+  const socketRef = useLiveSocket('game', path, {
     onMessage: handleMessage,
     onOpen: () => {
       lastSentKeyRef.current = null;

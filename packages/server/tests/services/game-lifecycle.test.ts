@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
+import type { FastifyBaseLogger } from 'fastify';
 import { createTestDb } from '../helpers/app.js';
 import { schema } from '../../src/db/index.js';
 import type { Db } from '../../src/db/index.js';
@@ -163,6 +164,31 @@ describe('GameLifecycle status transitions', () => {
     await lifecycle.sweepStatuses(NOW);
     expect(await storedStatus(g.id)).toBe('ended');
     expect(ofType(events, 'game.ended', g.id)).toHaveLength(2);
+  });
+
+  it('a game whose transition throws is logged and does not stop the sweep', async () => {
+    const bus = new EventBus();
+    const ended: string[] = [];
+    bus.on('game.ended', (e) => {
+      ended.push(e.gameId);
+    });
+    const error = vi.fn();
+    const logger = { error } as unknown as FastifyBaseLogger;
+    const lifecycle = new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment(), logger });
+    const broken = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    const healthy = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    const real = lifecycle.recomputeStatus.bind(lifecycle);
+    vi.spyOn(lifecycle, 'recomputeStatus').mockImplementation(async (game, now) => {
+      if (game.id === broken.id) throw new Error('boom');
+      return real(game, now);
+    });
+
+    await lifecycle.sweepStatuses(NOW);
+
+    expect(await storedStatus(healthy.id)).toBe('ended');
+    expect(ended).toContain(healthy.id);
+    expect(await storedStatus(broken.id)).toBe('active');
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ gameId: broken.id }), expect.any(String));
   });
 
   it('a sweep racing a request runs the end once', async () => {

@@ -3,7 +3,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useStockDetails, useStockSearch } from '@/api/stocks';
 import { useMarketStatus } from '@/api/market-status';
-import { useLiveStore } from '@/stores/liveStore';
+import { usePositionView } from '@/hooks/usePositionView';
+import { findHolding } from '@/lib/positionView';
 import { usePortfolio } from '@/api/trades';
 import { AnalyzeButton } from '@/components/analysis/AnalyzeButton';
 import { AnalysisPanel } from '@/components/analysis/AnalysisPanel';
@@ -48,7 +49,6 @@ export function QuoteInfo({
 
   const details = useStockDetails(symbol);
   const search = useStockSearch(debouncedQuery);
-  const livePrice = useLiveStore((s) => s.pricesBySymbol[symbol]?.price);
   const marketStatus = useMarketStatus();
   const portfolio = usePortfolio(gameId ?? '');
   const analysis = useStockAnalysis(symbol);
@@ -62,7 +62,10 @@ export function QuoteInfo({
   };
 
   const data = details.data;
-  const displayPrice = livePrice ?? data?.price;
+  // Outside a game there is no position, whatever the portfolio query holds.
+  const gamePortfolio = gameId ? portfolio.data : undefined;
+  const { price } = usePositionView(symbol, { portfolio: gamePortfolio, details: data?.price });
+  const displayPrice = price?.value;
   const change = data?.change ?? 0;
   const changePercent = data?.changePercent ?? 0;
   const priceUp = change >= 0;
@@ -78,10 +81,7 @@ export function QuoteInfo({
     });
   }, [data?.fetchedAt]);
 
-  const holding = useMemo(() => {
-    if (!gameId || !portfolio.data) return undefined;
-    return portfolio.data.holdings.find((h) => h.symbol === symbol);
-  }, [gameId, portfolio.data, symbol]);
+  const holding = findHolding(gamePortfolio, symbol);
 
   const handlePick = (next: string) => {
     setSearchQuery('');

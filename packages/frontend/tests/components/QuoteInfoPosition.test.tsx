@@ -70,17 +70,25 @@ describe('QuoteInfo prices', () => {
     useLiveStore.setState({ pricesBySymbol: {} });
   });
 
-  // Live 101, REST details 103, portfolio row 104.
-  it.each([
-    { live: true, details: true, shown: '$101.00' },
-    { live: false, details: true, shown: '$103.00' },
-    { live: false, details: false, shown: '—' },
-  ])('hero: live=$live details=$details → $shown', ({ live, details, shown }) => {
-    if (live) useLiveStore.setState({ pricesBySymbol: { [SYMBOL]: liveTick(101) } });
-    if (details) sources.details = { symbol: SYMBOL, price: 103, fetchedAt: FETCHED_AT };
+  // The hero's wiring into the position view (whose own suite carries the
+  // precedence rule). Live 101, REST details 103, portfolio row 104.
+  it('prices the hero at the live tick over details', () => {
+    useLiveStore.setState({ pricesBySymbol: { [SYMBOL]: liveTick(101) } });
+    sources.details = { symbol: SYMBOL, price: 103, fetchedAt: FETCHED_AT };
+    render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
+    expect(heroPrice()).toBe('$101.00');
+  });
+
+  it("falls back to the holding's server price before details load", () => {
     sources.portfolio = HELD;
     render(<QuoteInfo symbol={SYMBOL} variant="compact" gameId="g1" />);
-    expect(heroPrice()).toBe(shown);
+    expect(heroPrice()).toBe('$104.00');
+  });
+
+  it('shows no price outside a game before details load', () => {
+    sources.portfolio = HELD;
+    render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
+    expect(heroPrice()).toBe('—');
   });
 
   it("takes the day's change from details even while a live tick prices the hero", () => {

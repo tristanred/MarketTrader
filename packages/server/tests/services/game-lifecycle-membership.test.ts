@@ -249,25 +249,105 @@ describe('GameLifecycle membership', () => {
   });
 
   describe('forceStatus (admin)', () => {
-    it('writes the status and audits it, with no transition effects', async () => {
+    const ENDED_PAST = { startDate: '2026-01-01T00:00:00.000Z', endDate: '2026-02-01T00:00:00.000Z' };
+
+    async function stored(gameId: string) {
+      const [row] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+      return row?.status;
+    }
+
+    async function statusAudits(gameId: string) {
+      return db
+        .select()
+        .from(schema.adminAuditLog)
+        .where(and(eq(schema.adminAuditLog.targetId, gameId), eq(schema.adminAuditLog.action, 'game.set_status')));
+    }
+
+    const endedEvents = (events: DomainEvent[], gameId: string) =>
+      events.filter((e) => e.type === 'game.ended' && e.gameId === gameId);
+
+    it('forcing ended runs the finale once and audits it', async () => {
+      const { lc, events } = lifecycle();
+      const game = await created(lc, await user(), RUNNING);
+      expect(await lc.forceStatus(await user(), game.id, 'ended')).toEqual({ kind: 'changed', status: 'ended' });
+      expect(await stored(game.id)).toBe('ended');
+      expect(endedEvents(events, game.id)).toHaveLength(1);
+      const snapshots = await db.select().from(schema.portfolioSnapshots).where(eq(schema.portfolioSnapshots.gameId, game.id));
+      expect(snapshots).toHaveLength(1);
+      expect(await statusAudits(game.id)).toHaveLength(1);
+    });
+
+    it('a forced end is not undone or repeated by later observations', async () => {
+      const { lc, events } = lifecycle();
+      const game = await created(lc, await user(), RUNNING);
+      await lc.forceStatus(await user(), game.id, 'ended');
+      await lc.sweepStatuses();
+      const [row] = await db.select().from(schema.games).where(eq(schema.games.id, game.id));
+      expect(await lc.recomputeStatus(row!)).toBe('ended');
+      expect(endedEvents(events, game.id)).toHaveLength(1);
+    });
+
+    it('forcing ended on an ended game changes nothing and runs nothing', async () => {
       const { lc, events } = lifecycle();
       const admin = await user();
       const game = await created(lc, await user(), RUNNING);
-      const before = events.length;
-      expect(await lc.forceStatus(admin, game.id, 'ended')).toBe(true);
-      const [row] = await db.select().from(schema.games).where(eq(schema.games.id, game.id));
-      expect(row?.status).toBe('ended');
-      expect(events.length).toBe(before);
-      const audit = await db
-        .select()
-        .from(schema.adminAuditLog)
-        .where(and(eq(schema.adminAuditLog.targetId, game.id), eq(schema.adminAuditLog.action, 'game.set_status')));
-      expect(audit).toHaveLength(1);
+      await lc.forceStatus(admin, game.id, 'ended');
+      expect(await lc.forceStatus(admin, game.id, 'ended')).toEqual({ kind: 'unchanged', status: 'ended' });
+      expect(endedEvents(events, game.id)).toHaveLength(1);
+      expect(await statusAudits(game.id)).toHaveLength(1);
     });
 
-    it('returns false for an unknown game', async () => {
+    it.each(['active', 'pending'] as const)('refuses to move an ended game back to %s', async (target) => {
+      const { lc, events } = lifecycle();
+      const game = await created(lc, await user(), RUNNING);
+      await lc.forceStatus(await user(), game.id, 'ended');
+      expect(await lc.forceStatus(await user(), game.id, target)).toEqual({ kind: 'ended_is_final' });
+      expect(await stored(game.id)).toBe('ended');
+      await lc.sweepStatuses();
+      expect(endedEvents(events, game.id)).toHaveLength(1);
+      expect(await statusAudits(game.id)).toHaveLength(1);
+    });
+
+    it('refuses a status the dates would undo at the next observation', async () => {
       const { lc } = lifecycle();
-      expect(await lc.forceStatus(await user(), 'no-such-game', 'ended')).toBe(false);
+      const running = await created(lc, await user(), RUNNING);
+      const upcoming = await created(lc, await user(), UPCOMING);
+      expect(await lc.forceStatus(await user(), running.id, 'pending')).toEqual({ kind: 'dates_disagree', datesSay: 'active' });
+      expect(await lc.forceStatus(await user(), upcoming.id, 'active')).toEqual({ kind: 'dates_disagree', datesSay: 'pending' });
+      expect(await stored(running.id)).toBe('active');
+      expect(await stored(upcoming.id)).toBe('pending');
+      expect(await statusAudits(running.id)).toHaveLength(0);
+    });
+
+    it('refuses active on a game whose end date has passed, which the dates say is over', async () => {
+      const { lc, events } = lifecycle();
+      const game = await created(lc, await user(), RUNNING);
+      await db.update(schema.games).set(ENDED_PAST).where(eq(schema.games.id, game.id));
+      expect(await lc.forceStatus(await user(), game.id, 'active')).toEqual({ kind: 'dates_disagree', datesSay: 'ended' });
+      expect(endedEvents(events, game.id)).toHaveLength(0);
+    });
+
+    it('a status the dates agree with is accepted, catching the stored status up with its effects', async () => {
+      const { lc, events } = lifecycle();
+      const game = await created(lc, await user(), UPCOMING);
+      await db.update(schema.games).set(RUNNING).where(eq(schema.games.id, game.id));
+      expect(await lc.forceStatus(await user(), game.id, 'active')).toEqual({ kind: 'changed', status: 'active' });
+      expect(events.filter((e) => e.type === 'game.started' && e.gameId === game.id)).toHaveLength(1);
+      expect(await lc.forceStatus(await user(), game.id, 'active')).toEqual({ kind: 'unchanged', status: 'active' });
+    });
+
+    it('a forced end racing a natural end runs the finale once', async () => {
+      const { lc, events } = lifecycle();
+      const game = await created(lc, await user(), RUNNING);
+      await db.update(schema.games).set(ENDED_PAST).where(eq(schema.games.id, game.id));
+      await Promise.all([lc.forceStatus(await user(), game.id, 'ended'), lc.sweepStatuses(), lc.recomputeStatus(game)]);
+      expect(await stored(game.id)).toBe('ended');
+      expect(endedEvents(events, game.id)).toHaveLength(1);
+    });
+
+    it('returns not_found for an unknown game', async () => {
+      const { lc } = lifecycle();
+      expect(await lc.forceStatus(await user(), 'no-such-game', 'ended')).toEqual({ kind: 'not_found' });
     });
   });
 
@@ -306,6 +386,23 @@ describe('GameLifecycle membership', () => {
         .from(schema.adminAuditLog)
         .where(and(eq(schema.adminAuditLog.targetId, game.id), eq(schema.adminAuditLog.action, 'game.reset')));
       expect(audit).toHaveLength(1);
+    });
+
+    // Pinned: reset is not a way out of `ended`. It wipes trading but leaves
+    // the status and every row the finale wrote, so nothing can run it twice.
+    it('on an ended game, keeps it ended and leaves the finale as it was', async () => {
+      const { lc, events } = lifecycle();
+      const { game } = await withTrade(lc);
+      await lc.forceStatus(await user(), game.id, 'ended');
+      const snapshotsBefore = await db.select().from(schema.portfolioSnapshots).where(eq(schema.portfolioSnapshots.gameId, game.id));
+      expect(await lc.reset(await user(), game.id, true)).toEqual({ kind: 'reset' });
+      expect(await lc.recomputeStatus({ ...game, status: 'ended' })).toBe('ended');
+      await lc.sweepStatuses();
+      const [row] = await db.select().from(schema.games).where(eq(schema.games.id, game.id));
+      expect(row?.status).toBe('ended');
+      const snapshotsAfter = await db.select().from(schema.portfolioSnapshots).where(eq(schema.portfolioSnapshots.gameId, game.id));
+      expect(snapshotsAfter).toHaveLength(snapshotsBefore.length);
+      expect(events.filter((e) => e.type === 'game.ended' && e.gameId === game.id)).toHaveLength(1);
     });
 
     it('returns not_found for an unknown game', async () => {

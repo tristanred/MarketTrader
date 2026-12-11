@@ -70,6 +70,18 @@ export type AddPlayerResult =
   | { kind: 'already_enrolled' }
   | { kind: 'added'; playerId: string };
 
+/**
+ * Outcome of {@link GameLifecycle.forceStatus}. `ended_is_final`: the game has
+ * ended, and nothing leaves `ended`. `dates_disagree`: the dates give the game
+ * `datesSay`, which the next observation would move a forced status back to.
+ */
+export type ForceStatusResult =
+  | { kind: 'not_found' }
+  | { kind: 'ended_is_final' }
+  | { kind: 'dates_disagree'; datesSay: GameStatus }
+  | { kind: 'unchanged'; status: GameStatus }
+  | { kind: 'changed'; status: GameStatus };
+
 /** Outcome of {@link GameLifecycle.reset}. `has_dependents`: trades exist and `force` was not set. */
 export type ResetResult =
   | { kind: 'not_found' }
@@ -107,9 +119,10 @@ function instantOf(value: string, field: string, gameId: string): number {
 const MAX_TRANSITION_ATTEMPTS = 3;
 
 /**
- * Owns a game's lifecycle. A status transition is a guarded write — exactly one
- * observer wins it — and the winner runs the transition's effects
- * (`game.started`; or the final snapshot, stats flush and `game.ended`).
+ * Owns a game's lifecycle, and is the only writer of `games.status`. A status
+ * transition is a guarded write — exactly one caller wins it — and the winner
+ * runs the transition's effects (`game.started`, or the finale in `finish`).
+ * `ended` is final.
  */
 export class GameLifecycle {
   private readonly db: Db;
@@ -285,35 +298,40 @@ export class GameLifecycle {
   }
 
   /**
-   * Admin: overwrites the stored status, audited in the same transaction. Runs
-   * no transition effects, and a forced `ended` is permanent — so forcing a game
-   * to end means its finale never runs (current behaviour, see the tests).
-   * Returns false when the game does not exist.
+   * Admin: moves a game to `target` through the same guarded transition, and
+   * the same effects, as the clock does; audited in the write's transaction.
+   * `ended` is final, so leaving it is refused; `pending` / `active` are refused
+   * unless the dates agree, since the next observation would move them back.
    */
-  async forceStatus(adminId: string, gameId: string, status: GameStatus): Promise<boolean> {
-    const { db } = this;
-    const [existing] = await db.select().from(schema.games).where(eq(schema.games.id, gameId)).limit(1);
-    if (!existing) return false;
-
-    await db.transaction(async (tx) => {
-      await tx.update(schema.games).set({ status }).where(eq(schema.games.id, gameId));
-      await recordAdminAction(tx, {
-        adminUserId: adminId,
-        action: 'game.set_status',
-        targetType: 'game',
-        targetId: gameId,
-        before: { status: existing.status },
-        after: { status },
-      });
-    });
-    return true;
+  async forceStatus(
+    adminId: string,
+    gameId: string,
+    target: GameStatus,
+    now = new Date().toISOString(),
+  ): Promise<ForceStatusResult> {
+    let seen = await this.readRecord(gameId);
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      if (!seen) return { kind: 'not_found' };
+      if (seen.status === 'ended') {
+        return target === 'ended' ? { kind: 'unchanged', status: 'ended' } : { kind: 'ended_is_final' };
+      }
+      if (target !== 'ended') {
+        const datesSay = statusAt(seen, now);
+        if (datesSay !== target) return { kind: 'dates_disagree', datesSay };
+      }
+      if (seen.status === target) return { kind: 'unchanged', status: target };
+      if (await this.transition(seen, target, now, adminId)) return { kind: 'changed', status: target };
+      seen = await this.readRecord(gameId);
+    }
+    throw new Error(`game ${gameId}: status kept changing under ${MAX_TRANSITION_ATTEMPTS} attempts to force it`);
   }
 
   /**
    * Admin: deletes every trade, holding and order of the game's players and
    * restores each player's cash to the starting balance, audited in the same
    * transaction. Refuses with `has_dependents` when trades exist unless `force`.
-   * Status, snapshots, stats and achievements are left as they are.
+   * Status, snapshots, stats and achievements are left as they are, so an ended
+   * game stays ended and its finale is neither undone nor run again.
    */
   async reset(adminId: string, gameId: string, force: boolean): Promise<ResetResult> {
     const { db } = this;
@@ -360,29 +378,12 @@ export class GameLifecycle {
    * @param now - ISO 8601 "current time"; overridable in tests.
    */
   async recomputeStatus(game: GameRecord, now = new Date().toISOString()): Promise<GameStatus> {
-    let seen = game;
+    let seen: GameRecord | undefined = game;
     for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
       const next = statusAt(seen, now);
       if (next === seen.status) return next;
-      const won = await this.db
-        .update(schema.games)
-        .set({ status: next })
-        .where(and(eq(schema.games.id, seen.id), eq(schema.games.status, seen.status)))
-        .returning({ id: schema.games.id });
-      if (won.length > 0) {
-        await this.runTransitionEffects(seen.id, next, now);
-        return next;
-      }
-      const [fresh] = await this.db
-        .select({
-          id: schema.games.id,
-          startDate: schema.games.startDate,
-          endDate: schema.games.endDate,
-          status: schema.games.status,
-        })
-        .from(schema.games)
-        .where(eq(schema.games.id, seen.id))
-        .limit(1);
+      if (await this.transition(seen, next, now)) return next;
+      const fresh = await this.readRecord(seen.id);
       // Deleted between the caller's read and now: nothing left to transition.
       if (!fresh) return next;
       seen = fresh;
@@ -437,6 +438,48 @@ export class GameLifecycle {
     return result;
   }
 
+  private async readRecord(gameId: string): Promise<GameRecord | undefined> {
+    const { games } = schema;
+    const [row] = await this.db
+      .select({ id: games.id, startDate: games.startDate, endDate: games.endDate, status: games.status })
+      .from(games)
+      .where(eq(games.id, gameId))
+      .limit(1);
+    return row;
+  }
+
+  /**
+   * The guarded write: `seen.status → next` only if the row still holds
+   * `seen.status`, so of any number of concurrent callers exactly one wins.
+   * Only the winner runs the effects, after the write (and, when `auditedBy`
+   * is given, its audit row) has committed. Returns whether this call won.
+   */
+  private async transition(seen: GameRecord, next: GameStatus, now: string, auditedBy?: string): Promise<boolean> {
+    const { games } = schema;
+    const guard = and(eq(games.id, seen.id), eq(games.status, seen.status));
+    let won: boolean;
+    if (auditedBy === undefined) {
+      const rows = await this.db.update(games).set({ status: next }).where(guard).returning({ id: games.id });
+      won = rows.length > 0;
+    } else {
+      won = await this.db.transaction(async (tx) => {
+        const rows = await tx.update(games).set({ status: next }).where(guard).returning({ id: games.id });
+        if (rows.length === 0) return false;
+        await recordAdminAction(tx, {
+          adminUserId: auditedBy,
+          action: 'game.set_status',
+          targetType: 'game',
+          targetId: seen.id,
+          before: { status: seen.status },
+          after: { status: next },
+        });
+        return true;
+      });
+    }
+    if (won) await this.runTransitionEffects(seen.id, next, now);
+    return won;
+  }
+
   private async runTransitionEffects(gameId: string, to: GameStatus, now: string): Promise<void> {
     if (to === 'active') {
       void this.bus.emit({ type: 'game.started', gameId, startedAt: now });
@@ -445,6 +488,12 @@ export class GameLifecycle {
     }
   }
 
+  /**
+   * The end of a game: the one place that runs when a game has just ended and
+   * this call won the guarded write. It runs after that write has committed,
+   * outside any transaction, in this order: final snapshot, final ranking,
+   * day-counter flush, `game.ended`. At most once: a crash before it loses it.
+   */
   private async finish(gameId: string, now: string): Promise<void> {
     const { db, bus } = this;
     // Best-effort: a failure here must not undo the status, which has already

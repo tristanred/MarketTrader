@@ -105,7 +105,7 @@ describe('end of game, observed first by any route', () => {
   });
   afterAll(() => app.close());
 
-  it('GET /games/:id (control: this observer passes the bus today)', async () => {
+  it('GET /games/:id', async () => {
     const { gameId, alice } = await gameThatHasJustEnded();
     ok(await app.inject({ method: 'GET', url: `/games/${gameId}`, headers: { Authorization: `Bearer ${alice.token}` } }));
     expect(await storedStatus(gameId)).toBe('ended');
@@ -161,9 +161,9 @@ describe('end of game, observed first by any route', () => {
     await expectFinaleRanOnce(gameId);
   });
 
-  // ── Pinned current behaviour: product questions, not settled design ────────
+  // ── Admin force-status: `ended` is final, and reaching it runs the finale once ──
 
-  it('admin force-end runs no end-of-game effects, and no later observer can', async () => {
+  it('admin force-end runs the finale once, and no later observer repeats it', async () => {
     const { gameId, alice } = await gameThatHasJustEnded();
     await db.update(schema.games).set({ endDate: '2099-01-01T00:00:00.000Z' }).where(eq(schema.games.id, gameId));
     ok(await app.inject({
@@ -172,28 +172,41 @@ describe('end of game, observed first by any route', () => {
       headers: { Authorization: `Bearer ${adminToken}` },
       payload: { status: 'ended' },
     }));
+    expect(await storedStatus(gameId)).toBe('ended');
     await db.update(schema.games).set({ endDate: '2026-02-01T00:00:00.000Z' }).where(eq(schema.games.id, gameId));
     ok(await app.inject({ method: 'GET', url: `/games/${gameId}`, headers: { Authorization: `Bearer ${alice.token}` } }));
-    await new Promise((r) => setTimeout(r, 200));
-    expect(await finalSnapshotRows(gameId)).toHaveLength(0);
-    expect(await championUnlocks(gameId)).toHaveLength(0);
+    await expectFinaleRanOnce(gameId);
   });
 
-  it('admin forcing an ended game back to active makes the next observer end it again, finale and all', async () => {
+  it('admin forcing an ended game back to active is refused with 409, and the finale stays single', async () => {
     const { gameId, alice } = await gameThatHasJustEnded();
     ok(await app.inject({ method: 'GET', url: `/games/${gameId}`, headers: { Authorization: `Bearer ${alice.token}` } }));
     await expectFinaleRanOnce(gameId);
-    ok(await app.inject({
+    const res = await app.inject({
       method: 'POST',
       url: `/admin/games/${gameId}/status`,
       headers: { Authorization: `Bearer ${adminToken}` },
       payload: { status: 'active' },
-    }));
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'game_ended', message: expect.any(String) });
     ok(await app.inject({ method: 'GET', url: `/games/${gameId}`, headers: { Authorization: `Bearer ${alice.token}` } }));
     expect(await storedStatus(gameId)).toBe('ended');
-    await vi.waitFor(async () => {
-      expect(await finalSnapshotRows(gameId)).toHaveLength(4);
-    }, { timeout: 2_000 });
+    expect(await finalSnapshotRows(gameId)).toHaveLength(2);
+  });
+
+  it('admin forcing a status the dates contradict is refused with 409', async () => {
+    const { gameId } = await gameThatHasJustEnded();
+    await db.update(schema.games).set({ endDate: '2099-01-01T00:00:00.000Z' }).where(eq(schema.games.id, gameId));
+    const res = await app.inject({
+      method: 'POST',
+      url: `/admin/games/${gameId}/status`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      payload: { status: 'pending' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'status_contradicts_dates', datesSay: 'active', message: expect.any(String) });
+    expect(await storedStatus(gameId)).toBe('active');
   });
 
   it('POST /games refuses dates wholly in the past, so no game ends during creation', async () => {

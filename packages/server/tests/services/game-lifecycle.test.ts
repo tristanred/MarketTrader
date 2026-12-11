@@ -154,18 +154,6 @@ describe('GameLifecycle status transitions', () => {
     expect(await lifecycle.sweepStatuses(NOW)).toBe(0);
   });
 
-  // Pinned, a product question: forceStatus can move an ended game back, and
-  // the next tick then ends it again — a second finale, with no request needed.
-  it('a game forced back to active after its end is ended again by the next sweep', async () => {
-    const { lifecycle, events } = lifecycleWithLog();
-    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
-    await lifecycle.recomputeStatus(g, NOW);
-    expect(await lifecycle.forceStatus(userId, g.id, 'active')).toBe(true);
-    await lifecycle.sweepStatuses(NOW);
-    expect(await storedStatus(g.id)).toBe('ended');
-    expect(ofType(events, 'game.ended', g.id)).toHaveLength(2);
-  });
-
   it('a game whose transition throws is logged and does not stop the sweep', async () => {
     const bus = new EventBus();
     const ended: string[] = [];

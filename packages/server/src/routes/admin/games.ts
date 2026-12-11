@@ -46,7 +46,7 @@ const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(fals
  *   GET    /admin/games/:id
  *   PATCH  /admin/games/:id                — edit settings
  *   PATCH  /admin/games/:id/owner          — transfer ownership (auto-enrol new owner)
- *   POST   /admin/games/:id/status         — force-override status
+ *   POST   /admin/games/:id/status         — force an end (ended is final)
  *   POST   /admin/games/:id/reset          — wipe trades + restore cash
  *   DELETE /admin/games/:id                — cascade-delete
  *   POST   /admin/games/:id/players        — enrol a user
@@ -207,14 +207,29 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
 
     app.post('/admin/games/:id/status', {
       onRequest: rawApp.requireAdmin,
-      schema: { tags: ['Admin'], summary: 'Force-override game status.', security: [{ bearerAuth: [] }], params: idParams, body: statusBody },
+      schema: { tags: ['Admin'], summary: 'Force a game to end, or catch its status up with its dates; ended is final.', security: [{ bearerAuth: [] }], params: idParams, body: statusBody },
     }, async (request, reply) => {
       const { id } = request.params;
       const { status } = request.body;
-      if (!(await lifecycle.forceStatus(request.user.id, id, status))) {
-        return reply.status(404).send({ error: 'Game not found' });
+      const result = await lifecycle.forceStatus(request.user.id, id, status);
+      switch (result.kind) {
+        case 'not_found':
+          return reply.status(404).send({ error: 'Game not found' });
+        case 'ended_is_final':
+          return reply.status(409).send({
+            error: 'game_ended',
+            message: 'This game has ended, and an ended game cannot be reopened.',
+          });
+        case 'dates_disagree':
+          return reply.status(409).send({
+            error: 'status_contradicts_dates',
+            message: `This game's dates make it ${result.datesSay}. Edit its start or end date instead.`,
+            datesSay: result.datesSay,
+          });
+        case 'unchanged':
+        case 'changed':
+          return reply.status(204).send();
       }
-      return reply.status(204).send();
     });
 
     app.post('/admin/games/:id/reset', {

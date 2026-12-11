@@ -264,10 +264,10 @@ export async function buildApp(
         yield* registry.sockets();
         yield* globalRegistry.sockets();
       },
-      { intervalMs: env.WS_HEARTBEAT_INTERVAL_MS },
+      { intervalMs: env.WS_HEARTBEAT_INTERVAL_MS, logger: app.log },
     );
     app.addHook('onClose', async () => {
-      heartbeat.stop();
+      await heartbeat.stop();
     });
 
     const poller = startPricePoller(db, provider, registry, runtimeConfig, app.log);

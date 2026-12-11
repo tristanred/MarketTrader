@@ -45,7 +45,7 @@ export interface OrderTicketPosition {
   quotePrice: number | undefined;
 }
 
-/** The game's settings that decide which order types and terms the ticket offers. */
+/** The game's settings that decide which order types the ticket offers. */
 export interface OrderTicketGameRules {
   allowLimitOrders: boolean;
   allowStopOrders: boolean;
@@ -278,25 +278,30 @@ export function prefillPrices(
   return fill;
 }
 
-/** The request body for a ready ticket. Sends only the prices its order type uses. */
+/**
+ * The request body for a ticket that is `ready`. Sends only the prices its
+ * order type shows, so a limit left over from another type never reaches a market order.
+ */
 export function toPlaceTradeRequest(
   symbol: string,
   draft: OrderTicketDraft,
   ticket: OrderTicket,
 ): PlaceTradeRequest {
-  const { limitPrice, stopPrice, takeProfitPrice } = ticket.fields;
+  const sent = (f: PriceFieldState) => (f.shown && f.price !== null ? f.price : undefined);
+  const limitPrice = sent(ticket.fields.limitPrice);
+  const stopPrice = sent(ticket.fields.stopPrice);
+  const takeProfitPrice = sent(ticket.fields.takeProfitPrice);
+  const stopLossPrice = sent(ticket.fields.stopLossPrice);
   return {
     symbol,
     direction: draft.direction,
     quantity: ticket.quantity,
     orderType: draft.orderType,
     timeInForce: draft.timeInForce,
-    ...(limitPrice.shown && draft.limitPrice.length > 0 && { limitPrice: parseFloat(draft.limitPrice) }),
-    ...(stopPrice.shown && { stopPrice: parseFloat(draft.stopPrice) }),
-    ...(takeProfitPrice.shown && {
-      takeProfitPrice: parseFloat(draft.takeProfitPrice),
-      stopLossPrice: parseFloat(draft.stopLossPrice),
-    }),
+    ...(limitPrice !== undefined && { limitPrice }),
+    ...(stopPrice !== undefined && { stopPrice }),
+    ...(takeProfitPrice !== undefined && { takeProfitPrice }),
+    ...(stopLossPrice !== undefined && { stopLossPrice }),
   };
 }
 

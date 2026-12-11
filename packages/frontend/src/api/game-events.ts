@@ -49,7 +49,9 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
       staleFamily(leaderboardHistoryKeys.inGame(gameId));
       return;
     case 'trade_executed':
-      // Any fill may be the settler filling one of the viewer's resting orders.
+      // The open-order lists are the viewer's own and every fill names its
+      // owner, so only an own fill can change them; refreshing on anyone's
+      // is kept from the socket's earlier handling, pending a decision.
       stale(tradeKeys.working(gameId));
       stale(tradeKeys.pending(gameId));
       if (own(e.data.playerId)) {

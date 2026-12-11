@@ -285,4 +285,30 @@ describe('GameDetailPage', () => {
       expect(strip()).toEqual({ price, change });
     });
   });
+
+  // Server total $118,902 against a $100,000 start; AAPL is 120 shares the
+  // server valued at $22,730.40.
+  describe('portfolio total', () => {
+    function portfolioPanel() {
+      return screen.getByText(/your portfolio/i).parentElement!.parentElement!;
+    }
+
+    it("is the server's total without a live tick", () => {
+      render(wrap());
+      expect(portfolioPanel()).toHaveTextContent('$118,902.00');
+      expect(portfolioPanel()).toHaveTextContent('+18.90%');
+    });
+
+    it('moves with a live tick on a held symbol', () => {
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z' },
+        },
+      });
+      render(wrap());
+      // 118,902 − 22,730.40 + 120 × 200
+      expect(portfolioPanel()).toHaveTextContent('$120,171.60');
+      expect(portfolioPanel()).toHaveTextContent('+20.17%');
+    });
+  });
 });

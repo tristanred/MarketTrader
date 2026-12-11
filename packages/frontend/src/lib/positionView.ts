@@ -117,3 +117,18 @@ export function findHolding(
 export function canTradeIn(status: GameStatus | undefined): boolean {
   return status === 'active';
 }
+
+/**
+ * The server's `totalValue` re-valued at live ticks. That total already holds
+ * cash and the cash open buys reserved (Business Rule 6), so only each held
+ * symbol's market value is swapped for its value at the live price.
+ */
+export function liveTotalValue(
+  portfolio: PlayerPortfolio,
+  livePrices: Readonly<Record<string, { price: number } | undefined>>,
+): number {
+  return portfolio.holdings.reduce((total, h) => {
+    const live = livePrices[h.symbol]?.price;
+    return live === undefined ? total : total - h.marketValue + valueHolding(h, { live }).position.marketValue;
+  }, portfolio.totalValue);
+}

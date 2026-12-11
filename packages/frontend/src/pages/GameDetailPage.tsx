@@ -3,7 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useGame } from '@/api/games';
 import { usePortfolio, useTradeHistory } from '@/api/trades';
 import { useGameSocket } from '@/hooks/useGameSocket';
-import { usePositionView } from '@/hooks/usePositionView';
+import { useLiveTotalValue, usePositionView } from '@/hooks/usePositionView';
 import { useLiveStore } from '@/stores/liveStore';
 import { useWatchlists } from '@/api/watchlists';
 import { useWatchlistUiStore } from '@/stores/watchlistUiStore';
@@ -35,7 +35,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { canTradeIn } from '@/lib/positionView';
 import { ApiError } from '@/lib/api';
 import type { ActivityEvent } from '@/components/game/arena';
-import type { TradeDirection } from '@markettrader/shared';
+import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
 import {
   useActivityFeedStore,
   type AchievementActivityEvent,
@@ -276,15 +276,6 @@ function ArenaBody({
       .slice(0, 25);
   }, [tradeHistory, achievementUnlocks, usernamesByGamePlayer, user?.username]);
 
-  const myPortfolioValue = portfolioData?.totalValue ?? gameData.startingBalance;
-  const myCash = portfolioData?.cashBalance ?? 0;
-  const myPnlPct =
-    gameData.startingBalance > 0
-      ? ((myPortfolioValue - gameData.startingBalance) / gameData.startingBalance) * 100
-      : 0;
-  // Day P&L not available from server yet.
-  const myDayPnl = 0;
-
   return (
     // `min-w-0` on each column is load-bearing: grid items default to
     // `min-width: auto`, so any panel with a wide intrinsic minimum would
@@ -295,7 +286,7 @@ function ArenaBody({
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
-        <PortfolioPanel value={myPortfolioValue} pnlPct={myPnlPct} cash={myCash} dayPnl={myDayPnl} />
+        <LivePortfolioPanel portfolio={portfolioData} startingBalance={gameData.startingBalance} />
         {/* Totals first, then the positions they're made of. The pair stays in
             this order when the grid collapses to one column, so holdings is
             always directly beneath the portfolio. */}
@@ -354,4 +345,21 @@ function ArenaBody({
       />
     </main>
   );
+}
+
+/**
+ * The player's portfolio totals, re-valued at live ticks. Its own component so
+ * a tick re-renders this panel rather than the whole arena.
+ */
+function LivePortfolioPanel({
+  portfolio,
+  startingBalance,
+}: {
+  portfolio: PlayerPortfolio | undefined;
+  startingBalance: number;
+}) {
+  const value = useLiveTotalValue(portfolio) ?? startingBalance;
+  const pnlPct = startingBalance > 0 ? ((value - startingBalance) / startingBalance) * 100 : 0;
+  // Day P&L not available from server yet.
+  return <PortfolioPanel value={value} pnlPct={pnlPct} cash={portfolio?.cashBalance ?? 0} dayPnl={0} />;
 }

@@ -4,6 +4,7 @@ import {
   canTradeIn,
   derivePositionView,
   findHolding,
+  liveTotalValue,
   resolveCurrentPrice,
   type PriceInputs,
 } from '@/lib/positionView';
@@ -118,5 +119,33 @@ describe('canTradeIn', () => {
     [undefined, false],
   ])('%s → %s', (status, allowed) => {
     expect(canTradeIn(status)).toBe(allowed);
+  });
+});
+
+describe('liveTotalValue', () => {
+  // $500 cash + $300 held by an open buy + AAPL 10 × $104 + NVDA 2 × $900.
+  const portfolio: PlayerPortfolio = {
+    cashBalance: 500,
+    reservedCash: 300,
+    holdings: [
+      HOLDING,
+      { ...HOLDING, symbol: 'NVDA', quantity: 2, reservedQuantity: 0, avgCostBasis: 800, currentPrice: 900, marketValue: 1_800 },
+    ],
+    totalValue: 500 + 300 + 1_040 + 1_800,
+  };
+  const tick = (price: number) => ({ price });
+
+  it.each<[string, Record<string, { price: number } | undefined>, number]>([
+    ['is the server total without ticks', {}, 3_640],
+    ['re-values one held symbol', { AAPL: tick(110) }, 3_640 + 10 * 6],
+    ['re-values every held symbol', { AAPL: tick(110), NVDA: tick(850) }, 3_640 + 60 - 100],
+    ['ignores ticks for symbols not held', { TSLA: tick(1) }, 3_640],
+  ])('%s', (_, prices, expected) => {
+    expect(liveTotalValue(portfolio, prices)).toBe(expected);
+  });
+
+  it('keeps reserved shares in the total, as the server does', () => {
+    // AAPL has 4 of 10 shares in an open sell; all 10 move with the price.
+    expect(liveTotalValue(portfolio, { AAPL: tick(204) })).toBe(3_640 + 10 * 100);
   });
 });

@@ -1,7 +1,12 @@
 import { useMemo } from 'react';
 import type { PlayerPortfolio } from '@markettrader/shared';
 import { useLiveStore } from '@/stores/liveStore';
-import { derivePositionView, findHolding, type PositionView } from '@/lib/positionView';
+import {
+  derivePositionView,
+  findHolding,
+  liveTotalValue,
+  type PositionView,
+} from '@/lib/positionView';
 
 /**
  * The live tick's price for one symbol. Selects a primitive, so a tick on
@@ -35,4 +40,12 @@ export function usePositionView(
     () => derivePositionView(holding, { live, quote, details }),
     [holding, live, quote, details],
   );
+}
+
+/**
+ * {@link liveTotalValue} for the portfolio, or undefined while it loads. Selects
+ * a number, so only a tick that moves the total re-renders the caller.
+ */
+export function useLiveTotalValue(portfolio: PlayerPortfolio | undefined): number | undefined {
+  return useLiveStore((s) => (portfolio ? liveTotalValue(portfolio, s.pricesBySymbol) : undefined));
 }

@@ -3,7 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useGame } from '@/api/games';
 import { usePortfolio, useTradeHistory } from '@/api/trades';
 import { useGameSocket } from '@/hooks/useGameSocket';
-import { useLiveTotalValue, usePositionView } from '@/hooks/usePositionView';
+import { useHoldingsAtCost, useLiveTotalValue, usePositionView } from '@/hooks/usePositionView';
 import { useLiveStore } from '@/stores/liveStore';
 import { useWatchlists } from '@/api/watchlists';
 import { useWatchlistUiStore } from '@/stores/watchlistUiStore';
@@ -363,7 +363,16 @@ function LivePortfolioPanel({
   startingBalance: number;
 }) {
   const value = useLiveTotalValue(portfolio) ?? startingBalance;
+  const atCost = useHoldingsAtCost(portfolio);
   const pnlPct = startingBalance > 0 ? ((value - startingBalance) / startingBalance) * 100 : 0;
-  // Day P&L not available from server yet.
-  return <PortfolioPanel value={value} pnlPct={pnlPct} cash={portfolio?.cashBalance ?? 0} dayPnl={0} />;
+  return (
+    <PortfolioPanel
+      value={value}
+      pnlPct={pnlPct}
+      cash={portfolio?.cashBalance ?? 0}
+      // Day P&L not available from server yet.
+      dayPnl={0}
+      carriesAtCost={atCost > 0}
+    />
+  );
 }

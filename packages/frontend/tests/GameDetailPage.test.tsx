@@ -339,5 +339,25 @@ describe('GameDetailPage', () => {
       expect(portfolioPanel()).toHaveTextContent('$120,171.60');
       expect(portfolioPanel()).toHaveTextContent('+20.17%');
     });
+
+    it('says so while a holding is carried at cost, until a tick prices it', () => {
+      aaplFixture.priceStatus = 'unavailable';
+      const { unmount } = render(wrap());
+      expect(portfolioPanel()).toHaveTextContent(/no current quote and are valued at cost/);
+      unmount();
+
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z' },
+        },
+      });
+      render(wrap());
+      expect(portfolioPanel()).not.toHaveTextContent(/valued at cost/);
+    });
+
+    it('adds no note while every holding is priced', () => {
+      render(wrap());
+      expect(portfolioPanel()).not.toHaveTextContent(/valued at cost/);
+    });
   });
 });

@@ -44,9 +44,10 @@ function clearTimer(ref: TimerRef): void {
 }
 
 /**
- * Opens a per-game WebSocket connection, dispatches inbound events into the
- * live store, sends a `subscribe` message once a changed symbol list settles,
- * and reconnects under {@link ReconnectController}'s backoff policy. Publishes
+ * Opens a per-game WebSocket connection, puts price ticks into the live store
+ * and every other game event through {@link applyGameEvent}, sends a
+ * `subscribe` message once a changed symbol list settles, and reconnects
+ * under {@link ReconnectController}'s backoff policy. Publishes
  * its health on the `game` channel of {@link useConnectionStore}. Returns
  * nothing; tear-down happens on unmount.
  *
@@ -142,10 +143,6 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
               });
             } else if (parsed.event === 'achievement_unlocked') {
               handleAchievementUnlockRef.current(parsed.data);
-            } else if (parsed.event === 'leaderboard_update') {
-              useLiveStore.getState().applyLeaderboard(parsed.data);
-            } else if (parsed.event === 'trade_executed') {
-              useLiveStore.getState().applyTradeExecuted(parsed.data);
             }
             applyGameEvent(qcRef.current, { gameId, viewerUserId: myUserIdRef.current }, parsed);
           }

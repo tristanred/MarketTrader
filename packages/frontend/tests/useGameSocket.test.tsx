@@ -305,35 +305,6 @@ describe('useGameSocket', () => {
     expect(useLiveStore.getState().pricesBySymbol['AAPL']?.price).toBe(200);
   });
 
-  it('dispatches leaderboard_update and trade_executed events', async () => {
-    render(withQueryClient(<Harness symbols={['AAPL']} />));
-    await act(async () => {
-      await vi.runAllTimersAsync();
-    });
-    const ws = MockWebSocket.instances[0]!;
-
-    act(() => {
-      ws.receive({
-        event: 'leaderboard_update',
-        data: [{ playerId: 'u1', username: 'alice', totalValue: 1000, rank: 1 }],
-      });
-      ws.receive({
-        event: 'trade_executed',
-        data: {
-          playerId: 'u1',
-          symbol: 'AAPL',
-          direction: 'buy',
-          quantity: 1,
-          price: 200,
-          executedAt: '2026-05-12T00:00:00Z',
-        },
-      });
-    });
-
-    expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(1);
-    expect(useLiveStore.getState().recentTrades[0]?.symbol).toBe('AAPL');
-  });
-
   // The arena's leaderboard reads `gameKeys.detail(...).leaderboard`. Before
   // this path existed the socket wrote the payload into a store nothing read,
   // and the `● LIVE` badge sat over rows that refreshed only on the viewer's

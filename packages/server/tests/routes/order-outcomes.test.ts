@@ -1,0 +1,344 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { eq } from 'drizzle-orm';
+import { metrics as metricsApi } from '@opentelemetry/api';
+import { metrics as metricsSdk } from '@opentelemetry/sdk-node';
+import type { WsServerEvent } from '@markettrader/shared';
+import { createTestAppWithDb, registerAdmin } from '../helpers/app.js';
+import { registerUser } from '../helpers/users.js';
+import { MockStockProvider } from '../helpers/mock-provider.js';
+import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
+import { RuntimeConfig } from '../../src/config/runtime-config.js';
+import { GameClientRegistry } from '../../src/ws/registry.js';
+import { EventBus } from '../../src/events/bus.js';
+import type { DomainEvent } from '../../src/events/types.js';
+import { schema } from '../../src/db/index.js';
+import type { Db } from '../../src/db/index.js';
+import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
+import { meters } from '../../src/observability/telemetry.js';
+
+/**
+ * What every order transition announces, caller by caller: the socket event to
+ * the game, the domain events on the bus, the leaderboard refresh (snapshot +
+ * `leaderboard_update`) and the settlement metric. Broadcasts and emits are
+ * observed on the prototypes, so the route, the worker and the admin handlers
+ * are all seen through the one spy whatever instance they hold.
+ */
+describe('order outcomes — what each transition announces', () => {
+  let app: FastifyInstance;
+  let db: Db;
+  let config: RuntimeConfig;
+  let adminHeaders: { authorization: string };
+  const provider = new MockStockProvider();
+  const marketStatus = new MockMarketStatusProvider();
+  const openMarket = new MockMarketStatusProvider();
+  let meterProvider: metricsSdk.MeterProvider;
+
+  const broadcast = vi.spyOn(GameClientRegistry.prototype, 'broadcast');
+  const emit = vi.spyOn(EventBus.prototype, 'emit');
+  let settled: ReturnType<typeof vi.spyOn>;
+
+  beforeAll(async () => {
+    // A real provider before the first instrument is built, so the settlement
+    // counter is its own object rather than the shared no-op one.
+    meterProvider = new metricsSdk.MeterProvider();
+    metricsApi.setGlobalMeterProvider(meterProvider);
+    settled = vi.spyOn(meters.pendingOrdersSettled, 'add');
+
+    config = RuntimeConfig.fromEnvironment({ MARKET_HOURS_MODE: 'pending' });
+    const built = await createTestAppWithDb(provider, marketStatus, { runtimeConfig: config });
+    app = built.app;
+    db = built.db as unknown as Db;
+    adminHeaders = { authorization: `Bearer ${(await registerAdmin(app, `oo-admin-${rand()}`)).token}` };
+  });
+
+  afterAll(async () => {
+    await app.close();
+    await meterProvider.shutdown();
+    metricsApi.disable();
+  });
+
+  beforeEach(() => {
+    provider.setQuote('AAPL', { price: 150 });
+    marketStatus.setResult({ state: 'REGULAR' });
+    broadcast.mockClear();
+    emit.mockClear();
+    settled.mockClear();
+  });
+
+  function rand(): string {
+    return Math.random().toString(36).slice(2, 10);
+  }
+
+  async function seedGame(): Promise<{ gameId: string; headers: { authorization: string }; userId: string }> {
+    const player = await registerUser(app, `oo-${rand()}`);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/games',
+      headers: player.headers,
+      payload: {
+        name: 'oo',
+        startDate: '2020-01-01T00:00:00.000Z',
+        endDate: '2099-01-01T00:00:00.000Z',
+        startingBalance: 10000,
+        allowLimitOrders: true,
+        allowStopOrders: true,
+        allowBracketOrders: true,
+        allowGTC: true,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    return { gameId: res.json<{ id: string }>().id, headers: player.headers, userId: player.userId };
+  }
+
+  // Achievement unlocks also ride the game socket; they are not order outcomes.
+  const ORDER_SOCKET_EVENTS = new Set(['order_placed', 'order_cancelled', 'order_triggered', 'trade_executed', 'leaderboard_update']);
+  const ORDER_BUS_EVENTS = new Set(['trade.executed', 'holdings.changed', 'position.closed', 'snapshot.recorded']);
+
+  function socketEvents(gameId: string): WsServerEvent[] {
+    return broadcast.mock.calls
+      .filter(([g, e]) => g === gameId && ORDER_SOCKET_EVENTS.has(e.event))
+      .map(([, e]) => e);
+  }
+  function socketNames(gameId: string): string[] {
+    return socketEvents(gameId).map((e) => e.event);
+  }
+  function busNames(gameId: string): string[] {
+    return emit.mock.calls
+      .map(([e]) => e as DomainEvent)
+      .filter((e) => 'gameId' in e && e.gameId === gameId && ORDER_BUS_EVENTS.has(e.type))
+      .map((e) => e.type);
+  }
+  function settledOutcomes(): string[] {
+    return settled.mock.calls.map((c) => String((c[1] as { outcome: string }).outcome));
+  }
+  /** Gives fire-and-forget work time to land before asserting it did not happen. */
+  const quiet = () => new Promise((r) => setTimeout(r, 50));
+
+  const tick = () =>
+    runPendingOrdersTick({
+      db,
+      provider,
+      marketStatusProvider: openMarket,
+      registry: new GameClientRegistry(),
+      bus: new EventBus(),
+      config,
+    });
+
+  async function place(gameId: string, headers: { authorization: string }, payload: Record<string, unknown>) {
+    return app.inject({ method: 'POST', url: `/games/${gameId}/trades`, headers, payload });
+  }
+
+  async function placeRestingLimit(gameId: string, headers: { authorization: string }): Promise<string> {
+    const res = await place(gameId, headers, {
+      symbol: 'AAPL', direction: 'buy', quantity: 1, orderType: 'limit', limitPrice: 100, timeInForce: 'gtc',
+    });
+    expect(res.statusCode, res.body).toBe(202);
+    return res.json<{ orders: Array<{ id: string }> }>().orders[0]!.id;
+  }
+
+  async function placePending(gameId: string, headers: { authorization: string }, quantity = 1): Promise<string> {
+    marketStatus.setResult({ state: 'CLOSED' });
+    const res = await place(gameId, headers, { symbol: 'AAPL', direction: 'buy', quantity });
+    marketStatus.setResult({ state: 'REGULAR' });
+    expect(res.statusCode, res.body).toBe(202);
+    return res.json<{ pending: { id: string } }>().pending.id;
+  }
+
+  describe('placed', () => {
+    it('a working order sends order_placed and refreshes nothing', async () => {
+      const { gameId, headers } = await seedGame();
+      await placeRestingLimit(gameId, headers);
+      await quiet();
+      expect(socketNames(gameId)).toEqual(['order_placed']);
+      expect(busNames(gameId)).toEqual([]);
+      // Game-wide, with the whole resting order: every rival sees its price.
+      expect(socketEvents(gameId)[0]).toMatchObject({ data: { order: { limitPrice: 100, reservedCash: 100 } } });
+    });
+
+    it('a pending order announces nothing (gap 1 — order_placed carries a WorkingOrder)', async () => {
+      const { gameId, headers } = await seedGame();
+      await placePending(gameId, headers);
+      await quiet();
+      expect(socketNames(gameId)).toEqual([]);
+    });
+  });
+
+  describe('filled', () => {
+    it('a market order fills with trade_executed, bus events, a snapshot and leaderboard_update', async () => {
+      const { gameId, headers } = await seedGame();
+      const res = await place(gameId, headers, { symbol: 'AAPL', direction: 'buy', quantity: 1 });
+      expect(res.statusCode).toBe(201);
+      await vi.waitFor(() => expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']));
+      expect(busNames(gameId)).toEqual(
+        expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
+      );
+    });
+
+    it('a trigger fill does the same, and meters filled', async () => {
+      const { gameId, headers } = await seedGame();
+      await placeRestingLimit(gameId, headers);
+      broadcast.mockClear();
+      provider.setQuote('AAPL', { price: 90 });
+      await tick();
+      expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
+      await vi.waitFor(() =>
+        expect(busNames(gameId)).toEqual(
+          expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
+        ),
+      );
+      expect(settledOutcomes()).toContain('filled');
+    });
+
+    it('a settle fill does the same, but meters nothing (gap 5)', async () => {
+      const { gameId, headers } = await seedGame();
+      await placePending(gameId, headers);
+      await tick();
+      expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
+      await vi.waitFor(() =>
+        expect(busNames(gameId)).toEqual(
+          expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
+        ),
+      );
+      expect(settledOutcomes()).toEqual([]);
+    });
+
+    it('an admin force-execute sends trade_executed but no snapshot or leaderboard_update (gap 3)', async () => {
+      const { gameId, headers } = await seedGame();
+      const tradeId = await placeRestingLimit(gameId, headers);
+      broadcast.mockClear();
+      const res = await app.inject({
+        method: 'POST', url: `/admin/trades/${tradeId}/force-execute`, headers: adminHeaders, payload: {},
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      await quiet();
+      expect(socketNames(gameId)).toEqual(['trade_executed']);
+      expect(busNames(gameId)).toEqual(expect.arrayContaining(['trade.executed', 'holdings.changed']));
+      expect(busNames(gameId)).not.toContain('snapshot.recorded');
+    });
+  });
+
+  describe('cancelled', () => {
+    it('a player cancelling a working order sends order_cancelled', async () => {
+      const { gameId, headers } = await seedGame();
+      const tradeId = await placeRestingLimit(gameId, headers);
+      broadcast.mockClear();
+      const res = await app.inject({ method: 'DELETE', url: `/games/${gameId}/trades/${tradeId}`, headers });
+      expect(res.statusCode).toBe(204);
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'USER_CANCELLED' }) },
+      ]);
+    });
+
+    it('a player cancelling a pending order sends nothing (gap 2)', async () => {
+      const { gameId, headers } = await seedGame();
+      const pendingId = await placePending(gameId, headers);
+      const res = await app.inject({ method: 'DELETE', url: `/games/${gameId}/trades/pending/${pendingId}`, headers });
+      expect(res.statusCode).toBe(204);
+      expect(socketNames(gameId)).toEqual([]);
+    });
+
+    it('an admin cancel sends nothing, working or pending (gap 2)', async () => {
+      const { gameId, headers } = await seedGame();
+      const workingId = await placeRestingLimit(gameId, headers);
+      const pendingId = await placePending(gameId, headers);
+      broadcast.mockClear();
+      for (const id of [workingId, pendingId]) {
+        const res = await app.inject({ method: 'DELETE', url: `/admin/trades/${id}`, headers: adminHeaders });
+        expect(res.statusCode).toBe(204);
+      }
+      expect(socketNames(gameId)).toEqual([]);
+    });
+
+    it('an admin bulk cancel sends nothing (gap 2)', async () => {
+      const { gameId, headers } = await seedGame();
+      await placeRestingLimit(gameId, headers);
+      await placePending(gameId, headers);
+      broadcast.mockClear();
+      const res = await app.inject({
+        method: 'POST', url: `/admin/games/${gameId}/cancel-working-orders`, headers: adminHeaders,
+      });
+      expect(res.json<{ cancelled: number }>().cancelled).toBe(2);
+      expect(socketNames(gameId)).toEqual([]);
+    });
+
+    it('a day order that expires sends order_cancelled TIF_EXPIRED and meters expired', async () => {
+      const { gameId, headers } = await seedGame();
+      const tradeId = await placeRestingLimit(gameId, headers);
+      await db.update(schema.trades).set({ expiresAt: '2020-01-01T00:00:00.000Z' }).where(eq(schema.trades.id, tradeId));
+      broadcast.mockClear();
+      await tick();
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'TIF_EXPIRED' }) },
+        expect.objectContaining({ event: 'leaderboard_update' }),
+      ]);
+      expect(settledOutcomes()).toContain('expired');
+    });
+
+    it('a pending order cancelled at settle sends nothing and meters nothing (gaps 4, 5)', async () => {
+      const { gameId, headers } = await seedGame();
+      const pendingId = await placePending(gameId, headers, 60);
+      provider.setQuote('AAPL', { price: 200 });
+      await tick();
+      const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pendingId));
+      expect(row?.cancelReason).toBe('INSUFFICIENT_FUNDS_AT_SETTLE');
+      expect(socketNames(gameId)).toEqual([]);
+      expect(settledOutcomes()).toEqual([]);
+    });
+
+    it('a bracket whose entry cannot fill announces the entry but not its children (gap 6)', async () => {
+      const { gameId, headers } = await seedGame();
+      const res = await place(gameId, headers, {
+        symbol: 'AAPL', direction: 'buy', quantity: 60, orderType: 'bracket',
+        takeProfitPrice: 300, stopLossPrice: 100, timeInForce: 'gtc',
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      const orders = res.json<{ orders: Array<{ id: string; bracketRole: string }> }>().orders;
+      const entry = orders.find((o) => o.bracketRole === 'entry')!;
+      broadcast.mockClear();
+      provider.setQuote('AAPL', { price: 200 });
+      await tick();
+      const cancelled = socketEvents(gameId).flatMap((e) => (e.event === 'order_cancelled' ? [e.data.tradeId] : []));
+      expect(cancelled).toEqual([entry.id]);
+      const rows = await db.select().from(schema.trades);
+      expect(rows.filter((r) => orders.some((o) => o.id === r.id)).map((r) => r.status)).toEqual([
+        'cancelled', 'cancelled', 'cancelled',
+      ]);
+    });
+
+    it('an OCO sibling cancelled by its fill sends order_cancelled OCO_SIBLING_FILLED', async () => {
+      const { gameId, headers } = await seedGame();
+      const res = await place(gameId, headers, {
+        symbol: 'AAPL', direction: 'buy', quantity: 1, orderType: 'bracket',
+        takeProfitPrice: 300, stopLossPrice: 100, timeInForce: 'gtc',
+      });
+      const orders = res.json<{ orders: Array<{ id: string; bracketRole: string }> }>().orders;
+      await tick();
+      broadcast.mockClear();
+      provider.setQuote('AAPL', { price: 310 });
+      await tick();
+      const sl = orders.find((o) => o.bracketRole === 'stop_loss')!;
+      expect(socketEvents(gameId)).toEqual(
+        expect.arrayContaining([
+          { event: 'order_cancelled', data: expect.objectContaining({ tradeId: sl.id, reason: 'OCO_SIBLING_FILLED' }) },
+        ]),
+      );
+    });
+  });
+
+  describe('triggered', () => {
+    it('a stop_limit crossing its stop sends order_triggered and meters triggered', async () => {
+      const { gameId, headers } = await seedGame();
+      const res = await place(gameId, headers, {
+        symbol: 'AAPL', direction: 'buy', quantity: 1, orderType: 'stop_limit',
+        stopPrice: 160, limitPrice: 150, timeInForce: 'gtc',
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      broadcast.mockClear();
+      provider.setQuote('AAPL', { price: 165 });
+      await tick();
+      expect(socketNames(gameId)).toEqual(['order_triggered', 'leaderboard_update']);
+      expect(settledOutcomes()).toContain('triggered');
+    });
+  });
+});

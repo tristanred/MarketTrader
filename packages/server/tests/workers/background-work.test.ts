@@ -55,6 +55,32 @@ describe('BackgroundWork', () => {
     await work.stop();
   });
 
+  it('starts only the tasks that run when disabled on a disabled instance, and stops them in reverse', async () => {
+    const { log, task } = recorder();
+    const work = new BackgroundWork({ enabled: false, logger: quiet });
+    work.add('a', task('a'), { runsWhenDisabled: true });
+    work.add('loop', task('loop'));
+    work.add('b', task('b'), { runsWhenDisabled: true });
+    await work.start();
+    expect(log).toEqual(['start a', 'start b']);
+    expect(work.running()).toEqual(['a', 'b']);
+
+    log.length = 0;
+    await work.stop();
+    expect(log).toEqual(['stopping b', 'stopped b', 'stopping a', 'stopped a']);
+    expect(work.running()).toEqual([]);
+  });
+
+  it('starts every task, flagged or not, on an enabled instance', async () => {
+    const { log, task } = recorder();
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
+    work.add('a', task('a'), { runsWhenDisabled: true });
+    work.add('loop', task('loop'));
+    await work.start();
+    expect(log).toEqual(['start a', 'start loop']);
+    await work.stop();
+  });
+
   it('awaits an async start before starting the next task', async () => {
     const order: string[] = [];
     const work = new BackgroundWork({ enabled: true, logger: quiet });
@@ -209,5 +235,37 @@ describe('BackgroundWork.every', () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(tick).not.toHaveBeenCalled();
     await work.stop();
+  });
+
+  it('ticks a job that runs when disabled on a disabled instance, and stop() still waits for its tick', async () => {
+    vi.useFakeTimers();
+    const log: string[] = [];
+    let release!: () => void;
+    const loop = vi.fn(async () => {});
+    const work = new BackgroundWork({ enabled: false, logger: quiet });
+    work.every('loop', 1000, loop);
+    work.every(
+      'sweep',
+      1000,
+      async () => {
+        log.push('tick start');
+        await new Promise<void>((r) => {
+          release = r;
+        });
+        log.push('tick end');
+      },
+      { runsWhenDisabled: true },
+    );
+    await work.start();
+    expect(work.running()).toEqual(['sweep']);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(loop).not.toHaveBeenCalled();
+
+    const stopped = work.stop().then(() => log.push('stopped'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log).toEqual(['tick start']);
+    release();
+    await stopped;
+    expect(log).toEqual(['tick start', 'tick end', 'stopped']);
   });
 });

@@ -142,13 +142,13 @@ Every exported function, class, and interface must have a JSDoc comment unless t
 - **One session module for both routes** — `createWsSessions` (`ws/session.ts`) owns what is not
   route-specific: the listeners, the credential check and live account read, the per-user connection
   cap, registration paired with removal, inbound frame validation, and the revalidation sweep. A
-  route supplies `name`, `upgradesPerMinute`, a `registry` (`add`/`remove`/`sockets`), `authorize`
-  (its refusal reason becomes the 1008 reason), and optionally `reauthorize` (the sweep's batched
-  re-check), `inbound` (`schema` + `apply`) and `onAdmitted` (the achievement replay). The route
-  handler hands the socket to `sessions.accept(socket, request)` synchronously, with no `await`
-  before it, or the listeners go on late. Frames that arrive during admission queue behind it and are
-  applied in arrival order once it succeeds; none is validated, counted or answered before the
-  credential decision, so a refused socket hears 1008, never 4400. The queue holds
+  route supplies `name`, `sweepName`, `upgradesPerMinute`, a `registry` (`add`/`remove`/`sockets`),
+  `authorize` (its refusal reason becomes the 1008 reason), and optionally `reauthorize` (the
+  sweep's batched re-check), `inbound` (`schema` + `apply`) and `onAdmitted` (the achievement
+  replay). The route handler hands the socket to `sessions.accept(socket, request)` synchronously,
+  with no `await` before it, or the listeners go on late. Frames that arrive during admission queue
+  behind it and are applied in arrival order once it succeeds; none is validated, counted or
+  answered before the credential decision, so a refused socket hears 1008, never 4400. The queue holds
   `MAX_FRAMES_DURING_ADMISSION` (8 — a browser sends one `subscribe` from `onopen`, plus a debounced
   re-send if its symbols change meanwhile): past that the session stops buffering, because admission
   can stall for seconds under SQLite write contention, and an admitted socket is then closed with
@@ -158,8 +158,13 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   anything whose token has expired or whose account is gone or disabled; `/games/:id/live` also
   re-checks game membership through its `reauthorize`, which `/ws/live` has no notion of. The
   per-socket state the sweep reads (account, grant, token expiry) lives in the session module's
-  `WeakMap`, and the timer is `unref`'d and cleared on `onClose`. A failed sweep only logs — a
-  database blip must not mass-disconnect every player — and the next one revokes.
+  `WeakMap`. The sweep is a `BackgroundWork` job named by the route's `sweepName`
+  (`ws-revalidation`, `global-ws-revalidation`), so one never starts while the last is running,
+  and app close waits for one in flight; `createWsSessions` throws on an app with no
+  `backgroundWork`. Each check closes as soon as it is decided — expired tokens before any read,
+  missing or disabled accounts before `reauthorize` — so a read that throws leaves the earlier
+  closes standing. A failed read only logs — a database blip must not mass-disconnect every
+  player — and the next sweep revokes.
 - **Attach socket listeners before the first `await`** — `close` fires exactly once, so a listener
   added after an `await` never hears a peer that vanished during it, and a frame that arrives while
   no `message` listener is attached is dropped. `accept` attaches all three before admission's first
@@ -232,9 +237,9 @@ Every exported function, class, and interface must have a JSDoc comment unless t
 Every timer, loop and worker the app starts is registered with the one `BackgroundWork` in
 `buildApp` (`workers/background-work.ts`, decorated as `app.backgroundWork`) — never a bare
 `setInterval` plus its own `onClose` hook. A periodic job is
-`app.backgroundWork.every(name, intervalMs, tick, { immediate? })`; `add(name, start)` is for a task
-with its own start or stop work (the indices broadcaster loads settings first, the usage rollup
-flushes on stop). Register before `buildApp` calls `start()` — a route plugin may, a later call throws.
+`app.backgroundWork.every(name, intervalMs, tick, { immediate?, runsWhenDisabled? })`;
+`add(name, start, { runsWhenDisabled? })` is for a task with its own start or stop work (the
+indices broadcaster loads settings first, the usage rollup flushes on stop). Register before `buildApp` calls `start()` — a route plugin may, a later call throws.
 
 - **What the runner guarantees** (`startIntervalWorker`, `workers/interval-worker.ts`, which every
   loop runs on): a tick never starts while the previous one is running (a slow upstream skips a
@@ -248,11 +253,16 @@ flushes on stop). Register before `buildApp` calls `start()` — a route plugin 
   awaited, from one `onClose` hook added last — Fastify runs `onClose` last-added first, so every
   loop has finished before the analysis service stops and `EventBus.drain()` waits out the handlers
   the loops' events started.
-- `disablePoller` (tests only; the name predates the registry) starts none of it.
-- The two WS revalidation sweeps still own a `setInterval` in their route (unref'd, cleared
-  `onClose`) and are the one exception left to move.
+- `disablePoller` (tests only; the name predates the registry) starts only the jobs registered with
+  `{ runsWhenDisabled: true }` (on `add` or `every`). That is for an access control that happens to
+  run on a timer, and today only the two WS revalidation sweeps use it: switching off the loops
+  must not switch off a revocation, and the suites that test revocation build with `disablePoller`.
+  A bare test app that mounts a socket route gets its registry from `decorateBackgroundWork`
+  (`tests/helpers/background-work.ts`).
 - The CodeQL query `unpaired-background-start` reports a start in `buildApp` that is neither
-  returned from a `BackgroundWork.add` factory nor stopped from an `onClose` hook.
+  returned from a `BackgroundWork.add` factory nor stopped from an `onClose` hook, and
+  `bare-set-interval` reports any `setInterval` in `packages/server/src` outside
+  `workers/interval-worker.ts`.
 
 ---
 

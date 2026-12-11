@@ -32,6 +32,7 @@ export function globalLiveRoute(
       wsLimits,
       {
         name: 'global ws',
+        sweepName: 'global-ws-revalidation',
         upgradesPerMinute: 20,
         registry: {
           add: (socket, userId) => registry.add(userId, socket),

@@ -132,6 +132,7 @@ WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 | `plugin-order` | `registerWebsocket`/`registerOtel` precede every route mount in `buildApp` | Holds |
 | `unpaired-background-start` | Every start in `buildApp` (worker, poller, heartbeat, `obj.start()`, `setInterval`) is stopped from `onClose`, or returned (or released by the returned handle) from a factory handed to a `BackgroundWork`'s `add` — whose own `start()` must then be stopped from `onClose` | Holds |
 | `uncleared-set-interval` | Other server `setInterval`s are unref'd or cleared | Holds |
+| `bare-set-interval` | No `setInterval` (global, `globalThis`, or from `timers` / `timers/promises`) anywhere in `packages/server/src` outside `workers/interval-worker.ts`: every loop is a `BackgroundWork` job | Holds |
 | `eager-metric-instrument` | Meters and instruments are never created at module load | Holds |
 | `span-not-ended` | Span callbacks end the span in `finally` and record failures in `catch` | Holds |
 | `high-cardinality-span-name` | Span names carry no request input, symbols or ids | Holds |

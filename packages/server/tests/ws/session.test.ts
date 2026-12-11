@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { AddressInfo } from 'net';
 import { createTestDb } from '../helpers/app.js';
 import { wsLimitsFor } from '../helpers/ws-limits.js';
+import { decorateBackgroundWork } from '../helpers/background-work.js';
 import { schema, type Db } from '../../src/db/index.js';
 import { registerWebsocket } from '../../src/plugins/websocket.js';
 import { registerJwt, signAccessToken } from '../../src/plugins/jwt.js';
@@ -135,6 +136,7 @@ describe('the WebSocket session', () => {
     app = Fastify({ logger: false });
     await registerWebsocket(app);
     await registerJwt(app, db);
+    decorateBackgroundWork(app);
     const wsLimits = wsLimitsFor(
       db,
       [registry, quietRegistry],
@@ -151,6 +153,7 @@ describe('the WebSocket session', () => {
         wsLimits,
         {
           name: 'test ws',
+          sweepName: 'test-ws-revalidation',
           upgradesPerMinute: 1000,
           registry,
           authorize: async (subject) => {
@@ -189,6 +192,7 @@ describe('the WebSocket session', () => {
         wsLimits,
         {
           name: 'quiet ws',
+          sweepName: 'quiet-ws-revalidation',
           upgradesPerMinute: 1000,
           registry: quietRegistry,
           authorize: async () => {
@@ -605,22 +609,34 @@ describe('the WebSocket session', () => {
       expect(registry.countForUser(user.userId)).toBe(0);
     });
 
-    it('stops sweeping once the app closes', async () => {
-      const user = await makeUser('session-sweep-teardown');
+  });
+
+  describe("the sweep's schedule", () => {
+    /**
+     * A one-route app of its own on `localDb`, so a sweep a test holds open
+     * cannot stall the shared app's sweep tests.
+     */
+    async function startLocalApp(
+      localDb: Db,
+      reauthorize?: (sessions: readonly WsSession<string>[]) => Promise<ReadonlySet<WsSession<string>>>,
+    ) {
       const local = Fastify({ logger: false });
       await registerWebsocket(local);
-      await registerJwt(local, db);
+      await registerJwt(local, localDb);
+      decorateBackgroundWork(local);
       const localRegistry = new TestRegistry();
       await local.register(async (scope) => {
-        const sessions = createWsSessions<null>(
+        const sessions = createWsSessions<string>(
           scope,
-          db,
-          wsLimitsFor(db, [localRegistry]),
+          localDb,
+          wsLimitsFor(localDb, [localRegistry]),
           {
-            name: 'teardown ws',
+            name: 'local ws',
+          sweepName: 'local-ws-revalidation',
             upgradesPerMinute: 1000,
             registry: localRegistry,
-            authorize: async () => ({ ok: true, grant: null }),
+            authorize: async (subject) => ({ ok: true, grant: subject.account.id }),
+            ...(reauthorize ? { reauthorize } : {}),
           },
           SWEEP_MS,
         );
@@ -630,11 +646,69 @@ describe('the WebSocket session', () => {
       });
       await local.listen({ port: 0, host: '127.0.0.1' });
       const localPort = (local.server.address() as AddressInfo).port;
-      const client = new WebSocket(`ws://127.0.0.1:${localPort}/t`, [
-        WS_AUTH_SUBPROTOCOL,
-        signAccessToken(local, { id: user.userId, username: user.username }),
-      ]);
-      await waitForOpen(client);
+      const connectLocal = async (
+        user: { userId: string; username: string },
+        token = signAccessToken(local, { id: user.userId, username: user.username }),
+      ) => {
+        const client = new WebSocket(`ws://127.0.0.1:${localPort}/t`, [WS_AUTH_SUBPROTOCOL, token]);
+        await waitForOpen(client);
+        await until(() => localRegistry.countForUser(user.userId) === 1, 'socket registered');
+        return client;
+      };
+      return { local, localRegistry, connectLocal };
+    }
+
+    it('still closes what it can decide without the read when re-authorization throws', async () => {
+      const healthy = await makeUser('session-sweep-reauth-throws-healthy');
+      const disabled = await makeUser('session-sweep-reauth-throws-disabled');
+      const expiring = await makeUser('session-sweep-reauth-throws-expiry');
+      const { local, connectLocal } = await startLocalApp(db, async () => {
+        throw new Error('membership read failed');
+      });
+      try {
+        const healthyClient = await connectLocal(healthy);
+        const disabledClient = await connectLocal(disabled);
+        const expiringClient = await connectLocal(
+          expiring,
+          local.jwt.sign({ id: expiring.userId, username: expiring.username, type: 'access' }, { expiresIn: '1s' }),
+        );
+        await db.update(schema.users).set({ disabled: true }).where(eq(schema.users.id, disabled.userId));
+
+        const stillOpen = staysOpen(healthyClient, 1500);
+        expect(await waitForClose(disabledClient)).toEqual({
+          code: WS_POLICY_CLOSE_CODE,
+          reason: 'Authorization revoked',
+        });
+        expect(await waitForClose(expiringClient, 4000)).toEqual({
+          code: WS_POLICY_CLOSE_CODE,
+          reason: 'Token expired',
+        });
+        // Fails open on what the failed read would have decided.
+        expect(await stillOpen).toBe(true);
+      } finally {
+        await local.close();
+      }
+    });
+
+    it('refuses to build on an app with no backgroundWork to own the sweep', async () => {
+      const bare = Fastify({ logger: false });
+      const bareRegistry = new TestRegistry();
+      expect(() =>
+        createWsSessions<null>(bare, db, wsLimitsFor(db, [bareRegistry]), {
+          name: 'bare ws',
+          sweepName: 'bare-ws-revalidation',
+          upgradesPerMinute: 1000,
+          registry: bareRegistry,
+          authorize: async () => ({ ok: true, grant: null }),
+        }, SWEEP_MS),
+      ).toThrow(/needs app\.backgroundWork/);
+      await bare.close();
+    });
+
+    it('stops sweeping once the app closes', async () => {
+      const user = await makeUser('session-sweep-teardown');
+      const { local, localRegistry, connectLocal } = await startLocalApp(db);
+      await connectLocal(user);
 
       await new Promise((r) => setTimeout(r, SWEEP_MS * 4));
       // Without this the assertion below would also hold for a timer that never started.
@@ -644,6 +718,72 @@ describe('the WebSocket session', () => {
       const atClose = localRegistry.socketsReads;
       await new Promise((r) => setTimeout(r, SWEEP_MS * 6));
       expect(localRegistry.socketsReads).toBe(atClose);
+    });
+
+    it('never starts a sweep while the previous one is still running', async () => {
+      const user = await makeUser('session-sweep-overlap');
+      const hold = new Hold();
+      let calls = 0;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const { local, connectLocal } = await startLocalApp(db, async (sessions) => {
+        calls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await hold.pass();
+        } finally {
+          inFlight -= 1;
+        }
+        return new Set(sessions);
+      });
+      try {
+        await connectLocal(user);
+        await hold.reached;
+        await new Promise((r) => setTimeout(r, SWEEP_MS * 6));
+        expect(maxInFlight).toBe(1);
+
+        // The loop carries on once the slow sweep finishes.
+        hold.open();
+        const afterHold = calls;
+        await until(() => calls > afterHold, 'a later sweep');
+      } finally {
+        hold.open();
+        await local.close();
+      }
+    });
+
+    it('lets app.close() resolve only after a sweep in flight has finished with the database', async () => {
+      const user = await makeUser('session-sweep-shutdown');
+      // A connection of its own, closed the moment app.close() resolves — the
+      // order index.ts follows with closeDb().
+      const localDb = await createTestDb();
+      const hold = new Hold();
+      const events: string[] = [];
+      const { local, connectLocal } = await startLocalApp(localDb, async (sessions) => {
+        await hold.pass();
+        try {
+          // A real route's re-authorization reads the database, as the game route's does.
+          await localDb.select({ id: schema.users.id }).from(schema.users);
+          events.push('read ok');
+        } catch {
+          events.push('read failed');
+        }
+        return new Set(sessions);
+      });
+      await connectLocal(user);
+      await hold.reached;
+
+      const closing = local.close().then(() => {
+        events.push('app closed');
+        localDb.$client.close();
+      });
+      await new Promise((r) => setTimeout(r, SWEEP_MS * 2));
+      hold.open();
+      await closing;
+      await until(() => events.some((e) => e.startsWith('read')), 'the held sweep to finish');
+
+      expect(events).toEqual(['read ok', 'app closed']);
     });
   });
 });

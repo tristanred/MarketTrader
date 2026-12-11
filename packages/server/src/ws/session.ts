@@ -73,6 +73,8 @@ export interface WsInbound<G, F> {
 export interface WsSessionSpec<G, F, R extends FastifyRequest = FastifyRequest> {
   /** Log prefix, e.g. `ws` → "ws revalidation sweep failed". */
   name: string;
+  /** The revalidation sweep's job name on `app.backgroundWork`, e.g. `ws-revalidation`; unique per app. */
+  sweepName: string;
   /** Per-IP upgrades per minute, before the privileged-IP multiplier. */
   upgradesPerMinute: number;
   registry: WsSessionRegistry<G>;
@@ -128,7 +130,9 @@ function decodeFrame<F>(frameSchema: ZodType<F>, raw: Buffer): F | undefined {
  * admission from the `Sec-WebSocket-Protocol` offer, the route's authorization,
  * the per-user connection cap, registration paired with removal, inbound frame
  * validation, and the revalidation sweep — with every listener attached before
- * the first await. Call once per route plugin; the sweep stops on `onClose`.
+ * the first await. Call once per route plugin, before `app.backgroundWork`
+ * starts: the sweep is a job there, so it never overlaps itself and app close
+ * waits for one in flight. Throws if the app has no `backgroundWork`.
  *
  * @param revalidateIntervalMs - `WS_REVALIDATE_INTERVAL_MS`; tests pass a small value.
  */
@@ -295,8 +299,10 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
   /**
    * Re-runs the upgrade-time decision against current state for every
    * registered socket: token unexpired, account present and enabled, and the
-   * route's own authorization. Anything that fails is closed with 1008.
-   * Without it a 15-minute credential becomes an unbounded session.
+   * route's own authorization. Anything that fails is closed with 1008, each
+   * check as soon as it is decided, so a later read that throws leaves the
+   * earlier closes standing. Without it a 15-minute credential becomes an
+   * unbounded session.
    */
   async function revalidate(): Promise<void> {
     const nowSeconds = Math.floor(Date.now() / 1000);
@@ -319,34 +325,47 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
       .from(schema.users)
       .where(inArray(schema.users.id, userIds));
     const enabled = new Set(rows.filter((row) => !row.disabled).map((row) => row.id));
-    const withAccount = live.filter((session) => enabled.has(session.subject.account.id));
-    const stillAuthorized: ReadonlySet<WsSession<G>> =
-      spec.reauthorize && withAccount.length > 0
-        ? await spec.reauthorize(withAccount)
-        : new Set(withAccount);
-
+    // Closed before re-authorization runs, so a throw from the route's read
+    // cannot keep open a socket the account read has already condemned.
+    const withAccount: WsSession<G>[] = [];
     for (const session of live) {
+      if (enabled.has(session.subject.account.id)) withAccount.push(session);
+      else closeSocket(session.socket, WS_POLICY_CLOSE_CODE, 'Authorization revoked');
+    }
+    if (!spec.reauthorize || withAccount.length === 0) return;
+
+    const stillAuthorized = await spec.reauthorize(withAccount);
+    for (const session of withAccount) {
       if (!stillAuthorized.has(session)) {
         closeSocket(session.socket, WS_POLICY_CLOSE_CODE, 'Authorization revoked');
       }
     }
   }
 
-  const sweep = setInterval(() => {
-    // Fails open deliberately: a database blip must not mass-disconnect every
-    // live player, so a failed sweep only logs and the next one revokes. The
-    // cost is that a *persistent* database fault extends the revocation window
-    // for as long as it lasts.
-    void revalidate().catch((err: unknown) => {
-      app.log.error({ err }, `${spec.name} revalidation sweep failed`);
-    });
-  }, revalidateIntervalMs);
-  // Never hold the process open: this timer runs for the lifetime of the app,
-  // including in test runs that build an app and forget to close it.
-  sweep.unref?.();
-  app.addHook('onClose', async () => {
-    clearInterval(sweep);
-  });
+  // Required rather than defaulted to a timer of its own: a sweep outside the
+  // registry is exactly the overlapping, undrained loop the registry exists to end.
+  if (!app.hasDecorator('backgroundWork')) {
+    throw new Error(`${spec.name}: the revalidation sweep needs app.backgroundWork`);
+  }
+  app.backgroundWork.every(
+    spec.sweepName,
+    revalidateIntervalMs,
+    async () => {
+      try {
+        await revalidate();
+      } catch (err) {
+        // Fails open deliberately: a database blip must not mass-disconnect
+        // every live player, so a failed sweep only logs and the next one
+        // revokes. The cost is that a *persistent* database fault extends the
+        // revocation window for as long as it lasts. Logged here rather than
+        // rethrown so the line keeps the route's name.
+        app.log.error({ err }, `${spec.name} revalidation sweep failed`);
+      }
+    },
+    // A revocation, not a poller: an app built with its loops switched off
+    // must still close a socket whose access has ended.
+    { runsWhenDisabled: true },
+  );
 
   return {
     routeConfig: {

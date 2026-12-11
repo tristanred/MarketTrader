@@ -20,6 +20,7 @@ import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
 import { WS_LIMIT_EXCEEDED_CLOSE_CODE } from '../../src/ws/close-codes.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { wsLimitsFor } from '../helpers/ws-limits.js';
+import { decorateBackgroundWork } from '../helpers/background-work.js';
 import type { Db } from '../../src/db/index.js';
 
 function waitForOpen(ws: WebSocket, ms = 2000): Promise<void> {
@@ -93,6 +94,7 @@ describe('WebSocket limits', () => {
     await registerWebsocket(wsApp);
     await registerJwt(wsApp, db);
     await registerSwagger(wsApp, { exposeDocs: false });
+    decorateBackgroundWork(wsApp);
     registry = new GameClientRegistry();
     globalRegistry = new GlobalClientRegistry();
     const engine = new AchievementEngine(

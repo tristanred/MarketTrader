@@ -190,6 +190,7 @@ export function liveRoute(
       wsLimits,
       {
         name: 'ws',
+        sweepName: 'ws-revalidation',
         upgradesPerMinute: 10,
         registry: {
           add: (socket, userId, grant) => registry.add(grant.gameId, userId, socket),

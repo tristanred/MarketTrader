@@ -255,7 +255,7 @@ export async function buildApp(
     registry.countForUser(userId) + globalRegistry.countForUser(userId);
   await registerAdminGuard(app, db);
   await app.register(
-    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, bus, registry),
+    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, announcer),
   );
   await app.register(adminAchievementsRoutes(db, achievementEngine, systemSettings));
   const wsLimits = { limits, config: runtimeConfig, countUserSockets };

@@ -206,7 +206,7 @@ describe('order outcomes — what each transition announces', () => {
       expect(settledOutcomes()).toEqual([]);
     });
 
-    it('an admin force-execute sends trade_executed but no snapshot or leaderboard_update (gap 3)', async () => {
+    it('an admin force-execute does the same', async () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);
       broadcast.mockClear();
@@ -214,10 +214,14 @@ describe('order outcomes — what each transition announces', () => {
         method: 'POST', url: `/admin/trades/${tradeId}/force-execute`, headers: adminHeaders, payload: {},
       });
       expect(res.statusCode, res.body).toBe(200);
-      await quiet();
-      expect(socketNames(gameId)).toEqual(['trade_executed']);
-      expect(busNames(gameId)).toEqual(expect.arrayContaining(['trade.executed', 'holdings.changed']));
-      expect(busNames(gameId)).not.toContain('snapshot.recorded');
+      await vi.waitFor(() => expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']));
+      expect(busNames(gameId)).toEqual(
+        expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
+      );
+      // What the achievement engine keys on: it treats every origin alike.
+      expect(emit.mock.calls.map(([e]) => e)).toContainEqual(
+        expect.objectContaining({ type: 'trade.executed', tradeId, origin: 'admin' }),
+      );
     });
   });
 

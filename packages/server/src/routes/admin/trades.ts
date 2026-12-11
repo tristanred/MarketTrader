@@ -11,14 +11,11 @@ import {
 } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
 import { fillOpenOrder } from '../../services/trade.js';
-import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import { TradeError } from '../../providers/index.js';
 import { addShares, removeAvailableShares } from '../../services/holdings.js';
 import { AdminRefusal } from './refusal.js';
-import type { EventBus } from '../../events/bus.js';
-import type { GameClientRegistry } from '../../ws/registry.js';
-import type { TradeDirection } from '@markettrader/shared';
+import type { OrderAnnouncer } from '../../services/order-announcer.js';
 
 const idParams = z.object({ id: z.string() });
 const forceExecBody = z.object({ price: z.number().positive().optional() });
@@ -34,13 +31,10 @@ const priceBody = z.object({ price: z.number().positive() });
  *   PATCH  /admin/trades/:id/price     — adjust the recorded fill price; cash
  *                                        delta is applied, holdings unchanged.
  *                                        Refuses if it would push cash < 0.
+ *
+ * A force-execute is announced through `announcer` like any other fill.
  */
-export function adminTradesRoutes(
-  db: Db,
-  provider: StockProvider,
-  bus?: EventBus,
-  registry?: GameClientRegistry,
-) {
+export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { trades, gamePlayers, portfolios } = schema;
@@ -102,10 +96,18 @@ export function adminTradesRoutes(
 
       const price = overridePrice ?? (await provider.getQuote(trade.symbol)).price;
 
+      let result;
       try {
-        const result = await fillOpenOrder(db, trade, price);
-        const executed = result.trade;
+        result = await fillOpenOrder(db, trade, price);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return reply.status(409).send({ error: 'execute_failed', message: msg });
+      }
 
+      // The fill has committed in its own transaction. Nothing below may answer
+      // as if it had not: an admin told "failed" would force-execute it again.
+      await announcer.announce({ kind: 'filled', result, origin: 'admin' });
+      try {
         await db.transaction(async (tx) => {
           await recordAdminAction(tx, {
             adminUserId: adminId,
@@ -117,77 +119,11 @@ export function adminTradesRoutes(
             metadata: { overrideUsed: overridePrice !== undefined },
           });
         });
-
-        // Emit on the in-process bus so the achievement engine (and any
-        // other domain-event consumer) treats an admin-driven force-execute
-        // the same as a normal fill. Also broadcast `trade_executed` over
-        // the per-game WebSocket so connected clients refresh their
-        // portfolio / activity panels without waiting for a manual refresh.
-        // Mirrors the emit + broadcast pair in routes/trading.ts.
-        if (bus || registry) {
-          // The trades table has no gameId/userId columns; resolve both
-          // via gamePlayers in one lookup so we don't issue two queries.
-          const [player] = await db
-            .select({ gameId: gamePlayers.gameId, userId: gamePlayers.userId })
-            .from(gamePlayers)
-            .where(eq(gamePlayers.id, trade.gamePlayerId))
-            .limit(1);
-          if (player) {
-            if (bus) {
-              void bus.emit({
-                type: 'trade.executed',
-                gameId: player.gameId,
-                gamePlayerId: trade.gamePlayerId,
-                symbol: trade.symbol,
-                direction: trade.direction as TradeDirection,
-                quantity: trade.quantity,
-                price: Number(executed.price),
-                tradeId: id,
-                executedAt: executed.executedAt!,
-                origin: 'admin',
-              });
-              const [updated] = await db
-                .select({ cashBalance: gamePlayers.cashBalance })
-                .from(gamePlayers)
-                .where(eq(gamePlayers.id, trade.gamePlayerId))
-                .limit(1);
-              void emitTradeEvents({
-                bus,
-                db,
-                provider,
-                gameId: player.gameId,
-                gamePlayerId: trade.gamePlayerId,
-                cashAfter: Number(updated?.cashBalance ?? 0),
-                symbol: trade.symbol,
-                direction: trade.direction as 'buy' | 'sell',
-                quantity: trade.quantity,
-                result,
-                executedAt: executed.executedAt!,
-              }).catch((err) => {
-                request.log?.error({ err }, 'failed to emit trade follow-on events');
-              });
-            }
-            if (registry) {
-              registry.broadcast(player.gameId, {
-                event: 'trade_executed',
-                data: {
-                  playerId: player.userId,
-                  symbol: trade.symbol,
-                  direction: trade.direction as TradeDirection,
-                  quantity: trade.quantity,
-                  price: Number(executed.price),
-                  executedAt: executed.executedAt!,
-                },
-              });
-            }
-          }
-        }
-
-        return reply.status(200).send(executed);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return reply.status(409).send({ error: 'execute_failed', message: msg });
+      } catch (err) {
+        request.log.error({ err, tradeId: id }, 'force-execute filled the order but its audit row was not written');
       }
+
+      return reply.status(200).send(result.trade);
     });
 
     app.post('/admin/trades/:id/reverse', {

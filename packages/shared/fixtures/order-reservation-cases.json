@@ -42,6 +42,13 @@
       "maxQuantity": 8
     },
     {
+      "name": "a limit buy reaches the share the cash exactly covers where cash / price rounds down below it",
+      "cash": 0.29,
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 0.01 },
+      "unitPrice": 0.01,
+      "maxQuantity": 29
+    },
+    {
       "name": "a stop buy is reserved at its stop",
       "order": { "direction": "buy", "orderType": "stop", "stopPrice": 125 },
       "unitPrice": 125,

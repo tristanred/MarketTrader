@@ -225,12 +225,14 @@ export function buyReservationPrice(
 }
 
 // The largest q with `unitPrice × q ≤ spendable`, in the server's arithmetic:
-// it refuses when `unitPrice × q > cash`, and floor(spendable / unitPrice) can
-// land one above that when the division rounds up to a whole number.
+// it refuses when `unitPrice × q > cash`. floor(spendable / unitPrice) can miss
+// that by one either way: the division rounds up to a whole number the product
+// overshoots (0.63 / 0.07), or down just below one it reaches (0.29 / 0.01).
 function maxAffordable(spendable: number, unitPrice: number | undefined): number {
   if (unitPrice === undefined || unitPrice <= 0 || spendable <= 0) return 0;
   const q = Math.floor(spendable / unitPrice);
-  return unitPrice * q > spendable ? q - 1 : q;
+  if (unitPrice * q > spendable) return q - 1;
+  return unitPrice * (q + 1) <= spendable ? q + 1 : q;
 }
 
 /** A press on one of the ticket's sizing buttons. */

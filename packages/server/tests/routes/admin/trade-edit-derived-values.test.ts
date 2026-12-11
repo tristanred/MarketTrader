@@ -62,8 +62,12 @@ describe('admin trade edits and derived values', () => {
     return player!.id;
   }
 
-  const trade = async (gamePlayerId: string, direction: 'buy' | 'sell', quantity: number, price: number) =>
-    (await executeTrade(db, { gamePlayerId, symbol: SYMBOL, direction, quantity, price })).trade;
+  // Distinct fill times: two fills in one millisecond have no order a replay can recover.
+  let clock = Date.parse('2026-01-05T15:00:00.000Z');
+  const trade = async (gamePlayerId: string, direction: 'buy' | 'sell', quantity: number, price: number) => {
+    const executedAt = new Date((clock += 1000)).toISOString();
+    return (await executeTrade(db, { gamePlayerId, symbol: SYMBOL, direction, quantity, price, executedAt })).trade;
+  };
 
   const editPrice = (tradeId: string, price: number) =>
     app.inject({ method: 'PATCH', url: `/admin/trades/${tradeId}/price`, headers: auth(), payload: { price } });

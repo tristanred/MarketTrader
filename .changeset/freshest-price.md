@@ -4,4 +4,4 @@
 '@markettrader/shared': patch
 ---
 
-While the live connection is reconnecting, prices no longer stay stuck on the last live value if a newer price has been fetched since.
+While the live connection is reconnecting, the game page's quote panel and the stock quote window no longer stay stuck on the last live price if a newer price has been fetched since.

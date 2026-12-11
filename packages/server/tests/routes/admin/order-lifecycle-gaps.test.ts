@@ -128,18 +128,20 @@ describe('order lifecycle — rules that live in one path only', () => {
   });
 
   // Owner decision: the trigger worker never fills a leg whose entry has not
-  // filled, but force-execute does — and the leg sells from what the player
-  // already held before the bracket.
+  // filled, but force-execute does — the leg sells from what the player
+  // already held before the bracket, its sibling is cancelled (OCO), and the
+  // entry stays working: when it fills, the position has no exits.
   it('force-executing an unarmed bracket leg sells shares held before the bracket (pinned)', async () => {
     const { gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     await executeTrade(db, { gamePlayerId, symbol, direction: 'buy', quantity: 10, price: 50 });
-    const { entry, tp } = await placeBracket(gamePlayerId, symbol);
+    const { entry, tp, sl } = await placeBracket(gamePlayerId, symbol);
 
     const res = await forceExecute(tp.id, 120);
     expect(res.statusCode, res.body).toBe(200);
 
     expect((await tradeOf(entry.id)).status).toBe('working');
+    expect(await tradeOf(sl.id)).toMatchObject({ status: 'cancelled', cancelReason: 'OCO_SIBLING_FILLED' });
     expect((await holdingOf(gamePlayerId, symbol))?.quantity).toBe(5);
   });
 

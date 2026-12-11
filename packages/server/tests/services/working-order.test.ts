@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { expectReservationInvariant } from '../helpers/invariants.js';
@@ -734,6 +734,120 @@ describe('evaluateTriggers — bracket', () => {
       .from(schema.trades)
       .where(eq(schema.trades.gamePlayerId, gamePlayerId));
     expect(rows.every((r) => r.status === 'cancelled')).toBe(true);
+  });
+});
+
+/**
+ * Lets a competing writer commit between `placeWorkingOrder`'s preflight and its
+ * transaction, so the guarded write inside the transaction is what refuses.
+ */
+function commitBeforeNextTransaction(db: Db, hook: () => Promise<void>): void {
+  const original = db.transaction.bind(db) as Db['transaction'];
+  vi.spyOn(db, 'transaction').mockImplementationOnce((async (...args: Parameters<Db['transaction']>) => {
+    await hook();
+    return original(...args);
+  }) as Db['transaction']);
+}
+
+describe('placeWorkingOrder — bracket reservations', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const longBracket = (db: Db, gamePlayerId: string, symbol: string) =>
+    placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 10,
+      orderType: 'bracket',
+      timeInForce: 'gtc',
+      limitPrice: 100,
+      takeProfitPrice: 120,
+      stopLossPrice: 90,
+    });
+
+  const shortBracket = (db: Db, gamePlayerId: string, symbol: string) =>
+    placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'bracket',
+      timeInForce: 'gtc',
+      limitPrice: 100,
+      takeProfitPrice: 80,
+      stopLossPrice: 120,
+    });
+
+  const rowsOf = (db: Db, gamePlayerId: string) =>
+    db.select().from(schema.trades).where(eq(schema.trades.gamePlayerId, gamePlayerId));
+
+  it('a long entry takes its cash; the legs take nothing; cancelling the parent gives it back', async () => {
+    const { db, gamePlayerId } = await seed({ cash: 5000 });
+    const orders = await longBracket(db, gamePlayerId, 'BRCS');
+
+    expect(await getCash(db, gamePlayerId)).toBe(4000);
+    const byRole = Object.fromEntries(orders.map((o) => [o.bracketRole, o]));
+    expect(byRole.entry?.reservedCash).toBe(1000);
+    expect(byRole.take_profit?.reservedCash).toBeNull();
+    expect(byRole.stop_loss?.reservedCash).toBeNull();
+
+    await cancelWorkingOrder(db, gamePlayerId, byRole.entry!.id);
+    expect(await getCash(db, gamePlayerId)).toBe(5000);
+    expect((await rowsOf(db, gamePlayerId)).every((r) => r.status === 'cancelled')).toBe(true);
+  });
+
+  it('cancelling a leg of a long bracket moves no cash', async () => {
+    const { db, gamePlayerId } = await seed({ cash: 5000 });
+    const orders = await longBracket(db, gamePlayerId, 'BRLG');
+    const tp = orders.find((o) => o.bracketRole === 'take_profit')!;
+
+    await cancelWorkingOrder(db, gamePlayerId, tp.id);
+    expect(await getCash(db, gamePlayerId)).toBe(4000);
+  });
+
+  it('a short entry reserves its shares; cancelling the parent releases them', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'BRSH', 10, 100);
+    const orders = await shortBracket(db, gamePlayerId, 'BRSH');
+
+    expect(await getHolding(db, gamePlayerId, 'BRSH')).toMatchObject({ quantity: 10, reservedQuantity: 10 });
+    expect(await getCash(db, gamePlayerId)).toBe(10000);
+
+    await cancelWorkingOrder(db, gamePlayerId, orders.find((o) => o.bracketRole === 'entry')!.id);
+    expect(await getHolding(db, gamePlayerId, 'BRSH')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
+  });
+
+  it('a long entry that loses its cash inside the transaction leaves no rows behind', async () => {
+    const { db, gamePlayerId } = await seed({ cash: 5000 });
+    commitBeforeNextTransaction(db, async () => {
+      await db.update(schema.gamePlayers).set({ cashBalance: 500 }).where(eq(schema.gamePlayers.id, gamePlayerId));
+    });
+
+    await expect(longBracket(db, gamePlayerId, 'BRFL')).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(await getCash(db, gamePlayerId)).toBe(500);
+    expect(await rowsOf(db, gamePlayerId)).toEqual([]);
+  });
+
+  it('a short entry that loses its shares inside the transaction leaves no rows behind', async () => {
+    const { db, gamePlayerId } = await seed();
+    await seedHolding(db, gamePlayerId, 'BRFS', 10, 100);
+    commitBeforeNextTransaction(db, async () => {
+      await db
+        .update(schema.portfolios)
+        .set({ reservedQuantity: 5 })
+        .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, 'BRFS')));
+    });
+
+    await expect(shortBracket(db, gamePlayerId, 'BRFS')).rejects.toMatchObject({ code: 'INSUFFICIENT_SHARES' });
+    expect(await getHolding(db, gamePlayerId, 'BRFS')).toMatchObject({ quantity: 10, reservedQuantity: 5 });
+    expect(await rowsOf(db, gamePlayerId)).toEqual([]);
+    // The hook's reservation has no order behind it; put it back so the invariant check holds.
+    await db
+      .update(schema.portfolios)
+      .set({ reservedQuantity: 0 })
+      .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, 'BRFS')));
   });
 });
 

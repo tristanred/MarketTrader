@@ -258,10 +258,9 @@ describe('order lifecycle — rules that live in one path only', () => {
     expect(await cashOf(gamePlayerId)).toBe(START);
   });
 
-  // Owner decision: each player DELETE route cancels only its own stage. A
-  // pending id sent to the working route (or the reverse) is a 404, although
-  // one cancel now serves both.
-  it('each player cancel route refuses the other stage with its own 404 (pinned)', async () => {
+  // Either player DELETE route cancels any open order of the caller's, so a
+  // client using either gets the same result; each keeps its own responses.
+  it('each player cancel route cancels an order of the other stage and releases what it holds', async () => {
     const { gameId, gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     const pending = await reservePendingTrade(db, {
@@ -271,33 +270,38 @@ describe('order lifecycle — rules that live in one path only', () => {
       quantity: 1,
       reservedPrice: 100,
     });
-    const [working] = await placeWorkingOrder(db, {
-      gamePlayerId,
-      symbol,
-      direction: 'buy',
-      quantity: 1,
-      orderType: 'limit',
-      timeInForce: 'gtc',
-      limitPrice: 10,
-    });
+    const { entry, tp, sl } = await placeBracket(gamePlayerId, symbol);
 
     const viaWorking = await app.inject({
       method: 'DELETE',
       url: `/games/${gameId}/trades/${pending.id}`,
       headers: auth(),
     });
-    expect(viaWorking.statusCode).toBe(404);
-    expect(viaWorking.json()).toEqual({ error: 'Working order not found' });
+    expect(viaWorking.statusCode).toBe(204);
 
     const viaPending = await app.inject({
       method: 'DELETE',
-      url: `/games/${gameId}/trades/pending/${working!.id}`,
+      url: `/games/${gameId}/trades/pending/${entry.id}`,
       headers: auth(),
     });
-    expect(viaPending.statusCode).toBe(404);
-    expect(viaPending.json()).toEqual({ error: 'Pending trade not found' });
+    expect(viaPending.statusCode).toBe(204);
 
-    expect((await tradeOf(pending.id)).status).toBe('pending');
-    expect((await tradeOf(working!.id)).status).toBe('working');
+    expect(await tradeOf(pending.id)).toMatchObject({ status: 'cancelled', cancelReason: 'USER_CANCELLED' });
+    expect(await tradeOf(entry.id)).toMatchObject({ status: 'cancelled', cancelReason: 'USER_CANCELLED' });
+    expect(await tradeOf(tp.id)).toMatchObject({ status: 'cancelled', cancelReason: 'PARENT_CANCELLED' });
+    expect(await tradeOf(sl.id)).toMatchObject({ status: 'cancelled', cancelReason: 'PARENT_CANCELLED' });
+    expect(await cashOf(gamePlayerId)).toBe(START);
+
+    // A second cancel of either is each route's own 404.
+    const again = await app.inject({ method: 'DELETE', url: `/games/${gameId}/trades/${entry.id}`, headers: auth() });
+    expect(again.statusCode).toBe(404);
+    expect(again.json()).toEqual({ error: 'Working order not found' });
+    const againPending = await app.inject({
+      method: 'DELETE',
+      url: `/games/${gameId}/trades/pending/${pending.id}`,
+      headers: auth(),
+    });
+    expect(againPending.statusCode).toBe(404);
+    expect(againPending.json()).toEqual({ error: 'Pending trade not found' });
   });
 });

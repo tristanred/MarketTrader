@@ -1163,19 +1163,6 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     expect(await getSymbolQty(db, gamePlayerId, 'LCC')).toBe(0);
   });
 
-  it('a cancel restricted to one stage refuses an order in the other', async () => {
-    const { db, gamePlayerId } = await seed();
-    const pending = await reservePendingTrade(db, {
-      gamePlayerId, symbol: 'LCD', direction: 'buy', quantity: 1, reservedPrice: 100,
-    });
-
-    await expect(
-      cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED', status: 'working' }),
-    ).rejects.toBeInstanceOf(OpenOrderNotFoundError);
-    expect((await tradeOf(db, pending.id)).status).toBe('pending');
-    expect(await getCash(db, gamePlayerId)).toBe(9900);
-  });
-
   it('a cancel refuses another player’s order', async () => {
     const owner = await seed();
     const other = await seed();

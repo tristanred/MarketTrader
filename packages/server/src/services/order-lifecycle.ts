@@ -28,8 +28,6 @@ export interface CancelOpenOrderInput {
   tradeId: string;
   /** Stored as `trades.cancel_reason`, e.g. `USER_CANCELLED`, `TIF_EXPIRED`, `admin_cancel`. */
   reason: string;
-  /** Match only an order in this stage; any open order when omitted. */
-  status?: OpenOrderStatus;
 }
 
 /**
@@ -47,18 +45,14 @@ export async function cancelOpenOrder(
   input: CancelOpenOrderInput,
 ): Promise<{ cancelledIds: string[] }> {
   const { trades } = schema;
-  const { gamePlayerId, tradeId, reason, status } = input;
+  const { gamePlayerId, tradeId, reason } = input;
 
   return db.transaction(async (tx) => {
     const [row] = await tx
       .select()
       .from(trades)
       .where(
-        and(
-          eq(trades.id, tradeId),
-          eq(trades.gamePlayerId, gamePlayerId),
-          status ? eq(trades.status, status) : orderIsOpen(),
-        ),
+        and(eq(trades.id, tradeId), eq(trades.gamePlayerId, gamePlayerId), orderIsOpen()),
       )
       .limit(1);
     if (!row) throw new OpenOrderNotFoundError();

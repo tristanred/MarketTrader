@@ -576,7 +576,7 @@ export function tradingRoutes(
         onRequest: [rawApp.authenticate, cancelLimiter],
         schema: {
           tags: ['Trading'],
-          summary: 'Cancel a resting working order (limit/stop/bracket).',
+          summary: 'Cancel one of the caller\'s open orders (working or pending).',
           security: [{ bearerAuth: [] }],
           params: workingOrderParamsSchema,
         },
@@ -598,7 +598,6 @@ export function tradingRoutes(
             gamePlayerId: gamePlayer.id,
             tradeId,
             reason: 'USER_CANCELLED',
-            status: 'working',
           });
           if (registry) {
             for (const id of cancelledIds) {
@@ -651,7 +650,7 @@ export function tradingRoutes(
         onRequest: [rawApp.authenticate, cancelLimiter],
         schema: {
           tags: ['Trading'],
-          summary: 'Cancel a pending trade.',
+          summary: 'Cancel one of the caller\'s open orders (pending or working).',
           security: [{ bearerAuth: [] }],
           params: pendingTradeParamsSchema,
         },
@@ -673,7 +672,6 @@ export function tradingRoutes(
             gamePlayerId: gamePlayer.id,
             tradeId: pendingId,
             reason: 'USER_CANCELLED',
-            status: 'pending',
           });
         } catch (err) {
           if (err instanceof OpenOrderNotFoundError) {

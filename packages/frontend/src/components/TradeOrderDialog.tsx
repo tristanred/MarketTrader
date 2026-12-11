@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import { useStockSearch, useStockDetails, useStockQuote } from '@/api/stocks';
 import { usePlaceTrade, usePortfolio } from '@/api/trades';
 import { useLivePrice, usePositionView } from '@/hooks/usePositionView';
+import { useConnectionStore } from '@/stores/connectionStore';
 import { holdingsAtCost } from '@/lib/positionView';
 import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import { toast } from '@/components/ui/toast';
@@ -110,17 +111,21 @@ export function TradeOrderDialog({
   const debouncedQuery = useDebouncedValue(searchQuery, 250);
   const search = useStockSearch(debouncedQuery);
   const details = useStockDetails(activeSymbol ?? '');
-  // Skip the REST /stocks/:symbol fetch when a live WebSocket tick already
-  // gives us the current price. We still fetch when livePrice is undefined
-  // (e.g. dialog opens before the first tick lands).
+  // The REST quote is redundant only while the game socket is live and has
+  // ticked this symbol. A tick kept through a reconnect stops moving, and only
+  // this query's poll can replace it, so any other socket state fetches.
   const livePrice = useLivePrice(activeSymbol);
-  const quote = useStockQuote(activeSymbol ?? '', { enabled: livePrice === undefined });
+  const gameSocketLive = useConnectionStore((s) => s.game === 'live');
+  const quote = useStockQuote(activeSymbol ?? '', { enabled: !(gameSocketLive && livePrice !== undefined) });
   const portfolio = usePortfolio(gameId);
   const place = usePlaceTrade(gameId);
   const { price, position } = usePositionView(activeSymbol, {
     portfolio: portfolio.data,
+    portfolioObservedAt: portfolio.dataUpdatedAt,
     quote: quote.data,
+    quoteObservedAt: quote.dataUpdatedAt,
     details: details.data,
+    detailsObservedAt: details.dataUpdatedAt,
   });
 
   // Undefined unless some source holds a market price: a holding carried at

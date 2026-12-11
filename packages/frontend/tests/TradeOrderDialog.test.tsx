@@ -23,6 +23,7 @@ import {
 } from '../src/api/stocks';
 import { usePortfolio, usePlaceTrade } from '../src/api/trades';
 import { useLiveStore } from '../src/stores/liveStore';
+import { useConnectionStore } from '../src/stores/connectionStore';
 import { TradeOrderDialog } from '../src/components/TradeOrderDialog';
 import { useToastStore } from '../src/components/ui/toast';
 
@@ -113,6 +114,7 @@ beforeEach(() => {
     pricesBySymbol: { [SYMBOL]: liveQuote },
     historyBySymbol: {},
   });
+  useConnectionStore.setState({ game: 'idle', global: 'idle' });
 });
 
 afterEach(() => {
@@ -516,15 +518,22 @@ describe('TradeOrderDialog', () => {
   // The dialog's wiring into the position view (whose own suite carries the
   // precedence rule). Live 101, REST quote 102, REST details 103, portfolio row 104.
   describe('current price', () => {
-    function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }) {
-      useLiveStore.setState({ pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101 } } : {} });
+    // `at` holds when this browser received each source; without it every source is untimed.
+    type Times = Record<'tickAt' | 'quoteAt' | 'detailsAt' | 'portfolioAt', number>;
+    function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }, at?: Times) {
+      useLiveStore.setState({
+        pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101, ...(at && { observedAt: at.tickAt }) } } : {},
+      });
       vi.mocked(useStockQuote).mockReturnValue({
         data: quote ? { ...liveQuote, price: 102 } : undefined,
+        dataUpdatedAt: at?.quoteAt,
       } as unknown as ReturnType<typeof useStockQuote>);
       vi.mocked(useStockDetails).mockReturnValue({
         data: details ? { symbol: SYMBOL, price: 103, fetchedAt: liveQuote.fetchedAt } : undefined,
+        dataUpdatedAt: at?.detailsAt,
       } as unknown as ReturnType<typeof useStockDetails>);
       vi.mocked(usePortfolio).mockReturnValue({
+        dataUpdatedAt: at?.portfolioAt,
         data: {
           cashBalance: 100_000,
           holdings: [
@@ -562,16 +571,43 @@ describe('TradeOrderDialog', () => {
       expect(pricePerShare()).toBe('$104.00');
     });
 
-    it('skips the REST quote fetch while a live tick prices the symbol', () => {
+    it('skips the REST quote fetch while the game socket is live and a tick prices the symbol', () => {
       seed({ live: true, quote: false, details: false });
+      useConnectionStore.setState({ game: 'live' });
       render(wrap(<TradeOrderDialog {...baseProps} />));
       expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: false });
     });
 
     it('fetches the REST quote when no live tick has landed', () => {
       seed({ live: false, quote: false, details: false });
+      useConnectionStore.setState({ game: 'live' });
       render(wrap(<TradeOrderDialog {...baseProps} />));
       expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: true });
+    });
+
+    // A tick kept through a reconnect stops moving; only the quote's poll can replace it.
+    it.each(['idle', 'connecting', 'reconnecting', 'offline'] as const)(
+      'fetches the REST quote while the game socket is %s, though a tick is kept',
+      (game) => {
+        seed({ live: true, quote: false, details: false });
+        useConnectionStore.setState({ game });
+        render(wrap(<TradeOrderDialog {...baseProps} />));
+        expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: true });
+      },
+    );
+
+    describe('while the game socket is not live', () => {
+      it.each([
+        { name: 'a quote refetched after the kept tick', at: { tickAt: 1_000, quoteAt: 61_000, detailsAt: 500, portfolioAt: 500 }, price: '$102.00' },
+        { name: 'details fetched after the kept tick', at: { tickAt: 1_000, quoteAt: 500, detailsAt: 61_000, portfolioAt: 500 }, price: '$103.00' },
+        { name: 'a portfolio refetched after the kept tick', at: { tickAt: 1_000, quoteAt: 500, detailsAt: 500, portfolioAt: 61_000 }, price: '$104.00' },
+        { name: 'the tick, when nothing arrived since', at: { tickAt: 61_000, quoteAt: 1_000, detailsAt: 1_000, portfolioAt: 1_000 }, price: '$101.00' },
+      ])('prices the ticket from $name', ({ at, price }) => {
+        seed({ live: true, quote: true, details: true }, at);
+        useConnectionStore.setState({ game: 'reconnecting' });
+        render(wrap(<TradeOrderDialog {...baseProps} />));
+        expect(pricePerShare()).toBe(price);
+      });
     });
   });
 

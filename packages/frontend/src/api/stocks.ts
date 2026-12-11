@@ -19,7 +19,7 @@ export function useStockSearch(q: string) {
 
 /**
  * Fetches a fresh quote for one symbol. Callers can disable the query
- * (e.g. when a live WebSocket tick is already on hand) via `opts.enabled`.
+ * (e.g. while the game socket is live and ticking the symbol) via `opts.enabled`.
  * Polled every 5 min as a stale-tab safety net — live in-game prices come
  * over the per-game WebSocket, not via this poll.
  */

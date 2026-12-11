@@ -120,6 +120,24 @@ describe('useGameSocket', () => {
       expect(useConnectionStore.getState().game).toBe('live');
     });
 
+    it('keeps one live socket under StrictMode, which runs every effect twice on mount', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <React.StrictMode>
+          <QueryClientProvider client={qc}>
+            <Harness symbols={['AAPL']} />
+          </QueryClientProvider>
+        </React.StrictMode>,
+      );
+      await tick(1);
+      await tick(500);
+
+      const alive = FakeWebSocket.instances.filter((ws) => ws.readyState !== FakeWebSocket.CLOSED);
+      expect(alive).toHaveLength(1);
+      expect(alive[0]?.sent).toEqual([subscribe(['AAPL'])]);
+      expect(useConnectionStore.getState().game).toBe('live');
+    });
+
     it('leaves no timer behind on unmount, even with a subscribe retry pending', async () => {
       const { view, ws } = await mountOpen(['AAPL']);
       act(() => ws.receive(subscribeRefused));

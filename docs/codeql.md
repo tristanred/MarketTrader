@@ -129,7 +129,7 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 | Query id | Invariant | Status |
 |---|---|---|
 | `plugin-order` | `registerWebsocket`/`registerOtel` precede every route mount in `buildApp` | Holds |
-| `unpaired-background-start` | Every start in `buildApp` is stopped from `onClose` | Holds |
+| `unpaired-background-start` | Every start in `buildApp` (worker, poller, heartbeat, `obj.start()`, `setInterval`) is stopped from `onClose`, or returned (or released by the returned handle) from a factory handed to a `BackgroundWork`'s `add` — whose own `start()` must then be stopped from `onClose` | Holds |
 | `uncleared-set-interval` | Other server `setInterval`s are unref'd or cleared | Holds |
 | `eager-metric-instrument` | Meters and instruments are never created at module load | Holds |
 | `span-not-ended` | Span callbacks end the span in `finally` and record failures in `catch` | Holds |

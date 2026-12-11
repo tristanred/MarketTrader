@@ -8,6 +8,7 @@ import { isUniqueConstraintError } from '../db/errors.js';
 import type { Watchlist } from '@markettrader/shared';
 import type { Limits } from '../limits/index.js';
 import { withPrivilegedIp } from '../limits/rate.js';
+import { KeyedLock } from '../limits/keyed-lock.js';
 
 const nameSchema = z
   .string()
@@ -101,12 +102,17 @@ async function loadWatchlistForUser(
  * Growth is capped by `WATCHLIST_MAX_PER_USER` and `WATCHLIST_MAX_ITEMS`; a
  * write past either answers 409. The rows are an input to the price poller's
  * per-tick symbol set, so an unbounded list is upstream load everyone shares.
- * `limits` enforces the per-user watchlist caps.
+ * `limits` enforces the per-user watchlist caps, each counted and inserted
+ * under a per-user lock so parallel writes cannot pass the same count.
  */
 export function watchlistRoutes(db: Db, limits: Limits) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { watchlists, watchlistItems } = schema;
+    // Holds each cap's count to its insert. A transaction would not: on Postgres
+    // at READ COMMITTED two of them both count below the cap and both insert.
+    // Exact within one process, which the single-host deployment provides.
+    const capLock = new KeyedLock();
 
     app.get('/watchlists', {
       onRequest: rawApp.authenticate,
@@ -182,9 +188,10 @@ export function watchlistRoutes(db: Db, limits: Limits) {
 
       // Checked only on the branch that inserts, so a user at the cap can still
       // fetch an existing list by name above.
-      await limits.enforcer.enforceCount(request, 'watchlists', db, { userId });
-
-      const [row] = await db.insert(watchlists).values({ userId, name }).returning();
+      const [row] = await capLock.run(userId, async () => {
+        await limits.enforcer.enforceCount(request, 'watchlists', db, { userId });
+        return db.insert(watchlists).values({ userId, name }).returning();
+      });
       if (!row) return reply.status(500).send({ error: 'Failed to create watchlist' });
       const loaded = await loadWatchlistForUser(db, row.id, userId);
       return reply.status(201).send(loaded);
@@ -276,15 +283,17 @@ export function watchlistRoutes(db: Db, limits: Limits) {
         if (!existing) return reply.status(404).send({ error: 'Watchlist not found' });
 
         if (!existing.symbols.includes(symbol)) {
-          await limits.enforcer.enforceCount(request, 'watchlistItems', db, { watchlistId });
-          try {
-            await db.insert(watchlistItems).values({ watchlistId, symbol });
-          } catch (err: unknown) {
-            // A parallel add of the same symbol won the unique index: the add is
-            // idempotent, so that is a success. Anything else (the list deleted
-            // mid-request, a locked database) must not come back as a 200.
-            if (!isUniqueConstraintError(err)) throw err;
-          }
+          await capLock.run(userId, async () => {
+            await limits.enforcer.enforceCount(request, 'watchlistItems', db, { watchlistId });
+            try {
+              await db.insert(watchlistItems).values({ watchlistId, symbol });
+            } catch (err: unknown) {
+              // A parallel add of the same symbol won the unique index: the add is
+              // idempotent, so that is a success. Anything else (the list deleted
+              // mid-request, a locked database) must not come back as a 200.
+              if (!isUniqueConstraintError(err)) throw err;
+            }
+          });
         }
         const updated = await loadWatchlistForUser(db, watchlistId, userId);
         return reply.status(200).send(updated);

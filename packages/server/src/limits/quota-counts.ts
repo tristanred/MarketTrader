@@ -1,4 +1,4 @@
-import { and, count, eq, gt, gte, inArray, min, ne } from 'drizzle-orm';
+import { and, count, eq, gt, gte, min, ne } from 'drizzle-orm';
 import type { LimitKey } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -6,6 +6,7 @@ import { LIMIT_CATALOGUE } from './catalogue.js';
 import { toIsoUtc } from './account.js';
 import type { ResolvedLimit } from './resolver.js';
 import { LimitExceededError } from './errors.js';
+import { orderIsOpen } from '../services/open-order.js';
 
 /** Anything that can run a select — the app `db` or an open transaction. */
 export type Reader = Pick<Db, 'select'>;
@@ -157,17 +158,14 @@ export async function countActiveGamesJoined(
   return Number(row?.n ?? 0);
 }
 
-/** Trade statuses that count as open orders — both are re-quoted every tick. */
-export const OPEN_ORDER_STATUSES = ['working', 'pending'] as const;
-
-/** {@link OPEN_ORDER_STATUSES} rows one game-player holds. */
+/** Open orders ({@link orderIsOpen}) one game-player holds. */
 export async function countOpenOrders(db: Reader, gamePlayerId: string): Promise<number> {
   const { trades } = schema;
   const [row] = await db
     .select({ n: count() })
     .from(trades)
     .where(
-      and(eq(trades.gamePlayerId, gamePlayerId), inArray(trades.status, [...OPEN_ORDER_STATUSES])),
+      and(eq(trades.gamePlayerId, gamePlayerId), orderIsOpen()),
     );
   return Number(row?.n ?? 0);
 }

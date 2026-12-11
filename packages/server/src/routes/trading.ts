@@ -14,18 +14,9 @@ import { isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
-import {
-  reservePendingTrade,
-  listPendingTrades,
-  cancelPendingTrade,
-  PendingTradeNotFoundError,
-} from '../services/pending-trade.js';
-import {
-  placeWorkingOrder,
-  cancelWorkingOrder,
-  listWorkingOrders,
-  WorkingOrderNotFoundError,
-} from '../services/working-order.js';
+import { reservePendingTrade, listPendingTrades } from '../services/pending-trade.js';
+import { placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
+import { cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
@@ -601,7 +592,12 @@ export function tradingRoutes(
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
         try {
-          const { cancelledIds } = await cancelWorkingOrder(db, gamePlayer.id, tradeId);
+          const { cancelledIds } = await cancelOpenOrder(db, {
+            gamePlayerId: gamePlayer.id,
+            tradeId,
+            reason: 'USER_CANCELLED',
+            status: 'working',
+          });
           if (registry) {
             for (const id of cancelledIds) {
               registry.broadcast(gameId, {
@@ -612,7 +608,7 @@ export function tradingRoutes(
           }
           return reply.status(204).send();
         } catch (err) {
-          if (err instanceof WorkingOrderNotFoundError) {
+          if (err instanceof OpenOrderNotFoundError) {
             return reply.status(404).send({ error: 'Working order not found' });
           }
           throw err;
@@ -671,9 +667,14 @@ export function tradingRoutes(
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
         try {
-          await cancelPendingTrade(db, gamePlayer.id, pendingId);
+          await cancelOpenOrder(db, {
+            gamePlayerId: gamePlayer.id,
+            tradeId: pendingId,
+            reason: 'USER_CANCELLED',
+            status: 'pending',
+          });
         } catch (err) {
-          if (err instanceof PendingTradeNotFoundError) {
+          if (err instanceof OpenOrderNotFoundError) {
             return reply.status(404).send({ error: 'Pending trade not found' });
           }
           throw err;

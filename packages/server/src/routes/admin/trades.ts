@@ -5,11 +5,8 @@ import { and, eq, gte, sql } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import {
-  cancelWorkingOrder,
-  WorkingOrderNotFoundError,
-} from '../../services/working-order.js';
-import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
+import { cancelOpenOrder, OpenOrderNotFoundError } from '../../services/order-lifecycle.js';
+import { isOpenOrderStatus } from '../../services/open-order.js';
 import { fillOpenOrder } from '../../services/trade.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
@@ -54,20 +51,16 @@ export function adminTradesRoutes(
 
       const [trade] = await db.select().from(trades).where(eq(trades.id, id)).limit(1);
       if (!trade) return reply.status(404).send({ error: 'Trade not found' });
-      if (trade.status !== 'working' && trade.status !== 'pending') {
+      if (!isOpenOrderStatus(trade.status)) {
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
 
-      // Both go through the service that placed the reservation, so whatever
-      // the order holds (cash for a buy, shares for a sell) is released with it.
+      // Through the one cancel, so whatever the order holds (cash for a buy,
+      // shares for a sell) is released with it.
       try {
-        if (trade.status === 'working') {
-          await cancelWorkingOrder(db, trade.gamePlayerId, id, 'admin_cancel');
-        } else {
-          await cancelPendingTrade(db, trade.gamePlayerId, id, 'admin_cancel');
-        }
+        await cancelOpenOrder(db, { gamePlayerId: trade.gamePlayerId, tradeId: id, reason: 'admin_cancel' });
       } catch (err) {
-        if (err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError) {
+        if (err instanceof OpenOrderNotFoundError) {
           return reply.status(409).send({ error: 'race_lost' });
         }
         throw err;
@@ -96,7 +89,7 @@ export function adminTradesRoutes(
 
       const [trade] = await db.select().from(trades).where(eq(trades.id, id)).limit(1);
       if (!trade) return reply.status(404).send({ error: 'Trade not found' });
-      if (trade.status !== 'working' && trade.status !== 'pending') {
+      if (!isOpenOrderStatus(trade.status)) {
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
 

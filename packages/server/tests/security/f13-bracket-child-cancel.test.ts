@@ -4,10 +4,10 @@ import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   placeWorkingOrder,
-  cancelWorkingOrder,
   evaluateTriggers,
 } from '../../src/services/working-order.js';
 import { schema } from '../../src/db/index.js';
+import { cancelOpenOrder } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -81,8 +81,8 @@ describe('cancelling a filled bracket’s children', () => {
 
     const cashAfterEntry = await cashOf(db, gamePlayerId);
 
-    await cancelWorkingOrder(db, gamePlayerId, tp.id);
-    await cancelWorkingOrder(db, gamePlayerId, sl.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: tp.id, reason: 'USER_CANCELLED' });
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: sl.id, reason: 'USER_CANCELLED' });
 
     // Only the entry ever reserved. Cancelling the children must leave the
     // position and the balance exactly as the entry fill left them.
@@ -117,8 +117,8 @@ describe('cancelling a filled bracket’s children', () => {
     const cashAfterEntry = await cashOf(db, gamePlayerId);
     const qtyAfterEntry = await qtyOf(db, gamePlayerId, 'SHRT');
 
-    await cancelWorkingOrder(db, gamePlayerId, tp.id);
-    await cancelWorkingOrder(db, gamePlayerId, sl.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: tp.id, reason: 'USER_CANCELLED' });
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: sl.id, reason: 'USER_CANCELLED' });
 
     expect(await cashOf(db, gamePlayerId)).toBe(cashAfterEntry);
     expect(await qtyOf(db, gamePlayerId, 'SHRT')).toBe(qtyAfterEntry);

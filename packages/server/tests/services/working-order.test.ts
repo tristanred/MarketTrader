@@ -5,18 +5,16 @@ import { expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   placeWorkingOrder,
-  cancelWorkingOrder,
   evaluateTriggers,
-  expireDayOrders,
   availableCash,
   availableShares,
   listWorkingOrders,
-  getOpenOrderSymbols,
-  WorkingOrderNotFoundError,
 } from '../../src/services/working-order.js';
 import { TradeError } from '../../src/providers/index.js';
 import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { schema } from '../../src/db/index.js';
+import { OpenOrderNotFoundError, cancelOpenOrder, expireDayOrders } from '../../src/services/order-lifecycle.js';
+import { getOpenOrderSymbols } from '../../src/services/open-order.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -365,7 +363,7 @@ describe('cancelWorkingOrder', () => {
       timeInForce: 'day',
       limitPrice: 100,
     });
-    await cancelWorkingOrder(db, gamePlayerId, order!.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: order!.id, reason: 'USER_CANCELLED' });
     expect(await getCash(db, gamePlayerId)).toBe(10000);
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
     expect(row?.status).toBe('cancelled');
@@ -384,7 +382,7 @@ describe('cancelWorkingOrder', () => {
       timeInForce: 'day',
       limitPrice: 110,
     });
-    await cancelWorkingOrder(db, gamePlayerId, order!.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: order!.id, reason: 'USER_CANCELLED' });
     expect(await getHolding(db, gamePlayerId, 'AAPL')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
     expect(await availableShares(db, gamePlayerId, 'AAPL')).toBe(10);
   });
@@ -405,7 +403,7 @@ describe('cancelWorkingOrder', () => {
       stopPrice: 70,
     });
 
-    await cancelWorkingOrder(db, gamePlayerId, order!.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: order!.id, reason: 'USER_CANCELLED' });
 
     // The old model re-created the row at the stop price, with no open date.
     expect(await getHolding(db, gamePlayerId, 'COST')).toMatchObject({
@@ -431,7 +429,7 @@ describe('cancelWorkingOrder', () => {
     const corrupt = { reservedQuantity: 0 };
     await db.update(schema.portfolios).set(corrupt).where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
 
-    await expect(cancelWorkingOrder(db, gamePlayerId, order!.id)).rejects.toBeInstanceOf(HoldingInvariantError);
+    await expect(cancelOpenOrder(db, { gamePlayerId, tradeId: order!.id, reason: 'USER_CANCELLED' })).rejects.toBeInstanceOf(HoldingInvariantError);
 
     // Nothing was repaired or clamped: the order is still open, the holding as it was.
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
@@ -440,11 +438,11 @@ describe('cancelWorkingOrder', () => {
     await discardCorruptPlayer(db, gamePlayerId);
   });
 
-  it('throws WorkingOrderNotFoundError for unknown id', async () => {
+  it('throws OpenOrderNotFoundError for unknown id', async () => {
     const { db, gamePlayerId } = await seed();
     await expect(
-      cancelWorkingOrder(db, gamePlayerId, 'nonexistent'),
-    ).rejects.toBeInstanceOf(WorkingOrderNotFoundError);
+      cancelOpenOrder(db, { gamePlayerId, tradeId: 'nonexistent', reason: 'USER_CANCELLED' }),
+    ).rejects.toBeInstanceOf(OpenOrderNotFoundError);
   });
 });
 
@@ -727,7 +725,7 @@ describe('evaluateTriggers — bracket', () => {
       stopLossPrice: 90,
     });
     const parent = orders.find((o) => o.bracketRole === 'entry')!;
-    const result = await cancelWorkingOrder(db, gamePlayerId, parent.id);
+    const result = await cancelOpenOrder(db, { gamePlayerId, tradeId: parent.id, reason: 'USER_CANCELLED' });
     expect(result.cancelledIds).toHaveLength(3);
     const rows = await db
       .select()

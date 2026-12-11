@@ -7,6 +7,7 @@ import { TradeError } from '../providers/index.js';
 import { meters, tracer } from '../observability/telemetry.js';
 import { applyTradeStats, applyPositionCloseStats } from './game-player-stats.js';
 import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
+import { orderIsOpen } from './open-order.js';
 import {
   addShares,
   availableShares,
@@ -330,12 +331,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
           reservedPrice: null,
           reservedCash: null,
         })
-        .where(
-          and(
-            eq(trades.id, openOrder.tradeId),
-            sql`${trades.status} IN ('working', 'pending')`,
-          ),
-        )
+        .where(and(eq(trades.id, openOrder.tradeId), orderIsOpen()))
         .returning();
       if (!updated) {
         throw new TradeError(

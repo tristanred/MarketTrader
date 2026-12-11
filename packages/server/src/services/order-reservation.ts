@@ -1,7 +1,8 @@
-import { and, eq, gt, inArray } from 'drizzle-orm';
+import { and, eq, gt } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { HoldingsTx } from './holdings.js';
+import { orderIsOpen } from './open-order.js';
 
 /** The two `trades` columns that decide whether an open order took anything at placement. */
 export interface ReservationKeyed {
@@ -28,7 +29,7 @@ export async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise
   const [row] = await tx
     .select({ id: trades.id })
     .from(trades)
-    .where(and(eq(trades.id, tradeId), inArray(trades.status, ['pending', 'working'])))
+    .where(and(eq(trades.id, tradeId), orderIsOpen()))
     .limit(1);
   return row != null;
 }
@@ -61,7 +62,7 @@ export async function findReservationDrift(db: Db): Promise<ReservationDrift[]> 
       bracketRole: trades.bracketRole,
     })
     .from(trades)
-    .where(and(inArray(trades.status, ['pending', 'working']), eq(trades.direction, 'sell')));
+    .where(and(orderIsOpen(), eq(trades.direction, 'sell')));
 
   const positions = new Map<string, ReservationDrift>();
   for (const order of openSells) {

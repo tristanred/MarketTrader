@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { schema } from '../../db/index.js';
-import { cancelPendingTrade } from '../../services/pending-trade.js';
+import { cancelOpenOrder } from '../../services/order-lifecycle.js';
+import { orderIsOpen } from '../../services/open-order.js';
 
 declare const db: any;
 const { gamePlayers, trades } = schema;
@@ -37,9 +38,14 @@ export async function prebuiltWhere(id: string) {
   await db.update(trades).set({ status: 'cancelled' }).where(cond);
 }
 
+// POSITIVE (one result, both statuses): the shared open-order predicate.
+export async function sharedPredicateCancel(id: string) {
+  await db.update(trades).set({ status: 'cancelled' }).where(and(eq(trades.id, id), orderIsOpen()));
+}
+
 // NEGATIVE: uses the helper.
 export async function viaHelper(gamePlayerId: string, id: string) {
-  await cancelPendingTrade(db, gamePlayerId, id);
+  await cancelOpenOrder(db, { gamePlayerId, tradeId: id, reason: 'admin_cancel' });
 }
 
 // NEGATIVE: reversal of an executed trade (status checked before, where has no open status).

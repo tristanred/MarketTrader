@@ -9,9 +9,9 @@ import { MockMarketStatusProvider } from '../../helpers/mock-market-status.js';
 import { RuntimeConfig } from '../../../src/config/runtime-config.js';
 import { placeWorkingOrder } from '../../../src/services/working-order.js';
 import { reservePendingTrade } from '../../../src/services/pending-trade.js';
-import { expireDayOrders } from '../../../src/services/working-order.js';
 import { executeTrade, fillOpenOrder } from '../../../src/services/trade.js';
 import { runPendingOrdersTick } from '../../../src/workers/pending-orders.js';
+import { expireDayOrders } from '../../../src/services/order-lifecycle.js';
 
 const START = 10_000;
 
@@ -203,9 +203,10 @@ describe('order lifecycle — rules that live in one path only', () => {
     expect((await holdingOf(gamePlayerId, symbol))?.reservedQuantity).toBe(3);
   });
 
-  // Claim 5: the expiry sweep selects pending rows but cancels through a path
-  // that only matches working ones. Latent: no pending row carries expiresAt.
-  it.fails('an expired pending order is cancelled and refunded', async () => {
+  // The expiry sweep used to select pending rows but cancel through a path that
+  // matched only working ones, skipping them silently. Latent while no pending
+  // row carries expiresAt.
+  it('an expired pending order is cancelled and refunded', async () => {
     const { gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     const pending = await reservePendingTrade(db, {
@@ -226,5 +227,48 @@ describe('order lifecycle — rules that live in one path only', () => {
     expect(cancelledIds).toContain(pending.id);
     expect((await tradeOf(pending.id)).status).toBe('cancelled');
     expect(await cashOf(gamePlayerId)).toBe(START);
+  });
+
+  // Owner decision: each player DELETE route cancels only its own stage. A
+  // pending id sent to the working route (or the reverse) is a 404, although
+  // one cancel now serves both.
+  it('each player cancel route refuses the other stage with its own 404 (pinned)', async () => {
+    const { gameId, gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    const pending = await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 1,
+      reservedPrice: 100,
+    });
+    const [working] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 10,
+    });
+
+    const viaWorking = await app.inject({
+      method: 'DELETE',
+      url: `/games/${gameId}/trades/${pending.id}`,
+      headers: auth(),
+    });
+    expect(viaWorking.statusCode).toBe(404);
+    expect(viaWorking.json()).toEqual({ error: 'Working order not found' });
+
+    const viaPending = await app.inject({
+      method: 'DELETE',
+      url: `/games/${gameId}/trades/pending/${working!.id}`,
+      headers: auth(),
+    });
+    expect(viaPending.statusCode).toBe(404);
+    expect(viaPending.json()).toEqual({ error: 'Pending trade not found' });
+
+    expect((await tradeOf(pending.id)).status).toBe('pending');
+    expect((await tradeOf(working!.id)).status).toBe('working');
   });
 });

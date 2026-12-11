@@ -5,14 +5,13 @@ import { expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   reservePendingTrade,
-  cancelPendingTrade,
   settlePendingTrades,
   listPendingTrades,
-  PendingTradeNotFoundError,
 } from '../../src/services/pending-trade.js';
 import { TradeError } from '../../src/providers/index.js';
 import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { schema } from '../../src/db/index.js';
+import { OpenOrderNotFoundError, cancelOpenOrder } from '../../src/services/order-lifecycle.js';
 
 type TestDb = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -158,7 +157,7 @@ describe('cancelPendingTrade', () => {
       quantity: 5,
       reservedPrice: 100,
     });
-    await cancelPendingTrade(db, gamePlayerId, pending.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
     const [player] = await db
       .select({ cash: schema.gamePlayers.cashBalance })
       .from(schema.gamePlayers)
@@ -184,7 +183,7 @@ describe('cancelPendingTrade', () => {
       quantity: 4,
       reservedPrice: 110,
     });
-    await cancelPendingTrade(db, gamePlayerId, pending.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
     expect(await holdingOf(db, gamePlayerId)).toMatchObject({ quantity: 10, reservedQuantity: 0, avgCostBasis: 90 });
   });
 
@@ -200,7 +199,7 @@ describe('cancelPendingTrade', () => {
       reservedPrice: 110,
     });
 
-    await cancelPendingTrade(db, gamePlayerId, pending.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
 
     // The old model re-created the row at the order's reference price (110).
     expect(await holdingOf(db, gamePlayerId)).toMatchObject({
@@ -211,11 +210,11 @@ describe('cancelPendingTrade', () => {
     });
   });
 
-  it('throws PendingTradeNotFoundError for unknown id', async () => {
+  it('throws OpenOrderNotFoundError for unknown id', async () => {
     const { db, gamePlayerId } = await seed();
     await expect(
-      cancelPendingTrade(db, gamePlayerId, 'nonexistent'),
-    ).rejects.toBeInstanceOf(PendingTradeNotFoundError);
+      cancelOpenOrder(db, { gamePlayerId, tradeId: 'nonexistent', reason: 'USER_CANCELLED' }),
+    ).rejects.toBeInstanceOf(OpenOrderNotFoundError);
   });
 });
 

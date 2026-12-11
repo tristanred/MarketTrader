@@ -19,7 +19,6 @@ import { LIMIT_CATALOGUE, isLimitKey } from '../../limits/catalogue.js';
 import { isMatureUser, isPrivilegedConnection, maturityEndsAt } from '../../limits/policy.js';
 import { loadAccount, toIsoUtc, type RequestAccount } from '../../limits/account.js';
 import {
-  OPEN_ORDER_STATUSES,
   countActiveGamesJoined,
   countActiveGamesOwned,
   countGamesCreatedSince,
@@ -28,6 +27,7 @@ import {
   countStockAnalysesSince,
   windowStart,
 } from '../../limits/quota-counts.js';
+import { orderIsOpen } from '../../services/open-order.js';
 import {
   topConsumers,
   userDenials,
@@ -124,7 +124,7 @@ export function adminLimitsRoutes(
       .select({ c: count() })
       .from(trades)
       .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-      .where(and(eq(gamePlayers.userId, userId), inArray(trades.status, [...OPEN_ORDER_STATUSES])))
+      .where(and(eq(gamePlayers.userId, userId), orderIsOpen()))
       .groupBy(trades.gamePlayerId);
     return rows.reduce((m, r) => Math.max(m, Number(r.c)), 0);
   }

@@ -7,9 +7,9 @@ import { nextSessionClose } from '../../src/services/market-calendar.js';
 import {
   placeWorkingOrder,
   evaluateTriggers,
-  expireDayOrders,
 } from '../../src/services/working-order.js';
 import { schema } from '../../src/db/index.js';
+import { expireDayOrders } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 

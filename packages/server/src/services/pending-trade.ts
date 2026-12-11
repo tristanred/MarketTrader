@@ -8,8 +8,8 @@ import { fillOpenOrder, validateBuy, validateSell, type ExecuteTradeResult } fro
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { isOrderOpen } from './order-reservation.js';
-import { availableShares, HoldingInvariantError, releaseShares, reserveShares } from './holdings.js';
+import { availableShares, reserveShares } from './holdings.js';
+import { cancelOpenOrder, OpenOrderNotFoundError } from './order-lifecycle.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
 export interface ReservePendingParams {
@@ -44,7 +44,7 @@ function rowToPending(row: typeof schema.trades.$inferSelect): PendingTrade {
  * `quantity × reservedPrice` from the player's cash to prevent double-spending.
  * For a sell, reserves the shares on the holding so they can't be sold twice;
  * they stay in the holding until the order fills. The lock is released by
- * either {@link cancelPendingTrade} or {@link settlePendingTrades}.
+ * either {@link cancelOpenOrder} or {@link settlePendingTrades}.
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` /
  *   `INVALID_QUANTITY` / `INVALID_SYMBOL` on validation failure, and
@@ -108,14 +108,6 @@ export async function reservePendingTrade(
   });
 }
 
-/** A pending trade was not found, or was not owned by the caller. */
-export class PendingTradeNotFoundError extends Error {
-  constructor() {
-    super('Pending trade not found');
-    this.name = 'PendingTradeNotFoundError';
-  }
-}
-
 /**
  * Lists pending trades for a player in the order they were placed (oldest first).
  */
@@ -131,68 +123,6 @@ export async function listPendingTrades(
   return rows
     .sort((a, b) => a.placedAt.localeCompare(b.placedAt))
     .map(rowToPending);
-}
-
-/**
- * Cancels a pending trade and reverses its reservation: refunds cash for a buy
- * or releases the reserved shares of a sell. The row is kept with
- * `status='cancelled'`, `cancelledAt` and `cancelReason` (`reason`) set so the
- * lifecycle is auditable.
- *
- * @throws {PendingTradeNotFoundError} if no pending row matches the (gamePlayerId, id)
- *   pair, or if the row stopped being pending before this call could claim it.
- * @throws {HoldingInvariantError} if a sell's shares are not reserved on its holding.
- */
-export async function cancelPendingTrade(
-  db: Db,
-  gamePlayerId: string,
-  pendingId: string,
-  reason = 'USER_CANCELLED',
-): Promise<void> {
-  const { gamePlayers, trades } = schema;
-
-  await db.transaction(async (tx) => {
-    // Ownership and status are read inside the transaction, and the terminal
-    // flip repeats the `pending` predicate — so a second cancel (or the
-    // settlement worker) racing this one refunds nothing rather than twice.
-    const [row] = await tx
-      .select()
-      .from(trades)
-      .where(
-        and(
-          eq(trades.id, pendingId),
-          eq(trades.gamePlayerId, gamePlayerId),
-          eq(trades.status, 'pending'),
-        ),
-      )
-      .limit(1);
-    if (!row) throw new PendingTradeNotFoundError();
-
-    if (row.direction === 'buy') {
-      const refund = Number(row.reservedCash ?? 0);
-      await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
-        .where(eq(gamePlayers.id, gamePlayerId));
-    } else {
-      try {
-        await releaseShares(tx, { gamePlayerId, symbol: row.symbol }, row.quantity);
-      } catch (err) {
-        // A settle that committed first has already sold these shares.
-        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
-          throw new PendingTradeNotFoundError();
-        }
-        throw err;
-      }
-    }
-
-    const flipped = await tx
-      .update(trades)
-      .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: reason })
-      .where(and(eq(trades.id, pendingId), eq(trades.status, 'pending')))
-      .returning({ id: trades.id });
-    if (flipped.length === 0) throw new PendingTradeNotFoundError();
-  });
 }
 
 /** Outcome of a single pending-trade settlement attempt. */
@@ -252,11 +182,11 @@ export async function settlePendingTrades(
       if (err instanceof TradeError && err.code === 'INSUFFICIENT_FUNDS') {
         const reason = 'INSUFFICIENT_FUNDS_AT_SETTLE';
         try {
-          await cancelPendingTrade(db, row.gamePlayerId, row.id, reason);
+          await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason });
           outcomes.push({ kind: 'cancelled', pendingId: row.id, reason });
         } catch (cancelErr) {
           // Gone already: a cancel or another settle got there first.
-          if (!(cancelErr instanceof PendingTradeNotFoundError)) {
+          if (!(cancelErr instanceof OpenOrderNotFoundError)) {
             outcomes.push({ kind: 'failed', pendingId: row.id, error: cancelErr });
           }
         }

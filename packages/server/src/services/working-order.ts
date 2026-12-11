@@ -1,4 +1,4 @@
-import { eq, and, gte, inArray, sql, isNull, or } from 'drizzle-orm';
+import { eq, and, gte, inArray, sql, isNull } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type {
@@ -15,13 +15,8 @@ import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
-import {
-  availableShares as availableSharesOf,
-  HoldingInvariantError,
-  releaseShares,
-  reserveShares,
-} from './holdings.js';
+import { availableShares as availableSharesOf, reserveShares } from './holdings.js';
+import { cancelOpenOrder, OpenOrderNotFoundError } from './order-lifecycle.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -419,118 +414,6 @@ export async function placeWorkingOrder(
   });
 }
 
-/** A working order was not found, or was not owned by the caller. */
-export class WorkingOrderNotFoundError extends Error {
-  constructor() {
-    super('Working order not found');
-    this.name = 'WorkingOrderNotFoundError';
-  }
-}
-
-/**
- * Cancels a working order and reverses its reservation: refunds cash for a
- * buy or releases the reserved shares of a sell. If the order is a bracket parent
- * that hasn't filled, the two children are cancelled in the same transaction.
- * Cancelling a bracket child leaves the sibling and parent untouched.
- *
- * @throws {WorkingOrderNotFoundError} if no matching working row exists.
- * @throws {HoldingInvariantError} if a sell's shares are not reserved on its holding.
- */
-export async function cancelWorkingOrder(
-  db: Db,
-  gamePlayerId: string,
-  tradeId: string,
-  reason = 'USER_CANCELLED',
-): Promise<{ cancelledIds: string[] }> {
-  const { gamePlayers, trades } = schema;
-  const cancelledIds: string[] = [];
-
-  await db.transaction(async (tx) => {
-    const [row] = await tx
-      .select()
-      .from(trades)
-      .where(
-        and(
-          eq(trades.id, tradeId),
-          eq(trades.gamePlayerId, gamePlayerId),
-          eq(trades.status, 'working'),
-        ),
-      )
-      .limit(1);
-    if (!row) throw new WorkingOrderNotFoundError();
-
-    await releaseReservation(tx, row);
-    const updated = await tx
-      .update(trades)
-      .set({
-        status: 'cancelled',
-        cancelledAt: new Date().toISOString(),
-        cancelReason: reason,
-      })
-      .where(and(eq(trades.id, tradeId), eq(trades.status, 'working')))
-      .returning({ id: trades.id });
-    if (updated.length === 0) throw new WorkingOrderNotFoundError();
-    cancelledIds.push(tradeId);
-
-    // If this is a bracket parent that never filled, cancel both children.
-    if (row.bracketRole === 'entry') {
-      const children = await tx
-        .select()
-        .from(trades)
-        .where(and(eq(trades.parentTradeId, tradeId), eq(trades.status, 'working')));
-      for (const c of children) {
-        await tx
-          .update(trades)
-          .set({
-            status: 'cancelled',
-            cancelledAt: new Date().toISOString(),
-            cancelReason: 'PARENT_CANCELLED',
-          })
-          .where(and(eq(trades.id, c.id), eq(trades.status, 'working')));
-        cancelledIds.push(c.id);
-      }
-    }
-  });
-
-  return { cancelledIds };
-
-  /**
-   * Refunds cash (buy) or releases reserved shares (sell) for a working row.
-   * No-op for bracket take-profit/stop-loss children: only the entry ever
-   * reserves, so a child has nothing of its own to give back.
-   */
-  async function releaseReservation(
-    tx: Parameters<Parameters<Db['transaction']>[0]>[0],
-    row: TradeRow,
-  ): Promise<void> {
-    // Bracket children rest without a reservation of their own — placement
-    // neither deducts cash nor reserves shares for them (see the insert block
-    // in `placeWorkingOrder`), and `fillOpenOrder` takes their shares at fill
-    // from the same predicate. Gating on the *parent's* status instead would
-    // release shares/cash the row never took.
-    if (!holdsOwnReservation(row)) return;
-
-    if (row.direction === 'buy' && row.reservedCash != null) {
-      const refund = Number(row.reservedCash);
-      await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
-        .where(eq(gamePlayers.id, row.gamePlayerId));
-    } else if (row.direction === 'sell') {
-      try {
-        await releaseShares(tx, { gamePlayerId: row.gamePlayerId, symbol: row.symbol }, row.quantity);
-      } catch (err) {
-        // A fill that committed first has already sold these shares; that is
-        // the ordinary lost race, not a broken holding.
-        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
-          throw new WorkingOrderNotFoundError();
-        }
-        throw err;
-      }
-    }
-  }
-}
-
 /**
  * Returns true when `quote` satisfies the trigger condition of a working row.
  * Caller is responsible for skipping rows whose parent isn't yet executed.
@@ -734,52 +617,16 @@ export async function evaluateTriggers(
       const reason =
         err.code === 'INSUFFICIENT_SHARES' ? 'INSUFFICIENT_SHARES_AT_FILL' : 'INSUFFICIENT_FUNDS_AT_FILL';
       try {
-        await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason);
+        await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason });
         outcomes.push({ kind: 'cancelled', tradeId: row.id, reason, gamePlayerId: row.gamePlayerId });
       } catch (cancelErr) {
         // Not found: already cancelled by a concurrent request.
-        if (!(cancelErr instanceof WorkingOrderNotFoundError)) outcomes.push(failed(cancelErr));
+        if (!(cancelErr instanceof OpenOrderNotFoundError)) outcomes.push(failed(cancelErr));
       }
     }
   }
 
   return outcomes;
-}
-
-/**
- * Marks every `working` or `pending` order whose `expiresAt` is in the past
- * as cancelled, releasing reservations. Called at the top of each worker tick.
- * An order that cannot be cancelled is returned in `failures` and does not stop
- * the others from expiring.
- */
-export async function expireDayOrders(
-  db: Db,
-  now = new Date().toISOString(),
-): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
-  const { trades } = schema;
-  const expired = await db
-    .select()
-    .from(trades)
-    .where(
-      and(
-        or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-        sql`${trades.expiresAt} IS NOT NULL`,
-        sql`${trades.expiresAt} < ${now}`,
-      ),
-    );
-
-  const cancelledIds: string[] = [];
-  const failures: Array<{ tradeId: string; error: unknown }> = [];
-  for (const row of expired) {
-    try {
-      const result = await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'TIF_EXPIRED');
-      cancelledIds.push(...result.cancelledIds);
-    } catch (err) {
-      if (err instanceof WorkingOrderNotFoundError) continue;
-      failures.push({ tradeId: row.id, error: err });
-    }
-  }
-  return { cancelledIds, failures };
 }
 
 /**
@@ -798,25 +645,4 @@ export async function listWorkingOrders(
   return rows
     .sort((a, b) => a.placedAt.localeCompare(b.placedAt))
     .map(rowToWorkingOrder);
-}
-
-/**
- * Returns the distinct symbols that have at least one open order (working or
- * pending) in an active game. Used by the price-poller to make sure stops/
- * limits get evaluated even when their owner is offline.
- */
-export async function getOpenOrderSymbols(db: Db): Promise<string[]> {
-  const { games, trades } = schema;
-  const rows = await db
-    .selectDistinct({ symbol: trades.symbol })
-    .from(trades)
-    .innerJoin(schema.gamePlayers, eq(trades.gamePlayerId, schema.gamePlayers.id))
-    .innerJoin(games, eq(schema.gamePlayers.gameId, games.id))
-    .where(
-      and(
-        eq(games.status, 'active'),
-        or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-      ),
-    );
-  return rows.map((r) => r.symbol);
 }

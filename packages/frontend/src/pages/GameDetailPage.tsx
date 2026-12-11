@@ -192,8 +192,9 @@ function ArenaBody({
   // Selected-symbol quote: subscribe only to the selected symbol's live tick
   // (not the whole prices map) so ticks on other symbols don't re-render
   // the parent. The price follows the position view's precedence; the day's
-  // change and O/H/L/V come from whichever quote object is current — the live
-  // tick, else the REST quote — and are absent while only the holding prices it.
+  // change and O/H/L/V come from the quote object that won it, so a tick kept
+  // through a reconnect does not pair its old change with a fresher quote's
+  // price. They are absent while only the holding prices it.
   const liveTick = useLiveStore((s) =>
     selectedSymbol ? s.pricesBySymbol[selectedSymbol] : undefined,
   );
@@ -201,8 +202,9 @@ function ArenaBody({
   const { price, position } = usePositionView(selectedSymbol, {
     portfolio: portfolioData,
     quote: freshQuote.data,
+    quoteObservedAt: freshQuote.dataUpdatedAt,
   });
-  const quoted = liveTick ?? freshQuote.data;
+  const quoted = price?.source === 'quote' ? freshQuote.data : (liveTick ?? freshQuote.data);
   const quoteData:
     | { last: number; changeAbs?: number; changePct?: number; delayed: boolean }
     | { noQuote: true }

@@ -71,6 +71,34 @@ describe('resolveMarketPrice', () => {
     expect(resolveMarketPrice({ details: at(97) }, UNPRICED)).toEqual({ value: 97, source: 'details', delayed: false });
   });
 
+  describe('recency', () => {
+    // Observation times in ms: when this browser received each price.
+    const seen = (price: number, observedAt: number | undefined, stale?: boolean) => ({
+      ...at(price, stale),
+      observedAt,
+    });
+
+    it.each<[string, PriceInputs, number, string]>([
+      ['a tick kept while the socket is down loses to a fresher quote', { live: seen(101, 1_000), quote: seen(102, 61_000) }, 102, 'quote'],
+      ['a tick that just arrived beats a quote fetched a minute ago', { live: seen(101, 61_000), quote: seen(102, 1_000) }, 101, 'live'],
+      ['fresher details beat an older tick and quote', { live: seen(101, 1_000), quote: seen(102, 2_000), details: seen(103, 3_000) }, 103, 'details'],
+      ['equal times fall back to the fixed order', { live: seen(101, 5_000), quote: seen(102, 5_000) }, 101, 'live'],
+      ['untimed sources fall back to the fixed order', { live: at(101), quote: at(102), details: at(103) }, 101, 'live'],
+      ['an untimed source counts as oldest', { live: at(101), quote: seen(102, 1) }, 102, 'quote'],
+    ])('%s', (_, prices, value, source) => {
+      expect(resolveMarketPrice(prices, HOLDING)).toMatchObject({ value, source });
+    });
+
+    it("takes the winner's staleness", () => {
+      expect(resolveMarketPrice({ live: seen(101, 1_000), quote: seen(102, 2_000, true) })?.delayed).toBe(true);
+      expect(resolveMarketPrice({ live: seen(101, 1_000, true), quote: seen(102, 2_000) })?.delayed).toBe(false);
+    });
+
+    it('never weighs the holding server price against a timed source', () => {
+      expect(resolveMarketPrice({ live: seen(101, 1) }, HOLDING)?.source).toBe('live');
+    });
+  });
+
   describe('delayed', () => {
     it.each<[string, PriceInputs, EnrichedHolding, boolean]>([
       ['a fresh tick', { live: at(101) }, HOLDING, false],

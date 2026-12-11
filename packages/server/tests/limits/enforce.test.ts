@@ -15,19 +15,20 @@ const subject: LimitSubject = { account: mature, ip: '198.51.100.1' };
 function setup() {
   const config = RuntimeConfig.fromEnvironment({
     LIMITS_ENABLED: true,
-    LIMIT_ACTIVE_GAMES_OWNED: 2,
-    LIMIT_GAMES_CREATED_PER_WEEK: 2,
+    LIMIT_WS_CONNECTIONS_PER_USER: 2,
+    LIMIT_API_REQUESTS_PER_MINUTE: 2,
   });
   const resolver = new LimitResolver(config, { get: async () => undefined });
   const recordDenial = vi.fn();
   return { enforcer: new LimitEnforcer(resolver, recordDenial), recordDenial };
 }
 
+// Keys counted from rows go through enforceCount; tests/limits/counts.test.ts covers them.
 describe('LimitEnforcer', () => {
   it('admits while usage is below the max', async () => {
     const { enforcer, recordDenial } = setup();
     await expect(
-      enforcer.enforceFor(subject, 'activeGamesOwned', async () => 1),
+      enforcer.enforceFor(subject, 'wsConnections', async () => 1),
     ).resolves.toBeUndefined();
     expect(recordDenial).not.toHaveBeenCalled();
   });
@@ -35,22 +36,22 @@ describe('LimitEnforcer', () => {
   it('throws LimitExceededError at the max and records the denial', async () => {
     const { enforcer, recordDenial } = setup();
     const err = await enforcer
-      .enforceFor(subject, 'activeGamesOwned', async () => 2)
+      .enforceFor(subject, 'wsConnections', async () => 2)
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(LimitExceededError);
     expect((err as LimitExceededError).resolved).toMatchObject({
-      key: 'activeGamesOwned',
+      key: 'wsConnections',
       max: 2,
       basis: 'base',
     });
-    expect(recordDenial).toHaveBeenCalledWith(subject, 'activeGamesOwned');
+    expect(recordDenial).toHaveBeenCalledWith(subject, 'wsConnections');
     expect((err as LimitExceededError).recorded).toBe(true);
   });
 
   it('carries retryAfter from the option', async () => {
     const { enforcer } = setup();
     const err = await enforcer
-      .enforceFor(subject, 'gamesCreated', async () => 2, { retryAfter: async () => 3600 })
+      .enforceFor(subject, 'apiRequests', async () => 2, { retryAfter: async () => 3600 })
       .catch((e: unknown) => e);
     expect((err as LimitExceededError).retryAfterSeconds).toBe(3600);
   });
@@ -58,7 +59,7 @@ describe('LimitEnforcer', () => {
   it('never counts for an admin', async () => {
     const { enforcer } = setup();
     const count = vi.fn(async () => 1_000);
-    await enforcer.enforceFor({ account: admin, ip: '198.51.100.1' }, 'activeGamesOwned', count);
+    await enforcer.enforceFor({ account: admin, ip: '198.51.100.1' }, 'wsConnections', count);
     expect(count).not.toHaveBeenCalled();
   });
 });

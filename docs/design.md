@@ -363,9 +363,10 @@ Every abuse control is a **limit** with a key (`LimitKey`, `packages/shared/src/
 - Trades, cancels and code lookups: `@fastify/rate-limit`, keyed per user, sized by the resolver (`rateLimitFor`). The two cancel routes share one `app.rateLimit` handler, so they draw on one budget.
 - API requests: the in-memory `UsageTracker`, from a global `preHandler`.
 - `subscribe` frames: a per-user `SlidingWindowCounter` inside the `/games/:id/live` route, shared across that user's sockets.
-- Quotas and the game/watchlist caps: `limits.enforcer.enforce(...)`, counting the real rows (`limits/quota-counts.ts`).
-- Stock analyses: `limits.enforcer.enforceFor(...)` over the user's `ok` rows in `stock_analyses`. It runs with no transaction, while the user is marked busy for the whole generation (ADR-019).
-- Open orders: `assertOpenOrderCapacity` inside the order's transaction, with the resolver's max, on both the working and the pending path.
+- Every key has one entry in `LIMIT_COUNTS` (`limits/quota-counts.ts`) saying how it is counted. Enforcement and the admin usage figure both read it, so they cannot drift apart.
+- Quotas and the game/watchlist caps: `limits.enforcer.enforceCount(request, key, reader, ids)`, which counts the real rows through the key's entry and takes `Retry-After` from the oldest row still in the window. The watchlist caps count and insert under a per-user `KeyedLock`, as registration does per address. Game create and join are enforced just before the insert, with no lock (one user racing their own requests can overshoot by one).
+- Stock analyses: `limits.enforcer.enforceCountFor(...)` over the user's `ok` rows in `stock_analyses`. It runs with no transaction, while the user is marked busy for the whole generation (ADR-019).
+- Open orders: `assertOpenOrderCapacity` inside the order's transaction, with the resolver's max, on both the working and the pending path. It counts through the `openOrders` entry but checks `open + rows to insert`, because a bracket inserts three.
 - Sockets: `admitConnection` (`ws/limits.ts`) against both live registries at upgrade.
 
 **How a refusal looks:**
@@ -395,7 +396,7 @@ The first three are checked on `POST /games` (400 `{ error }`, an input error ra
   - the top consumers over 24 h or 7 d, by requests or by denials
   - every active override
 - Each user's admin page has a "Limits & usage" card:
-  - effective limit, basis, and usage. `used` is null where it cannot be attributed to the user: the plugin-backed rates (trades, cancels, code lookups), `wsSubscribes`, and the per-IP registration quota. `apiRequests` is the only rate with a value.
+  - effective limit, basis, and usage. `used` is the count enforcement reads (`usedBy`), one query per key. A per-game or per-list cap shows its fullest scope, and open orders count only games still running, since an ended game refuses every order. `used` is null where no count can be read: the plugin-backed rates (trades, cancels, code lookups), `wsSubscribes`, and the per-IP registration quota for an account with no recorded registration address. `apiRequests` is the only rate with a value.
   - the override editor
   - the registration IP, with the other accounts registered from it
   - 7-day request volume by route

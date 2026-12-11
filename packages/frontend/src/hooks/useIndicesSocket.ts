@@ -5,7 +5,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { ReconnectController, attachResumeListeners } from '@/lib/reconnect';
 import type { IndexQuote, LiveWsMessage } from '@markettrader/shared';
 import { TICKER_TAPE_QUERY_KEY } from '@/api/systemSettings';
-import { isStaleCredentialClose, wsAuthProtocols } from '@/lib/wsAuth';
+import { classifyClose, wsAuthProtocols } from '@/lib/wsAuth';
 import { tryRefresh } from '@/lib/api';
 
 /** Stable React Query key for the live indices cache. */
@@ -83,7 +83,7 @@ export function useIndicesSocket(): void {
         if (cancelled) return;
         // See useGameSocket: an established socket closed with 1008 means the
         // access token expired, and only a fresh one gets it back.
-        if (isStaleCredentialClose(evt?.code, openedAt)) {
+        if (evt !== undefined && classifyClose(evt.code, openedAt) === 'credential-stale') {
           setStatus('global', 'reconnecting');
           void tryRefresh();
           return;

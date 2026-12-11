@@ -8,7 +8,7 @@ import { tradeKeys } from '@/api/trades';
 import { leaderboardHistoryKeys } from '@/api/leaderboard-history';
 import { toast } from '@/components/ui/toast';
 import { useAchievementUnlockStream } from './useAchievementUnlockStream';
-import { isStaleCredentialClose, wsAuthProtocols } from '@/lib/wsAuth';
+import { classifyClose, wsAuthProtocols } from '@/lib/wsAuth';
 import { tryRefresh } from '@/lib/api';
 import type { WsClientEvent, WsServerEvent } from '@markettrader/shared';
 
@@ -197,7 +197,7 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
         // would not fix — back off normally so it can reach `offline`. A frame
         // this socket sent and the server refused carries its own code and
         // takes the backoff path too.
-        if (isStaleCredentialClose(evt?.code, openedAt)) {
+        if (evt !== undefined && classifyClose(evt.code, openedAt) === 'credential-stale') {
           setStatus('game', 'reconnecting');
           void tryRefresh();
           return;

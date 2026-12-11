@@ -18,6 +18,7 @@ import {
 } from '../../src/ws/close-codes.js';
 import {
   createWsSessions,
+  MAX_FRAMES_DURING_ADMISSION,
   type WsSession,
   type WsSessionRegistry,
 } from '../../src/ws/session.js';
@@ -382,6 +383,63 @@ describe('the WebSocket session', () => {
       authorizeHold.open();
 
       expect((await closed).code).toBe(WS_POLICY_CLOSE_CODE);
+      expect(applied.get(user.userId)).toBeUndefined();
+    });
+
+    it('applies every frame up to the admission queue bound', async () => {
+      const user = await makeUser('session-window-at-bound');
+      authorizeHold = new Hold();
+      const client = connect(user.token);
+      await waitForOpen(client);
+      await authorizeHold.reached;
+
+      const frames = Array.from({ length: MAX_FRAMES_DURING_ADMISSION }, (_, i) => `n${i}`);
+      await sendAndDeliver(client, frames.map(note));
+      authorizeHold.open();
+
+      await until(
+        () => (applied.get(user.userId)?.length ?? 0) === frames.length,
+        'frames applied',
+      );
+      expect(applied.get(user.userId)).toEqual(frames);
+      expect(await staysOpen(client, 50)).toBe(true);
+      client.close();
+      await serverSocketsDrained();
+    });
+
+    it('closes with 4400 once admitted when admission overflowed its queue', async () => {
+      const user = await makeUser('session-window-overflow');
+      authorizeHold = new Hold();
+      const client = connect(user.token);
+      await waitForOpen(client);
+      await authorizeHold.reached;
+
+      const closed = waitForClose(client);
+      const flood = Array.from({ length: MAX_FRAMES_DURING_ADMISSION + 3 }, (_, i) => note(`n${i}`));
+      await sendAndDeliver(client, flood);
+      // Not judged before the credential decision.
+      expect(await staysOpen(client, 50)).toBe(true);
+      authorizeHold.open();
+
+      expect(await closed).toEqual({ code: WS_INVALID_FRAME_CLOSE_CODE, reason: 'Too many frames' });
+      await serverSocketsDrained();
+      expect(applied.get(user.userId)).toBeUndefined();
+    });
+
+    it('still answers 1008 when a refused admission overflowed its queue', async () => {
+      const user = await makeUser('session-window-overflow-refused');
+      refused.add(user.userId);
+      authorizeHold = new Hold();
+      const client = connect(user.token);
+      await waitForOpen(client);
+      await authorizeHold.reached;
+
+      const closed = waitForClose(client);
+      const flood = Array.from({ length: MAX_FRAMES_DURING_ADMISSION + 3 }, (_, i) => note(`n${i}`));
+      await sendAndDeliver(client, flood);
+      authorizeHold.open();
+
+      expect(await closed).toEqual({ code: WS_POLICY_CLOSE_CODE, reason: 'Refused by route' });
       expect(applied.get(user.userId)).toBeUndefined();
     });
 

@@ -16,6 +16,14 @@ import {
 } from './close-codes.js';
 import { admitConnection, type WsLimitDeps, type WsSubject } from './limits.js';
 
+/**
+ * Frames a socket may send while its admission is in flight. A browser sends
+ * one `subscribe` from `onopen`, plus a debounced re-send if its symbols change
+ * during a slow admission; past this the peer is flooding, and an accepted one
+ * is closed with {@link WS_INVALID_FRAME_CLOSE_CODE}.
+ */
+export const MAX_FRAMES_DURING_ADMISSION = 8;
+
 /** Claims read off the upgrade credential. `exp` is seconds since the epoch. */
 interface AccessClaims {
   id: string;
@@ -215,33 +223,55 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
     // `message` listener is attached — the browser sends its first `subscribe`
     // from `onopen`, well inside admission.
     let frames: Promise<void> = Promise.resolve();
+    // Chained so frames apply in arrival order, and only after admission:
+    // nothing is validated, counted or answered before the credential
+    // decision. A refused admission has already answered 1008, so queued
+    // frames are simply dropped with the socket.
+    const afterAdmission = (step: (session: WsSession<G>) => Promise<void> | void): void => {
+      frames = frames
+        .then(() => admission.catch(() => null))
+        .then(async (session) => {
+          // A frame queued behind a close — an invalid frame's, the sweep's,
+          // or the peer's — must not spend the route's budget on a dead socket.
+          if (!session || socket.readyState !== 1 /* OPEN */) return;
+          await step(session);
+        })
+        .catch((err: unknown) => {
+          app.log.error({ err }, `${spec.name} frame handling failed`);
+        });
+    };
+    let admitting = true;
+    let queuedDuringAdmission = 0;
+    let overflowed = false;
     socket.on('message', (raw: Buffer) => {
       try {
         const { inbound } = spec;
         // A route that accepts no frames ignores them, as `/ws/live` always has.
         if (!inbound) return;
-        // Chained so frames apply in arrival order, and only after admission:
-        // nothing is validated, counted or answered before the credential
-        // decision. A failed admission is reported once by `accept`'s caller,
-        // so queued frames are simply dropped with the socket.
-        frames = frames
-          .then(() => admission.catch(() => null))
-          .then(async (session) => {
-            // A frame queued behind a close — an invalid frame's, the sweep's,
-            // or the peer's — must not spend the route's budget on a dead socket.
-            if (!session || socket.readyState !== 1 /* OPEN */) return;
-            const frame = decodeFrame(inbound.schema, raw);
-            if (frame === undefined) {
-              // No legitimate client sends one, and answering nothing lets a
-              // peer keep probing for free.
-              closeSocket(socket, WS_INVALID_FRAME_CLOSE_CODE, 'Invalid frame');
-              return;
-            }
-            await inbound.apply(session, frame);
-          })
-          .catch((err: unknown) => {
-            app.log.error({ err }, `${spec.name} frame handling failed`);
-          });
+        if (admitting) {
+          if (overflowed) return;
+          if (queuedDuringAdmission === MAX_FRAMES_DURING_ADMISSION) {
+            // Stop retaining frames now; the verdict still waits for the
+            // credential decision, so a refused peer hears 1008, not this.
+            overflowed = true;
+            afterAdmission(() => {
+              closeSocket(socket, WS_INVALID_FRAME_CLOSE_CODE, 'Too many frames');
+            });
+            return;
+          }
+          queuedDuringAdmission += 1;
+        }
+        afterAdmission(async (session) => {
+          if (overflowed) return;
+          const frame = decodeFrame(inbound.schema, raw);
+          if (frame === undefined) {
+            // No legitimate client sends one, and answering nothing lets a
+            // peer keep probing for free.
+            closeSocket(socket, WS_INVALID_FRAME_CLOSE_CODE, 'Invalid frame');
+            return;
+          }
+          await inbound.apply(session, frame);
+        });
       } catch (err) {
         app.log.error({ err }, `${spec.name} frame handling failed`);
       }
@@ -257,7 +287,9 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
     socket.on('error', end);
 
     admission = admit(socket, request);
-    const session = await admission;
+    const session = await admission.finally(() => {
+      admitting = false;
+    });
     if (session && spec.onAdmitted) await spec.onAdmitted(session);
   }
 

@@ -38,8 +38,9 @@ function subscribeKey(symbols: string[]): string {
 
 /**
  * Keeps the per-game live socket open, puts price ticks into the live store and
- * every other game event through {@link applyGameEvent}, and sends a
- * `subscribe` message once a changed symbol list settles.
+ * every other game event — bar another player's order, which it ignores —
+ * through {@link applyGameEvent}, and sends a `subscribe` message once a
+ * changed symbol list settles.
  * The connection itself — reconnects, status on the `game` channel, credential
  * refresh — is {@link useLiveSocket}'s. The live store is cleared when `gameId`
  * changes or on unmount, never on a reconnect or a new token.

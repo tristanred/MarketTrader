@@ -168,6 +168,91 @@ describe('useGameSocket', () => {
     expect(MockWebSocket.instances).toHaveLength(2);
   });
 
+  it('backs off instead of refreshing when an established socket sent a frame the server refused', async () => {
+    render(withQueryClient(<Harness symbols={['AAPL']} />));
+    await tick(0);
+    await tick(10_000);
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => ws.closeWith(4400));
+    expect(vi.mocked(tryRefresh)).not.toHaveBeenCalled();
+    expect(useConnectionStore.getState().game).toBe('reconnecting');
+    await tick(1_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
+  it('reaches offline when every attempt is refused with 1008 straight after open', async () => {
+    render(withQueryClient(<Harness symbols={['AAPL']} />));
+    await tick(0);
+    // 1 initial + 10 retries; the 11th refusal finds the budget spent.
+    for (let i = 0; i < 11; i++) {
+      const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+      await act(async () => ws.closeWith(1008));
+      // Exactly the backoff delay, then the open the fake schedules a tick
+      // later, so the next socket is refused the moment it opens.
+      await tick(Math.min(1_000 * 2 ** i, 30_000));
+      await tick(1);
+    }
+    expect(vi.mocked(tryRefresh)).not.toHaveBeenCalled();
+    expect(MockWebSocket.instances).toHaveLength(11);
+    expect(useConnectionStore.getState().game).toBe('offline');
+  });
+
+  it('reconnects on the refreshed token at once, with a fresh attempt budget', async () => {
+    vi.mocked(tryRefresh).mockImplementationOnce(async () => {
+      useAuthStore.setState({ token: 'jwt-new' });
+      return true;
+    });
+    render(withQueryClient(<Harness symbols={['AAPL']} />));
+    await tick(0);
+    // Three failed cycles: the next backoff delay would be 8s.
+    for (let i = 0; i < 3; i++) await failOneCycle();
+    expect(MockWebSocket.instances).toHaveLength(4);
+
+    await tick(10_000);
+    await act(async () => MockWebSocket.instances[3]!.closeWith(1008));
+    expect(vi.mocked(tryRefresh)).toHaveBeenCalledTimes(1);
+    await tick(0);
+    expect(MockWebSocket.instances).toHaveLength(5);
+    expect(MockWebSocket.instances[4]!.protocols).toEqual([WS_AUTH_SUBPROTOCOL, 'jwt-new']);
+    expect(useConnectionStore.getState().game).toBe('live');
+
+    // The token change rebuilt the backoff state, so the next drop waits 1s.
+    await act(async () => MockWebSocket.instances[4]!.close());
+    await tick(1_000);
+    expect(MockWebSocket.instances).toHaveLength(6);
+  });
+
+  it('keeps counting attempts when a socket drops just short of the stability window', async () => {
+    render(withQueryClient(<Harness symbols={['AAPL']} />));
+    await tick();
+    await act(async () => MockWebSocket.instances[0]!.close());
+    await tick(1_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    await tick(29_999);
+    await act(async () => MockWebSocket.instances[1]!.close());
+    await tick(1_999);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await tick(1);
+    expect(MockWebSocket.instances).toHaveLength(3);
+  });
+
+  it('clears the live store when the token changes, not only when the game does', async () => {
+    render(withQueryClient(<Harness symbols={['AAPL']} />));
+    await tick(0);
+    act(() => {
+      MockWebSocket.instances[0]!.receive({
+        event: 'price_update',
+        data: [{ symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-12T00:00:00Z' }],
+      });
+    });
+    expect(useLiveStore.getState().pricesBySymbol['AAPL']?.price).toBe(200);
+
+    // A REST 401 elsewhere rotates the token; today that resets the live view.
+    act(() => useAuthStore.setState({ token: 'jwt-rotated' }));
+    expect(useLiveStore.getState().pricesBySymbol['AAPL']).toBeUndefined();
+  });
+
   it('debounces subscribe sends while the symbol set is changing', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrap = (symbols: string[]) => (

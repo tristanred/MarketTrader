@@ -183,6 +183,76 @@ describe('useIndicesSocket', () => {
     expect(MockSocket.instances).toHaveLength(2);
   });
 
+  it('backs off instead of refreshing when an established socket sent a frame the server refused', async () => {
+    const qc = new QueryClient();
+    renderHook(() => useIndicesSocket(), { wrapper: wrapper(qc) });
+    await tick(0);
+    await tick(10_000);
+    await act(async () => MockSocket.instances[0]!.closeWith(4400));
+    expect(vi.mocked(tryRefresh)).not.toHaveBeenCalled();
+    expect(useConnectionStore.getState().global).toBe('reconnecting');
+    await tick(1_000);
+    expect(MockSocket.instances).toHaveLength(2);
+  });
+
+  it('backs off instead of refreshing when 1008 lands right after open, and reaches offline', async () => {
+    const qc = new QueryClient();
+    renderHook(() => useIndicesSocket(), { wrapper: wrapper(qc) });
+    await tick(0);
+    // 1 initial + 10 retries; the 11th refusal finds the budget spent.
+    for (let i = 0; i < 11; i++) {
+      const socket = MockSocket.instances[MockSocket.instances.length - 1]!;
+      await act(async () => socket.closeWith(1008));
+      // Exactly the backoff delay, then the open the fake schedules a tick
+      // later, so the next socket is refused the moment it opens.
+      await tick(Math.min(1_000 * 2 ** i, 30_000));
+      await tick(1);
+    }
+    expect(vi.mocked(tryRefresh)).not.toHaveBeenCalled();
+    expect(MockSocket.instances).toHaveLength(11);
+    expect(useConnectionStore.getState().global).toBe('offline');
+  });
+
+  it('reconnects on the refreshed token at once, with a fresh attempt budget', async () => {
+    vi.mocked(tryRefresh).mockImplementationOnce(async () => {
+      useAuthStore.setState({ token: 'tok-new' });
+      return true;
+    });
+    const qc = new QueryClient();
+    renderHook(() => useIndicesSocket(), { wrapper: wrapper(qc) });
+    await tick(0);
+    for (let i = 0; i < 3; i++) await failOneCycle();
+    expect(MockSocket.instances).toHaveLength(4);
+
+    await tick(10_000);
+    await act(async () => MockSocket.instances[3]!.closeWith(1008));
+    expect(vi.mocked(tryRefresh)).toHaveBeenCalledTimes(1);
+    await tick(0);
+    expect(MockSocket.instances).toHaveLength(5);
+    expect(MockSocket.instances[4]!.protocols).toEqual([WS_AUTH_SUBPROTOCOL, 'tok-new']);
+    expect(useConnectionStore.getState().global).toBe('live');
+
+    await act(async () => MockSocket.instances[4]!.close());
+    await tick(1_000);
+    expect(MockSocket.instances).toHaveLength(6);
+  });
+
+  it('keeps counting attempts when a socket drops just short of the stability window', async () => {
+    const qc = new QueryClient();
+    renderHook(() => useIndicesSocket(), { wrapper: wrapper(qc) });
+    await tick();
+    await act(async () => MockSocket.instances[0]!.close());
+    await tick(1_000);
+    expect(MockSocket.instances).toHaveLength(2);
+
+    await tick(29_999);
+    await act(async () => MockSocket.instances[1]!.close());
+    await tick(1_999);
+    expect(MockSocket.instances).toHaveLength(2);
+    await tick(1);
+    expect(MockSocket.instances).toHaveLength(3);
+  });
+
   it('does not open a socket when there is no auth token', () => {
     useAuthStore.setState({ token: null, user: null });
     const qc = new QueryClient();

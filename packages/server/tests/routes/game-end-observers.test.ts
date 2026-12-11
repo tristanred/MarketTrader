@@ -196,7 +196,7 @@ describe('end of game, observed first by any route', () => {
     }, { timeout: 2_000 });
   });
 
-  it('POST /games accepts dates wholly in the past and ends the game during creation', async () => {
+  it('POST /games refuses dates wholly in the past, so no game ends during creation', async () => {
     const solo = await register('end-solo');
     const res = await app.inject({
       method: 'POST',
@@ -209,13 +209,10 @@ describe('end of game, observed first by any route', () => {
         startingBalance: 10_000,
       },
     });
-    expect(res.statusCode).toBe(201);
-    expect(res.json<{ status: string }>().status).toBe('ended');
-    const gameId = res.json<{ id: string }>().id;
-    // The lone creator finishes first: champion with no opponent.
-    await vi.waitFor(async () => {
-      expect(await championUnlocks(gameId)).toHaveLength(1);
-    }, { timeout: 2_000 });
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toMatch(/endDate must be in the future/);
+    const owned = await db.select().from(schema.games).where(eq(schema.games.createdBy, solo.userId));
+    expect(owned).toHaveLength(0);
   });
 
   it('two concurrent observers run the effects once', async () => {

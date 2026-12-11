@@ -65,6 +65,8 @@ export async function runPendingOrdersTick(deps: {
   for (const o of settleOutcomes) {
     if (o.kind === 'failed') {
       logger?.error({ err: o.error, tradeId: o.pendingId }, 'pending order failed to settle; left pending');
+    } else {
+      meters.pendingOrdersSettled.add(1, { outcome: o.kind === 'executed' ? 'filled' : 'cancelled' });
     }
   }
   for (const o of triggerOutcomes) {
@@ -83,7 +85,16 @@ export async function runPendingOrdersTick(deps: {
   if (!announcer) return;
 
   for (const o of settleOutcomes) {
-    if (o.kind === 'executed') await announcer.announce({ kind: 'filled', result: o.result, origin: 'settler' });
+    if (o.kind === 'executed') {
+      await announcer.announce({ kind: 'filled', result: o.result, origin: 'settler' });
+    } else if (o.kind === 'cancelled') {
+      await announcer.announce({
+        kind: 'cancelled',
+        gamePlayerId: o.gamePlayerId,
+        tradeIds: [o.pendingId],
+        reason: o.reason,
+      });
+    }
   }
 
   for (const o of triggerOutcomes) {

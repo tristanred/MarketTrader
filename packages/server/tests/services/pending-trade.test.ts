@@ -301,6 +301,7 @@ describe('settlePendingTrades', () => {
       kind: 'cancelled',
       pendingId: pending.id,
       reason: 'INSUFFICIENT_FUNDS_AT_SETTLE',
+      gamePlayerId,
     });
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
     expect(row?.cancelReason).toBe('INSUFFICIENT_FUNDS_AT_SETTLE');

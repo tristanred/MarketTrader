@@ -193,7 +193,7 @@ describe('order outcomes — what each transition announces', () => {
       expect(settledOutcomes()).toContain('filled');
     });
 
-    it('a settle fill does the same, but meters nothing (gap 5)', async () => {
+    it('a settle fill does the same, and meters filled', async () => {
       const { gameId, headers } = await seedGame();
       await placePending(gameId, headers);
       await tick();
@@ -203,7 +203,7 @@ describe('order outcomes — what each transition announces', () => {
           expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
         ),
       );
-      expect(settledOutcomes()).toEqual([]);
+      expect(settledOutcomes()).toContain('filled');
     });
 
     it('an admin force-execute does the same', async () => {
@@ -288,15 +288,17 @@ describe('order outcomes — what each transition announces', () => {
       expect(settledOutcomes()).toContain('expired');
     });
 
-    it('a pending order cancelled at settle sends nothing and meters nothing (gaps 4, 5)', async () => {
+    it('a pending order cancelled at settle sends order_cancelled and meters cancelled', async () => {
       const { gameId, headers } = await seedGame();
       const pendingId = await placePending(gameId, headers, 60);
       provider.setQuote('AAPL', { price: 200 });
       await tick();
       const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pendingId));
       expect(row?.cancelReason).toBe('INSUFFICIENT_FUNDS_AT_SETTLE');
-      expect(socketNames(gameId)).toEqual([]);
-      expect(settledOutcomes()).toEqual([]);
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId: pendingId, reason: 'INSUFFICIENT_FUNDS_AT_SETTLE' }) },
+      ]);
+      expect(settledOutcomes()).toContain('cancelled');
     });
 
     it('a bracket whose entry cannot fill announces the entry but not its children (gap 6)', async () => {

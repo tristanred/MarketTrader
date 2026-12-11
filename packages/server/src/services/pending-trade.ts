@@ -198,7 +198,7 @@ export async function cancelPendingTrade(
 /** Outcome of a single pending-trade settlement attempt. */
 export type SettleOutcome =
   | { kind: 'executed'; trade: Trade; result: ExecuteTradeResult }
-  | { kind: 'cancelled'; pendingId: string; reason: string }
+  | { kind: 'cancelled'; pendingId: string; reason: string; gamePlayerId: string }
   /** The fill threw something unexpected; the order is still pending and will be retried. */
   | { kind: 'failed'; pendingId: string; error: unknown };
 
@@ -253,7 +253,7 @@ export async function settlePendingTrades(
         const reason = 'INSUFFICIENT_FUNDS_AT_SETTLE';
         try {
           await cancelPendingTrade(db, row.gamePlayerId, row.id, reason);
-          outcomes.push({ kind: 'cancelled', pendingId: row.id, reason });
+          outcomes.push({ kind: 'cancelled', pendingId: row.id, reason, gamePlayerId: row.gamePlayerId });
         } catch (cancelErr) {
           // Gone already: a cancel or another settle got there first.
           if (!(cancelErr instanceof PendingTradeNotFoundError)) {

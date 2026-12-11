@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
-import { applyGameEvent, type GameEventScope } from '../../src/api/game-events';
+import { applyGameEvent, isAnotherPlayersOrder, type GameEventScope } from '../../src/api/game-events';
 import { gameKeys } from '../../src/api/games';
 import { tradeKeys } from '../../src/api/trades';
 import { leaderboardHistoryKeys } from '../../src/api/leaderboard-history';
@@ -126,12 +126,34 @@ describe('applyGameEvent', () => {
     });
   });
 
-  describe('order_placed', () => {
-    it("refreshes only the working list for someone else's order", () => {
-      expect(staleAfter({ event: 'order_placed', data: by(THEM) })).toEqual(['working']);
+  // The server will send order events only to the order's owner. Until it
+  // does, another player's arrives with their id and must change nothing.
+  describe("another player's order", () => {
+    const theirs = [
+      { event: 'order_placed', data: by(THEM) },
+      { event: 'order_cancelled', data: by(THEM) },
+      { event: 'order_triggered', data: by(THEM) },
+    ] as const;
+
+    it.each(theirs)('$event refreshes nothing and writes nothing', (e) => {
+      expect(staleAfter(e)).toEqual([]);
+      expect(qc.getQueryData(keys.detail)).toEqual(detail);
     });
 
-    it("refreshes the viewer's open orders, buying power and leaderboard row, not their executed history", () => {
+    it.each(theirs)('$event is nobody’s own before sign-in', (e) => {
+      applyGameEvent(qc, { gameId: GAME, viewerUserId: null }, e);
+      expect((Object.keys(keys) as Name[]).filter((n) => qc.getQueryState(keys[n])?.isInvalidated)).toEqual([]);
+    });
+
+    it('is told apart from the viewer’s own', () => {
+      expect(theirs.every((e) => isAnotherPlayersOrder(scope, e))).toBe(true);
+      expect(theirs.some((e) => isAnotherPlayersOrder(scope, { ...e, data: by(ME) }))).toBe(false);
+      expect(isAnotherPlayersOrder(scope, { event: 'trade_executed', data: by(THEM) })).toBe(false);
+    });
+  });
+
+  describe("the viewer's own order", () => {
+    it('order_placed refreshes their open orders, buying power and leaderboard row, not their executed history', () => {
       expect(staleAfter({ event: 'order_placed', data: by(ME) })).toEqual([
         'detail',
         'pending',
@@ -139,18 +161,8 @@ describe('applyGameEvent', () => {
         'working',
       ]);
     });
-  });
 
-  describe('order_cancelled', () => {
-    it("refreshes open orders and the portfolio for anyone's cancel", () => {
-      expect(staleAfter({ event: 'order_cancelled', data: by(THEM) })).toEqual([
-        'pending',
-        'portfolio',
-        'working',
-      ]);
-    });
-
-    it("also refreshes the viewer's leaderboard row for their own", () => {
+    it('order_cancelled refreshes the same', () => {
       expect(staleAfter({ event: 'order_cancelled', data: by(ME) })).toEqual([
         'detail',
         'pending',
@@ -158,10 +170,10 @@ describe('applyGameEvent', () => {
         'working',
       ]);
     });
-  });
 
-  it('order_triggered refreshes the working list', () => {
-    expect(staleAfter({ event: 'order_triggered', data: by(THEM) })).toEqual(['working']);
+    it('order_triggered refreshes the working list', () => {
+      expect(staleAfter({ event: 'order_triggered', data: by(ME) })).toEqual(['working']);
+    });
   });
 
   it("achievement_unlocked refreshes this game's feed and every player's view of it", () => {

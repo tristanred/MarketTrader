@@ -26,6 +26,22 @@ export interface GameEventScope {
   viewerUserId: string | null;
 }
 
+type OrderEvent = Extract<GameEvent, { event: 'order_placed' | 'order_cancelled' | 'order_triggered' }>;
+
+function isOrderEvent(e: GameEvent): e is OrderEvent {
+  return e.event === 'order_placed' || e.event === 'order_cancelled' || e.event === 'order_triggered';
+}
+
+/**
+ * True for an event about someone else's resting or queued order. Those are
+ * private: the server is to send them only to the owner, and until it does
+ * the client ignores them outright — no cache effect, no toast. Before
+ * sign-in no order is the viewer's.
+ */
+export function isAnotherPlayersOrder(scope: GameEventScope, e: GameEvent): boolean {
+  return isOrderEvent(e) && (scope.viewerUserId === null || e.data.playerId !== scope.viewerUserId);
+}
+
 /**
  * Brings the query cache up to date with one game event: writes what the event
  * carries and marks stale what it does not. Idempotent, so the same outcome
@@ -39,6 +55,7 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
   const stale = (queryKey: QueryKey) => void qc.invalidateQueries({ queryKey, exact: true });
   const staleFamily = (queryKey: QueryKey) => void qc.invalidateQueries({ queryKey });
   const own = (playerId: string) => scope.viewerUserId !== null && playerId === scope.viewerUserId;
+  if (isAnotherPlayersOrder(scope, e)) return;
 
   switch (e.event) {
     case 'leaderboard_update':
@@ -63,20 +80,18 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
       return;
     case 'order_placed':
       stale(tradeKeys.working(gameId));
-      if (own(e.data.playerId)) {
-        stale(tradeKeys.pending(gameId));
-        // The order holds cash or shares: buying power, the "N in orders"
-        // marks and the viewer's leaderboard cash all move, and the server
-        // broadcasts no leaderboard for a placement.
-        stale(tradeKeys.portfolio(gameId));
-        stale(gameKeys.detail(gameId));
-      }
+      stale(tradeKeys.pending(gameId));
+      // The order holds cash or shares: buying power, the "N in orders"
+      // marks and the viewer's leaderboard cash all move, and the server
+      // broadcasts no leaderboard for a placement.
+      stale(tradeKeys.portfolio(gameId));
+      stale(gameKeys.detail(gameId));
       return;
     case 'order_cancelled':
       stale(tradeKeys.working(gameId));
       stale(tradeKeys.pending(gameId));
       stale(tradeKeys.portfolio(gameId));
-      if (own(e.data.playerId)) stale(gameKeys.detail(gameId));
+      stale(gameKeys.detail(gameId));
       return;
     case 'order_triggered':
       stale(tradeKeys.working(gameId));

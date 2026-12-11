@@ -9,6 +9,7 @@ import { useConnectionStore } from '../src/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL, WS_CREDENTIAL_STALE_AFTER_MS, WS_POLICY_CLOSE_CODE } from '../src/lib/wsAuth';
 import { tryRefresh } from '../src/lib/api';
 import { captureException } from '../src/lib/posthog';
+import { toast } from '../src/components/ui/toast';
 import { gameKeys } from '../src/api/games';
 import { tradeKeys } from '../src/api/trades';
 import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
@@ -20,6 +21,8 @@ vi.mock('../src/lib/api', async (importOriginal) => {
 });
 
 vi.mock('../src/lib/posthog', () => ({ captureException: vi.fn() }));
+
+vi.mock('../src/components/ui/toast', () => ({ toast: vi.fn() }));
 
 function withQueryClient(children: React.ReactNode, qc?: QueryClient) {
   const client = qc ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -66,6 +69,7 @@ describe('useGameSocket', () => {
     FakeWebSocket.install();
     vi.mocked(tryRefresh).mockClear();
     vi.mocked(captureException).mockClear();
+    vi.mocked(toast).mockClear();
     useAuthStore.setState({ token: 'jwt-abc', user: { id: 'u1', username: 'alice', groups: [] }, ready: true });
     useLiveStore.getState().reset();
     useConnectionStore.setState({ game: 'idle', global: 'idle', retryNonce: 0 });
@@ -392,6 +396,28 @@ describe('useGameSocket', () => {
       // The signed-in user is `u1` (see beforeEach); `playerId` on the frame is a user id.
       act(() => ws.receive(orderPlacedBy('u1')));
       expect(qc.getQueryState(tradeKeys.portfolio('game-1'))?.isInvalidated).toBe(true);
+    });
+
+    // Other players' resting orders are private: the server will stop sending
+    // them, and until then nothing on screen may react to one.
+    it("ignores another player's order event entirely, and toasts the viewer's own trigger", async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(tradeKeys.working('game-1'), { seeded: true });
+      render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+      await tick(1);
+      const ws = FakeWebSocket.latest();
+      const triggeredFor = (playerId: string) => ({
+        event: 'order_triggered',
+        data: { playerId, tradeId: 'abcdef1234', triggerPrice: 101.5 },
+      });
+
+      act(() => ws.receive(triggeredFor('someone-else')));
+      expect(toast).not.toHaveBeenCalled();
+      expect(qc.getQueryState(tradeKeys.working('game-1'))?.isInvalidated).toBe(false);
+
+      act(() => ws.receive(triggeredFor('u1')));
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(qc.getQueryState(tradeKeys.working('game-1'))?.isInvalidated).toBe(true);
     });
 
     it('drops a malformed frame without throwing or reporting it', async () => {

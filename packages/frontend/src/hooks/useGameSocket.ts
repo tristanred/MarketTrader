@@ -2,7 +2,7 @@ import { useEffect, useRef, type MutableRefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuthStore } from '@/stores/authStore';
 import { useLiveStore } from '@/stores/liveStore';
-import { applyGameEvent } from '@/api/game-events';
+import { applyGameEvent, isAnotherPlayersOrder } from '@/api/game-events';
 import { toast } from '@/components/ui/toast';
 import { useAchievementUnlockStream } from './useAchievementUnlockStream';
 import { useLiveSocket } from './useLiveSocket';
@@ -121,6 +121,8 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
       }, SUBSCRIBE_RETRY_MS);
       return;
     }
+    const scope = { gameId, viewerUserId: myUserIdRef.current };
+    if (isAnotherPlayersOrder(scope, parsed)) return;
     if (parsed.event === 'order_triggered') {
       toast({
         title: 'Stop triggered',
@@ -130,7 +132,7 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
     } else if (parsed.event === 'achievement_unlocked') {
       handleAchievementUnlockRef.current(parsed.data);
     }
-    applyGameEvent(qcRef.current, { gameId, viewerUserId: myUserIdRef.current }, parsed);
+    applyGameEvent(qcRef.current, scope, parsed);
   };
 
   const socketRef = useLiveSocket('game', gameId ? `/api/games/${gameId}/live` : null, {

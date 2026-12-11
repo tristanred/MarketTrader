@@ -57,15 +57,19 @@ export interface WsInbound<G, F> {
   apply(session: WsSession<G>, frame: F): Promise<void>;
 }
 
-/** What a socket route supplies; everything else about the session is {@link createWsSessions}'s. */
-export interface WsSessionSpec<G, F> {
+/**
+ * What a socket route supplies; everything else about the session is
+ * {@link createWsSessions}'s. `R` is the route's request type, so `authorize`
+ * can read typed params.
+ */
+export interface WsSessionSpec<G, F, R extends FastifyRequest = FastifyRequest> {
   /** Log prefix, e.g. `ws` → "ws revalidation sweep failed". */
   name: string;
   /** Per-IP upgrades per minute, before the privileged-IP multiplier. */
   upgradesPerMinute: number;
   registry: WsSessionRegistry<G>;
   /** Runs alongside the connection-cap check; a refusal is reported ahead of the cap. */
-  authorize(subject: WsSubject, request: FastifyRequest): Promise<WsAuthorization<G>>;
+  authorize(subject: WsSubject, request: R): Promise<WsAuthorization<G>>;
   /**
    * Re-runs `authorize` for the sweep, batched: returns the sessions still
    * allowed. Only sessions with a live token and an enabled account are passed.
@@ -79,9 +83,10 @@ export interface WsSessionSpec<G, F> {
 }
 
 /** One route's sockets: mount `routeConfig` and `accept` on a `{ websocket: true }` route. */
-export interface WsSessions {
+export interface WsSessions<R extends FastifyRequest = FastifyRequest> {
   readonly routeConfig: { rateLimit: RateLimitOptions; otel: false };
-  accept(socket: WebSocket, request: FastifyRequest): Promise<void>;
+  /** The route handler's body: returns once admission and `onAdmitted` are done. */
+  accept(socket: WebSocket, request: R): Promise<void>;
 }
 
 /**
@@ -119,13 +124,13 @@ function decodeFrame<F>(frameSchema: ZodType<F>, raw: Buffer): F | undefined {
  *
  * @param revalidateIntervalMs - `WS_REVALIDATE_INTERVAL_MS`; tests pass a small value.
  */
-export function createWsSessions<G, F = never>(
+export function createWsSessions<G, F = never, R extends FastifyRequest = FastifyRequest>(
   app: FastifyInstance,
   db: Db,
   wsLimits: WsLimitDeps,
-  spec: WsSessionSpec<G, F>,
+  spec: WsSessionSpec<G, F, R>,
   revalidateIntervalMs: number,
-): WsSessions {
+): WsSessions<R> {
   // WeakMap rather than a field on a registry entry: a socket that vanishes
   // without firing `close` cannot leak an entry here.
   const sessions = new WeakMap<WebSocket, WsSession<G>>();
@@ -152,7 +157,7 @@ export function createWsSessions<G, F = never>(
   }
 
   /** Decides one upgrade and registers the socket; null when it was refused or the peer left. */
-  async function admit(socket: WebSocket, request: FastifyRequest): Promise<WsSession<G> | null> {
+  async function admit(socket: WebSocket, request: R): Promise<WsSession<G> | null> {
     const credential = readCredential(request);
     if ('refused' in credential) {
       closeSocket(socket, WS_POLICY_CLOSE_CODE, credential.refused);
@@ -201,7 +206,7 @@ export function createWsSessions<G, F = never>(
     return session;
   }
 
-  async function accept(socket: WebSocket, request: FastifyRequest): Promise<void> {
+  async function accept(socket: WebSocket, request: R): Promise<void> {
     // Assigned synchronously below, before any listener can fire.
     let admission!: Promise<WsSession<G> | null>;
 

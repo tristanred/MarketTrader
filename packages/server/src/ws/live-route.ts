@@ -1,28 +1,15 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { and, eq, gt, inArray, isNotNull, asc, lte } from 'drizzle-orm';
 import { z } from 'zod';
-import type { WebSocket } from 'ws';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
-import type { ClientEntry, GameClientRegistry } from './registry.js';
+import type { GameClientRegistry } from './registry.js';
 import type { AchievementEngine } from '../achievements/engine.js';
-import { ACCESS_TOKEN_TYPE } from '../plugins/jwt.js';
-import { extractSubprotocolToken } from './subprotocol.js';
-import { WS_INVALID_FRAME_CLOSE_CODE, WS_LIMIT_EXCEEDED_CLOSE_CODE, WS_POLICY_CLOSE_CODE } from './close-codes.js';
 import { env } from '../env.js';
-import { loadAccount } from '../limits/account.js';
-import { withPrivilegedIp } from '../limits/rate.js';
 import { LIMIT_CATALOGUE } from '../limits/catalogue.js';
 import { SlidingWindowCounter } from '../limits/sliding-window.js';
-import { admitConnection, admitSubscribe, type WsLimitDeps, type WsSubject } from './limits.js';
-
-/** Claims read off the upgrade credential. `exp` is seconds since the epoch. */
-interface AccessClaims {
-  id: string;
-  username: string;
-  type?: string;
-  exp?: number;
-}
+import { admitSubscribe, type WsLimitDeps, type WsSubject } from './limits.js';
+import { createWsSessions, type WsAuthorization, type WsSession } from './session.js';
 
 /**
  * Ceiling on a client's active symbol set. The client replaces the whole set on
@@ -42,89 +29,25 @@ const clientFrameSchema = z.object({
   }),
 });
 
-/**
- * Closes a socket with `code`, swallowing the throw from one already closing.
- * The code is explicit at every call site because the client branches on it:
- * {@link WS_POLICY_CLOSE_CODE} costs a token refresh,
- * {@link WS_INVALID_FRAME_CLOSE_CODE} does not.
- */
-function closeSocket(socket: WebSocket, code: number, reason: string): void {
-  try {
-    socket.close(code, reason);
-  } catch {
-    // Already closing or closed — nothing to revoke.
-  }
-}
+type ClientFrame = z.infer<typeof clientFrameSchema>;
+type GameSocketRequest = FastifyRequest<{ Params: { id: string } }>;
 
-/**
- * Re-runs the upgrade-time authorization decision against current state for
- * every registered socket: token still unexpired, account still present and
- * enabled, player still a member of the game. Anything that fails is closed.
- *
- * Without this a socket outlives the 15-minute token, an admin's
- * remove-player, and a disabled account, because nothing else re-reads the
- * database once the connection is in the broadcast room.
- */
-async function revalidateSockets(
-  db: Db,
-  registry: GameClientRegistry,
-  expiryOf: WeakMap<WebSocket, number>,
-): Promise<void> {
-  const nowSeconds = Math.floor(Date.now() / 1000);
-
-  for (const gameId of registry.getActiveGameIds()) {
-    // Snapshot before the first await: a close landing mid-query mutates the
-    // registry's map, and iterating it live would throw or skip entries.
-    const clients: Array<[WebSocket, ClientEntry]> = [...registry.getClients(gameId)];
-    const unexpired: Array<[WebSocket, ClientEntry]> = [];
-
-    for (const [socket, entry] of clients) {
-      const expiresAt = expiryOf.get(socket);
-      if (expiresAt === undefined || expiresAt <= nowSeconds) {
-        closeSocket(socket, WS_POLICY_CLOSE_CODE, 'Token expired');
-        continue;
-      }
-      unexpired.push([socket, entry]);
-    }
-
-    if (unexpired.length === 0) continue;
-
-    const userIds = [...new Set(unexpired.map(([, entry]) => entry.playerId))];
-    const rows = await db
-      .select({ userId: schema.gamePlayers.userId, disabled: schema.users.disabled })
-      .from(schema.gamePlayers)
-      .innerJoin(schema.users, eq(schema.users.id, schema.gamePlayers.userId))
-      .where(
-        and(
-          eq(schema.gamePlayers.gameId, gameId),
-          inArray(schema.gamePlayers.userId, userIds),
-        ),
-      );
-
-    const stillAuthorized = new Set(
-      rows.filter((row) => !row.disabled).map((row) => row.userId),
-    );
-
-    for (const [socket, entry] of unexpired) {
-      if (!stillAuthorized.has(entry.playerId)) {
-        closeSocket(socket, WS_POLICY_CLOSE_CODE, 'Authorization revoked');
-      }
-    }
-  }
+/** What admission to a game socket grants: the membership row it was decided on. */
+interface GameGrant {
+  gameId: string;
+  gamePlayerId: string;
+  lastSeenUnlockAt: string | null;
 }
 
 /**
  * Registers the WebSocket upgrade route for live game events.
  *
- * The access token is offered in the `Sec-WebSocket-Protocol` header — see
- * {@link extractSubprotocolToken} — never in the URL. Only enabled accounts
- * that are current members of the game are admitted; everyone else is closed
- * with {@link WS_POLICY_CLOSE_CODE}, and admitted sockets are re-checked on
- * the interval below so a revocation takes effect without waiting for the
- * client to reconnect.
- *
- * On connect, replays any unlocked achievements the player has not yet
- * acknowledged.
+ * Admission, the connection cap and the revalidation sweep are the shared
+ * session's ({@link createWsSessions}). This route adds what is game-specific:
+ * only current members of the game are admitted (and re-checked by the sweep),
+ * `subscribe` frames set the socket's price symbols under the per-user
+ * `wsSubscribes` window, and on connect any unlocked achievements the player
+ * has not yet acknowledged are replayed.
  *
  * @param wsLimits - Per-user socket limits (`wsConnections`, `wsSubscribes`).
  * @param revalidateIntervalMs - Overrides `WS_REVALIDATE_INTERVAL_MS`; tests
@@ -138,210 +61,145 @@ export function liveRoute(
   revalidateIntervalMs: number = env.WS_REVALIDATE_INTERVAL_MS,
 ) {
   return async function (app: FastifyInstance): Promise<void> {
-    // WeakMap rather than a field on ClientEntry: a socket that vanishes
-    // without firing `close` cannot leak an entry here.
-    const expiryOf = new WeakMap<WebSocket, number>();
     // One window per app instance, keyed by user, so a client cannot reset its
-    // budget by reconnecting.
+    // budget by reconnecting. Owned here, not by the session: `subscribe` is
+    // this route's frame, and the drop-and-error-frame answer is its protocol.
     const subscribeCounter = new SlidingWindowCounter(LIMIT_CATALOGUE.wsSubscribes.windowMs);
 
-    const sweep = setInterval(() => {
-      // Fails open deliberately: a database blip must not mass-disconnect
-      // every live player, so a failed sweep only logs and the next one
-      // revokes. The cost is that a *persistent* database fault extends the
-      // revocation window for as long as it lasts.
-      void revalidateSockets(db, registry, expiryOf).catch((err: unknown) => {
-        app.log.error({ err }, 'ws revalidation sweep failed');
-      });
-    }, revalidateIntervalMs);
-    // Never hold the process open: this timer runs for the lifetime of the
-    // app, including in test runs that build an app and forget to close it.
-    sweep.unref?.();
-    app.addHook('onClose', async () => {
-      clearInterval(sweep);
-    });
+    async function authorize(
+      subject: WsSubject,
+      request: GameSocketRequest,
+    ): Promise<WsAuthorization<GameGrant>> {
+      const gameId = request.params.id;
+      const [membership] = await db
+        .select({ id: schema.gamePlayers.id, lastSeenUnlockAt: schema.gamePlayers.lastSeenUnlockAt })
+        .from(schema.gamePlayers)
+        .where(
+          and(eq(schema.gamePlayers.gameId, gameId), eq(schema.gamePlayers.userId, subject.account.id)),
+        )
+        .limit(1);
+      if (!membership) return { ok: false, reason: 'Not a game member' };
+      return {
+        ok: true,
+        grant: { gameId, gamePlayerId: membership.id, lastSeenUnlockAt: membership.lastSeenUnlockAt },
+      };
+    }
+
+    /** The sweep's half of {@link authorize}: sessions whose player is still in their game. */
+    async function stillMembers(
+      sessions: readonly WsSession<GameGrant>[],
+    ): Promise<ReadonlySet<WsSession<GameGrant>>> {
+      const gameIds = [...new Set(sessions.map((s) => s.grant.gameId))];
+      const userIds = [...new Set(sessions.map((s) => s.subject.account.id))];
+      const rows = await db
+        .select({ gameId: schema.gamePlayers.gameId, userId: schema.gamePlayers.userId })
+        .from(schema.gamePlayers)
+        .where(
+          and(
+            inArray(schema.gamePlayers.gameId, gameIds),
+            inArray(schema.gamePlayers.userId, userIds),
+          ),
+        );
+      const members = new Set(rows.map((row) => `${row.gameId}\u0000${row.userId}`));
+      return new Set(
+        sessions.filter((s) => members.has(`${s.grant.gameId}\u0000${s.subject.account.id}`)),
+      );
+    }
+
+    async function applySubscribe(session: WsSession<GameGrant>, frame: ClientFrame): Promise<void> {
+      // Dropped rather than closed: a close hands the client a fresh socket
+      // whose first act is to re-subscribe, which throttles nothing.
+      if (!(await admitSubscribe(wsLimits, subscribeCounter, session.subject))) {
+        registry.sendToSocket(session.socket, {
+          event: 'error',
+          data: { code: 'LIMIT_EXCEEDED', limit: 'wsSubscribes' },
+        });
+        return;
+      }
+
+      const entry = registry.getEntry(session.grant.gameId, session.socket);
+      if (!entry) return;
+      // Replace, not append: the client sends the full active set on every
+      // change, and additive merging would broadcast forever to symbols the
+      // user has dropped (e.g. when switching lists).
+      entry.subscriptions.clear();
+      for (const symbol of frame.data.symbols) entry.subscriptions.add(symbol.toUpperCase());
+    }
+
+    /** Replays unlocked achievements the player has not yet acknowledged. */
+    async function replayAchievements(session: WsSession<GameGrant>): Promise<void> {
+      const { gameId, gamePlayerId, lastSeenUnlockAt } = session.grant;
+      // Wrapped so a DB error never breaks the WS connection.
+      try {
+        const since = lastSeenUnlockAt ?? '1970-01-01T00:00:00.000Z';
+        const unacked = await db
+          .select({
+            achievementKey: schema.achievementProgress.achievementKey,
+            unlockedAt: schema.achievementProgress.unlockedAt,
+          })
+          .from(schema.achievementProgress)
+          .where(
+            and(
+              eq(schema.achievementProgress.gamePlayerId, gamePlayerId),
+              isNotNull(schema.achievementProgress.unlockedAt),
+              gt(schema.achievementProgress.unlockedAt, since),
+              // Ceiling: any unlock after registeredAt is the engine's job to
+              // broadcast live (the socket is already registered). Without this
+              // bound we'd race the engine and double-deliver unlocks that fire
+              // during the SELECT.
+              lte(schema.achievementProgress.unlockedAt, session.registeredAt),
+            ),
+          )
+          .orderBy(asc(schema.achievementProgress.unlockedAt));
+
+        for (const row of unacked) {
+          const def = engine.getDefinition(row.achievementKey);
+          // Skip achievements whose definition has been removed from the codebase
+          if (!def) continue;
+          registry.sendToSocket(session.socket, {
+            event: 'achievement_unlocked',
+            data: {
+              gamePlayerId,
+              achievementKey: def.key,
+              name: def.name,
+              description: def.description,
+              rarity: def.rarity,
+              icon: def.icon,
+              // row.unlockedAt is non-null — guaranteed by the isNotNull filter above
+              unlockedAt: row.unlockedAt!,
+              replayed: true,
+            },
+          });
+        }
+      } catch (err) {
+        app.log.error({ err, gameId, gamePlayerId }, 'achievement replay failed');
+      }
+    }
+
+    const sessions = createWsSessions<GameGrant, ClientFrame, GameSocketRequest>(
+      app,
+      db,
+      wsLimits,
+      {
+        name: 'ws',
+        upgradesPerMinute: 10,
+        registry: {
+          add: (socket, userId, grant) => registry.add(grant.gameId, userId, socket),
+          remove: (socket, grant) => registry.remove(grant.gameId, socket),
+          sockets: () => registry.sockets(),
+        },
+        authorize,
+        reauthorize: stillMembers,
+        inbound: { schema: clientFrameSchema, apply: applySubscribe },
+        onAdmitted: replayAchievements,
+      },
+      revalidateIntervalMs,
+    );
 
     app.get<{ Params: { id: string } }>(
       '/games/:id/live',
-      // otel:false — the "request" here is a WebSocket upgrade that stays open
-      // for the length of a session, so a request span would sit unfinished for
-      // hours and never describe anything useful.
-      {
-        websocket: true,
-        config: {
-          rateLimit: withPrivilegedIp(wsLimits.config, { max: 10, timeWindow: '1 minute' }),
-          otel: false,
-        },
-      },
-      async (socket, request: FastifyRequest<{ Params: { id: string } }>) => {
-        const gameId = request.params.id;
-        const token = extractSubprotocolToken(request.headers['sec-websocket-protocol']);
-
-        if (!token) {
-          socket.close(WS_POLICY_CLOSE_CODE, 'Missing token');
-          return;
-        }
-
-        let payload: AccessClaims;
-        try {
-          payload = app.jwt.verify<AccessClaims>(token);
-        } catch {
-          socket.close(WS_POLICY_CLOSE_CODE, 'Invalid token');
-          return;
-        }
-
-        // Only the 15-minute access token may authenticate a connection.
-        // Demanding a positive `access` claim rather than denying `refresh`
-        // also fails closed on an unstamped token.
-        if (payload.type !== ACCESS_TOKEN_TYPE || typeof payload.exp !== 'number') {
-          socket.close(WS_POLICY_CLOSE_CODE, 'Invalid token');
-          return;
-        }
-
-        // Same live account read the REST guard does, so a disabled or deleted
-        // account cannot open a socket with a token minted before the change.
-        const account = await loadAccount(db, payload.id);
-
-        if (!account || account.disabled) {
-          socket.close(WS_POLICY_CLOSE_CODE, 'Invalid token');
-          return;
-        }
-
-        const subject: WsSubject = { account, ip: request.ip };
-        // In parallel with the membership read, so admission adds no sequential
-        // round trip before the message listener below attaches. Both resolve
-        // before the socket is registered, so a refused socket never enters the
-        // registry and never counts against its own admission.
-        const [[membership], admittedConnection] = await Promise.all([
-          db
-            .select({ id: schema.gamePlayers.id, lastSeenUnlockAt: schema.gamePlayers.lastSeenUnlockAt })
-            .from(schema.gamePlayers)
-            .where(and(eq(schema.gamePlayers.gameId, gameId), eq(schema.gamePlayers.userId, payload.id)))
-            .limit(1),
-          admitConnection(wsLimits, subject),
-        ]);
-
-        if (!membership) {
-          socket.close(WS_POLICY_CLOSE_CODE, 'Not a game member');
-          return;
-        }
-
-        if (!admittedConnection) {
-          closeSocket(socket, WS_LIMIT_EXCEEDED_CLOSE_CODE, 'Connection limit reached');
-          return;
-        }
-
-        // The peer may have left during the awaits above; its one `close` has
-        // then already fired, so a registered entry would never be removed.
-        if (socket.readyState !== 1 /* OPEN */) return;
-
-        // Capture the time before registering the socket so the replay SELECT
-        // uses it as an upper bound. Any unlock with unlockedAt > connectTime
-        // will be broadcast live by the engine (the socket is already in the
-        // registry by then).
-        const connectTime = new Date().toISOString();
-        expiryOf.set(socket, payload.exp);
-        registry.add(gameId, payload.id, socket);
-
-        // Attached before the replay `await` below, not after it. A peer that
-        // disconnects inside that window fires `close` exactly once, and a
-        // listener added afterwards never hears it — the registry entry would
-        // then outlive the process, and its first `subscribe` (sent from the
-        // browser's `onopen`) would be dropped on the floor.
-        const applySubscribe = async (raw: Buffer): Promise<void> => {
-          let symbols: string[];
-          try {
-            const parsed = clientFrameSchema.safeParse(JSON.parse(raw.toString()));
-            if (!parsed.success) {
-              closeSocket(socket, WS_INVALID_FRAME_CLOSE_CODE, 'Invalid frame');
-              return;
-            }
-            symbols = parsed.data.data.symbols;
-          } catch {
-            // Unparseable JSON. Same disposition as a schema failure — no
-            // legitimate client sends one, and answering nothing lets a peer
-            // keep probing for free.
-            closeSocket(socket, WS_INVALID_FRAME_CLOSE_CODE, 'Invalid frame');
-            return;
-          }
-
-          // Dropped rather than closed: a close hands the client a fresh socket
-          // whose first act is to re-subscribe, which throttles nothing.
-          if (!(await admitSubscribe(wsLimits, subscribeCounter, subject))) {
-            registry.sendToSocket(socket, {
-              event: 'error',
-              data: { code: 'LIMIT_EXCEEDED', limit: 'wsSubscribes' },
-            });
-            return;
-          }
-
-          const entry = registry.getEntry(gameId, socket);
-          if (!entry) return;
-          // Replace, not append: the client sends the full active set on
-          // every change, and additive merging would broadcast forever
-          // to symbols the user has dropped (e.g. when switching lists).
-          entry.subscriptions.clear();
-          for (const symbol of symbols) entry.subscriptions.add(symbol.toUpperCase());
-        };
-
-        // Chained so frames apply in arrival order even though admission awaits.
-        let frames: Promise<void> = Promise.resolve();
-        socket.on('message', (raw: Buffer) => {
-          frames = frames.then(() => applySubscribe(raw)).catch((err: unknown) => {
-            app.log.error({ err, gameId }, 'ws subscribe handling failed');
-          });
-        });
-
-        const cleanup = () => registry.remove(gameId, socket);
-        socket.on('close', cleanup);
-        socket.on('error', cleanup);
-
-        // Replay any unlocked achievements the player has not yet acknowledged.
-        // Wrapped in try/catch so a DB error never breaks the WS connection.
-        try {
-          const since = membership.lastSeenUnlockAt ?? '1970-01-01T00:00:00.000Z';
-          const unacked = await db
-            .select({
-              achievementKey: schema.achievementProgress.achievementKey,
-              unlockedAt: schema.achievementProgress.unlockedAt,
-            })
-            .from(schema.achievementProgress)
-            .where(
-              and(
-                eq(schema.achievementProgress.gamePlayerId, membership.id),
-                isNotNull(schema.achievementProgress.unlockedAt),
-                gt(schema.achievementProgress.unlockedAt, since),
-                // Ceiling: any unlock with unlocked_at > connectTime is the engine's job to
-                // broadcast live (the socket is already registered). Without this bound we'd
-                // race the engine and double-deliver unlocks that fire during the SELECT.
-                lte(schema.achievementProgress.unlockedAt, connectTime),
-              ),
-            )
-            .orderBy(asc(schema.achievementProgress.unlockedAt));
-
-          for (const row of unacked) {
-            const def = engine.getDefinition(row.achievementKey);
-            // Skip achievements whose definition has been removed from the codebase
-            if (!def) continue;
-            registry.sendToSocket(socket, {
-              event: 'achievement_unlocked',
-              data: {
-                gamePlayerId: membership.id,
-                achievementKey: def.key,
-                name: def.name,
-                description: def.description,
-                rarity: def.rarity,
-                icon: def.icon,
-                // row.unlockedAt is non-null — guaranteed by the isNotNull filter above
-                unlockedAt: row.unlockedAt!,
-                replayed: true,
-              },
-            });
-          }
-        } catch (err) {
-          app.log.error({ err, gameId, gamePlayerId: membership.id }, 'achievement replay failed');
-        }
-      },
+      { websocket: true, config: sessions.routeConfig },
+      (socket, request) => sessions.accept(socket, request),
     );
   };
 }

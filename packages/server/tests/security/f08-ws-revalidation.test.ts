@@ -224,10 +224,10 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
     // keeps doing forever.
     let gameSweeps = 0;
     const localRegistry = new GameClientRegistry();
-    const readGameIds = localRegistry.getActiveGameIds.bind(localRegistry);
-    localRegistry.getActiveGameIds = () => {
+    const readGameSockets = localRegistry.sockets.bind(localRegistry);
+    localRegistry.sockets = () => {
       gameSweeps += 1;
-      return readGameIds();
+      return readGameSockets();
     };
 
     let globalSweeps = 0;

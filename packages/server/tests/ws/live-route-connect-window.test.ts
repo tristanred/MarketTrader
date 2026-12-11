@@ -316,7 +316,7 @@ describe('the connect-time replay window', () => {
     // admission has read anything; a frame with no `message` listener yet is
     // silently dropped by @fastify/websocket, and the client's dedup key then
     // suppresses a resend until its symbol set changes.
-    it.fails(`applies a subscribe frame sent while the ${label} read is in flight`, async () => {
+    it(`applies a subscribe frame sent while the ${label} read is in flight`, async () => {
       const player = await makePlayer(`admission-subscribe-${label}`);
       gate.arm(index);
       const client = new WebSocket(`ws://127.0.0.1:${port}/games/${player.gameId}/live`, [

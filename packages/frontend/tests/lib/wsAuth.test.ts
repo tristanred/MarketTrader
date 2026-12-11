@@ -5,7 +5,7 @@ import {
   WS_INVALID_FRAME_CLOSE_CODE,
   WS_LIMIT_EXCEEDED_CLOSE_CODE,
   WS_POLICY_CLOSE_CODE,
-  isStaleCredentialClose,
+  classifyClose,
   wsAuthProtocols,
 } from '@/lib/wsAuth';
 
@@ -48,35 +48,39 @@ describe('the WebSocket wire contract', () => {
   });
 });
 
-describe('isStaleCredentialClose', () => {
-  const longAgo = () => Date.now() - WS_CREDENTIAL_STALE_AFTER_MS - 1;
-
-  it('never spends a refresh on a connection-limit close', () => {
-    // 4429 means "too many sockets"; the token is fine, so the hook must back off.
-    expect(isStaleCredentialClose(WS_LIMIT_EXCEEDED_CLOSE_CODE, longAgo())).toBe(false);
-  });
+describe('classifyClose', () => {
+  const openedAt = 1_000_000;
+  const established = openedAt + WS_CREDENTIAL_STALE_AFTER_MS;
+  const justOpened = openedAt + WS_CREDENTIAL_STALE_AFTER_MS - 1;
 
   it('reads a policy close on a long-open socket as an expired token', () => {
-    expect(isStaleCredentialClose(WS_POLICY_CLOSE_CODE, longAgo())).toBe(true);
+    expect(classifyClose(WS_POLICY_CLOSE_CODE, openedAt, established)).toBe('credential-stale');
   });
 
   it('reads a policy close right after open as an authorization refusal', () => {
-    expect(isStaleCredentialClose(WS_POLICY_CLOSE_CODE, Date.now())).toBe(false);
+    // A refusal (not a member, account disabled) lands within milliseconds of
+    // the handshake; a fresh token would not fix it, so refreshing would spin.
+    expect(classifyClose(WS_POLICY_CLOSE_CODE, openedAt, justOpened)).toBe('refused');
   });
 
-  it('never spends a refresh on a rejected frame', () => {
-    // The server closes a malformed or over-cap `subscribe` with its own code.
+  it('reads a policy close on a socket that never opened as a refusal', () => {
+    expect(classifyClose(WS_POLICY_CLOSE_CODE, 0, established)).toBe('refused');
+  });
+
+  it('gives a rejected frame its own kind, however long the socket was open', () => {
     // Sharing 1008 with the credential paths made a long-open socket burn a
     // token refresh, reconnect, re-send the same bad frame, and only then back
     // off — and every future non-credential 1008 would inherit that.
-    expect(isStaleCredentialClose(WS_INVALID_FRAME_CLOSE_CODE, longAgo())).toBe(false);
+    expect(classifyClose(WS_INVALID_FRAME_CLOSE_CODE, openedAt, established)).toBe('invalid-frame');
   });
 
-  it('ignores a close on a socket that never opened', () => {
-    expect(isStaleCredentialClose(WS_POLICY_CLOSE_CODE, 0)).toBe(false);
+  it('gives a connection-limit close its own kind, however long the socket was open', () => {
+    expect(classifyClose(WS_LIMIT_EXCEEDED_CLOSE_CODE, openedAt, established)).toBe('limit-exceeded');
   });
 
-  it('ignores a close that carried no code', () => {
-    expect(isStaleCredentialClose(undefined, longAgo())).toBe(false);
+  it('reads any other close as a dropped connection', () => {
+    for (const code of [1000, 1001, 1005, 1006, 1011, 4000]) {
+      expect(classifyClose(code, openedAt, established)).toBe('dropped');
+    }
   });
 });

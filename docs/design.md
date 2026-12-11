@@ -19,7 +19,8 @@ User picks a username and password. JWT token returned. No email required (MVP).
 
 ### 2. Create a game
 - Set a name, start date, end date, and starting balance (e.g. $100,000)
-- Game status: `pending` until start date, `active` during the trading window, `ended` after end date
+- The end date must be in the future (`POST /games` answers 400 otherwise). A start date in the past is accepted and the game starts at once, which is how "start now" works
+- Game status: `pending` until start date, `active` during the trading window, `ended` after end date. The status is derived from the dates and written by `GameLifecycle` (`services/game-lifecycle.ts`) whenever something observes the game: a request that reports or checks it, or the pending-orders worker's sweep on every tick
 - While `pending`, members can open the game page to research symbols and see who has joined. It shows when the game starts with a countdown, the status strip reads NOT STARTED rather than a day count, and the Buy/Sell buttons stay disabled. The page polls `GET /games/:id`, and re-reads it when the tab regains focus, and unlocks by itself when the server reports `active`; the server still refuses early trades with `GAME_NOT_ACTIVE`
 - Choose public (listed for everyone) or private (invite-only); public is the default
 - Share the invite link from the game info modal
@@ -29,7 +30,7 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Anyone with an invite code can enter it under "Join with code" in the games-list menu instead of following the link. The dialog takes a bare code (case, spaces and dashes don't matter) or a pasted `/join/:code` link, then opens the same `/join/:code` page so the game is shown before the viewer joins. Nothing is joined from the dialog itself
 - Public games can also be joined directly by raw ID; private games require the current invite code (validated server-side on join, not just at lookup) — a public listing seen before the game went private does not grant access
 - Balance starts fresh even if the game has been running
-- Joining is rejected once the game has ended
+- Joining is rejected once the game has ended (409). Join brings the status up to date first, so a game whose end date has just passed is refused even if nothing had marked it ended yet. Per-user seat quotas run after every refusal the game itself gives, just before the seat insert
 
 ### 4. Trade
 - Search for a stock or ETF ticker (e.g. "AAPL", "QQQ"). Yahoo search keeps quote types `EQUITY` and `ETF` only (mutual funds price once a day at NAV, indices are not tradable, crypto trades outside market hours), and the dropdowns mark ETF rows with an ETF badge (`assetType` on `StockSearchResult`). Discover movers stay equities only
@@ -38,14 +39,16 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Balance and portfolio updated atomically
 
 ### 5. Monitor portfolio
-- View current holdings with unrealized P&L
+- View current holdings with unrealized P&L; a holding whose price cannot be fetched is shown at cost, with no price and no P&L (see *Pricing a holding*)
 - View trade history
 - See leaderboard ranking in real-time
 
 ### 6. Game ends
-- Status flips to `ended` at `endDate`
+- Status flips to `ended` at `endDate`, at the latest on the next pending-orders tick (`PENDING_ORDERS_TICK_MS`), even if nobody opens the game
+- The finale runs once, in whichever caller wins the guarded status write: a final portfolio snapshot, the final ranking, the day-counter flush, then `game.ended` (which awards the end-of-game achievements). It runs after the write commits, so it is at-most-once: a crash in between loses it, and nothing re-runs it
 - Final leaderboard snapshot is preserved
 - No more trades accepted
+- `ended` is final. An admin can end a game early (`POST /admin/games/:id/status` with `ended`), which runs the same finale. Leaving `ended` is refused with 409 `game_ended`; forcing `pending` or `active` against what the dates say is refused with 409 `status_contradicts_dates` (edit the dates instead). An admin date edit that puts the end in the past ends the game at once, with its finale. `POST /admin/games/:id/reset` wipes trading but leaves the status and the finale's rows (snapshots, stats, achievements), so it does not reopen an ended game
 
 ---
 
@@ -116,6 +119,43 @@ puts them back once, from the player's executed trades, and records that it ran
 in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
+
+### Pricing a holding
+
+A position always has a carrying value, but a number is only called a price if
+it is one. `loadPlayerPortfolio` (`services/portfolio.ts`) quotes every held
+symbol and gives each `EnrichedHolding` a `priceStatus`:
+
+- **`live`** — a fresh quote.
+- **`delayed`** — `CachedProvider` served a recent cached quote because the
+  upstream is rate-limiting (`StockQuote.stale`). A real market price: it values
+  the holding and its P&L, and the UI labels it "Delayed".
+- **`unavailable`** — the quote failed with a `StockProviderError`. The holding
+  is carried at its average cost (`currentPrice = avgCostBasis`, `marketValue =
+  quantity × avgCostBasis`, P&L 0) so `totalValue` does not collapse, but that
+  figure is not a price. The UI shows "—" and "No quote" where the price would
+  be, marks the value "at cost", shows P&L as "—", and adds a note under any
+  total that carries such a holding. Nothing sizes, estimates or caps an order
+  from it. Any error other than `StockProviderError` propagates.
+
+Both portfolio reads declare `playerPortfolioSchema` (`routes/_common-schemas.ts`)
+as their response schema, so the field and its meaning are in the OpenAPI
+contract.
+
+**The position view** (`frontend/src/lib/positionView.ts`, hook
+`hooks/usePositionView.ts`) is the one place the frontend joins a holding with
+prices. Precedence: the symbol's live WebSocket tick, then the REST quote, then
+REST details, then the holding's server price — the last only when the server
+quoted it. Each source carries its own staleness, so `delayed` follows whichever
+won. The result is a `MarketPrice | null` and a `Position` that is either
+`valuedAt: 'market'` (with P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller
+cannot trade on a carrying value without a type error or an explicit null check.
+The holdings rail, the arena quote strip and portfolio total, the quote window,
+the trade dialog and the admin portfolio view all read prices through it.
+
+The leaderboard, portfolio snapshots and the final ranking value holdings from
+`stock_price_cache` instead, with their own silent cost-basis fallback (see
+*Known Gaps*).
 
 ### Watchlist symbol notes
 
@@ -287,8 +327,8 @@ override is a `system_settings` row keyed `config.override.<KEY>`, audited as
 `system.config.override` / `system.config.reset`, applied from the next read, re-applied at boot
 (which logs a warning listing them), and wins over the environment until reset. A wait already in
 progress finishes first: an active rate-limit backoff or login lockout keeps its expiry. Worker
-intervals are the exception — `startIntervalWorker` re-reads its interval at least every 10 s, so
-lowering one takes effect within that window. Override bounds are
+intervals are the exception — `startIntervalWorker`, which every `BackgroundWork` loop runs on,
+re-reads its interval at least every 10 s, so lowering one takes effect within that window. Override bounds are
 tighter than environment parsing so a mis-click cannot, say, set a 1 ms cache TTL. Restart-only
 options are read-only and say why. The panel also shows the bundle's `VITE_*` build-time values.
 
@@ -343,7 +383,7 @@ Every abuse control is a **limit** with a key (`LimitKey`, `packages/shared/src/
 - `GAME_MAX_START_DELAY_DAYS`
 - `GAME_MAX_PLAYERS` (409 `GAME_FULL`)
 
-The first three are checked on `POST /games` (400 `{ error }`, an input error rather than `LIMIT_EXCEEDED`); the player cap is checked on join (409 `GAME_FULL`). Admin edits through `PATCH /admin/games/:id` and admin seating are not checked.
+The first three are checked on `POST /games` (400 `{ error }`, an input error rather than `LIMIT_EXCEEDED`), together with the rule that the end date is in the future; the player cap is checked on join (409 `GAME_FULL`). Admin edits through `PATCH /admin/games/:id` and admin seating are not checked.
 
 `/games/browse` is paginated. `/public/featured-games` only considers public games with at least two players; it takes the newest qualifying active games, then orders them by the mean percentage return of their top entries, so a huge starting balance cannot buy the top slot on the login page.
 
@@ -406,7 +446,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
 5. **Trades only accepted while game is `active`.** Rejected with 409 if the game is `pending` or `ended`.
-6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back.
+6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back. A holding whose quote cannot be fetched is carried at average cost and marked `priceStatus: 'unavailable'`; that figure is never shown as a price or used to size an order.
 7. **Leaderboard rank** = descending order of portfolio value.
 
 ---
@@ -415,15 +455,33 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 The server maintains a set of "watched symbols" per active game (union of all symbols any player holds). A price polling loop (configurable interval, default 5s) fetches prices for all watched symbols and broadcasts `price_update` events to all connected clients in that game's WebSocket channel.
 
-After each trade, the server rebroadcasts a `leaderboard_update` event recalculated with the latest prices.
+After a trade, the server broadcasts a `leaderboard_update` event recalculated with the latest prices — from the trade route at most once per second per game, and from the settler once per game it touched in a tick. An admin force-execute broadcasts the fill but no `leaderboard_update`.
+
+### Live updates in the browser
+
+What a game event does to the browser's caches is decided in one function, `applyGameEvent` (`packages/frontend/src/api/game-events.ts`). The game socket hands it every frame except `price_update` (which goes to `liveStore`) and `error`; the trade mutations hand it their own confirmed outcome as the event it amounts to — a fill as `trade_executed`, a resting or queued order as `order_placed`, a cancel as `order_cancelled` — as soon as the request succeeds, so the screen does not depend on the socket being up. The socket's later echo of the same outcome only marks the same entries stale again.
+
+| Event | Viewer's own | Another player's |
+|---|---|---|
+| `leaderboard_update` | writes the standings into the game-detail cache (restarting a game GET already in flight), marks this game's leaderboard history stale | same |
+| `trade_executed` | open orders (working, pending), trade history, portfolio, game detail | nothing |
+| `order_placed`, `order_cancelled` | open orders (working, pending), portfolio, game detail | ignored |
+| `order_triggered` | working orders, plus a "Stop triggered" toast | ignored |
+| `achievement_unlocked` | every achievement view of this game | same |
+
+The standings live in the game-detail query cache that `LeaderboardPanel` reads; `liveStore` holds prices only. The leaderboard moves on fills, through the `leaderboard_update` that follows them, not on every price tick. The standalone leaderboard page (`/games/:id/leaderboard`) does not open the game socket and refreshes only when it refetches.
+
+Order events are private to the order's owner. The server still broadcasts them to the whole game with the owner's `playerId`; the client ignores one that names another player — no cache effect, no toast — and nothing in the UI shows another player's resting orders. A server change will send them to the owner's sockets only (fills stay game-wide). Each socket's frames apply only to the game it was opened for, and each trade mutation applies its outcome to the game it was sent for, even when the player has switched games before the answer arrives.
 
 ### Connection lifecycle
 
 The server pings every connected socket every `WS_HEARTBEAT_INTERVAL_MS` (default 30s) and terminates any client that missed the previous round trip. This keeps an idle socket from being reaped unannounced by a reverse proxy or NAT table, and clears peers that disappeared without a close frame.
 
-Both browser hooks (`useGameSocket`, `useIndicesSocket`) reconnect through `ReconnectController` in `packages/frontend/src/lib/reconnect.ts`: exponential backoff from 1s to a 30s ceiling, jittered into the lower half of each window, and capped at 10 consecutive attempts. The attempt counter clears only once a connection has stayed open for 30s — clearing it on `open` instead pins a socket that opens and immediately drops to the base delay forever, which is what produced ~15k reconnects/day on the self-hosted instance (issue #27).
+Both browser sockets — `useGameSocket` on `/games/:id/live` and `useIndicesSocket` on `/ws/live` — run on one module, `openLiveSocket` in `packages/frontend/src/lib/liveSocket.ts` (mounted through `useLiveSocket`). It owns the authenticated connect, close classification, the refresh-or-backoff decision, resume, and connection status; the hooks keep their path, channel and frame handling. It reconnects through `ReconnectController` in `packages/frontend/src/lib/reconnect.ts`: exponential backoff from 1s to a 30s ceiling, jittered into the lower half of each window, and capped at 10 consecutive attempts. The attempt counter clears only once a connection has stayed open for 30s — clearing it on `open` instead pins a socket that opens and immediately drops to the base delay forever, which is what produced ~15k reconnects/day on the self-hosted instance (issue #27).
 
-Once the attempt budget is spent the hook stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
+Once the attempt budget is spent the socket stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
+
+A 1008 close on a socket open for at least 5s means the access token expired: the socket refreshes the token instead of reconnecting, and a new socket opens on the new one. The game's live prices in `liveStore` belong to the game, not to one socket: it is kept through a reconnect or a token renewal, with the pill showing the connection state, and cleared only when the player switches game or leaves the page. A frame handler that throws is reported to PostHog error tracking once; the socket stays open and keeps handling frames.
 
 ### Price chart
 
@@ -456,6 +514,15 @@ These are candidates for future design cycles. None are committed.
 ---
 
 ## Known Gaps
+
+### The leaderboard values an unquoted holding at cost without saying so
+
+`computeLeaderboard` (`services/leaderboard.ts`), and through it the portfolio
+snapshot worker and the final ranking at game end, prices each holding from its
+`stock_price_cache` row whatever the row's age, and falls back to
+`avgCostBasis` when there is no row. Neither case is marked. The portfolio
+endpoint labels the same situation (*Pricing a holding*); the leaderboard does
+not yet.
 
 ### Open orders are capped per game-player
 
@@ -508,13 +575,24 @@ NYSE half-day early closes. A day order placed the day after Thanksgiving
 expires roughly three hours late. Bounded and documented at the call site;
 fixing it means teaching the market calendar about early closes.
 
-### Ended games depend on a status write to seal off
+### An order can fill in the seconds after a game's end
 
-`settlePendingTrades` and `evaluateTriggers` both refuse to fill orders in games
-whose status is not `active`. Nothing sweeps `games.status` on a timer —
-`recomputeGameStatus` runs only from route handlers — so a game whose end date
-has passed but which nobody has requested still reads `active` and its queued
-orders can still fill. Ranking-neutral today; a scheduled sweeper would close it.
+`settlePendingTrades` and `evaluateTriggers` refuse to fill orders in games
+whose status is not `active`, and trust the stored status rather than the end
+date. Until 2026-12 nothing swept `games.status` on a timer, so a game nobody
+requested kept reading `active` past its end and its orders kept filling. The
+pending-orders tick now runs `GameLifecycle.sweepStatuses` before it settles or
+triggers anything, so the window is what is left of one tick: a game whose end
+falls between the sweep and the fills in that same tick can still fill then.
+The `fill-ignores-end-date` CodeQL warnings stay open for this. Bounding the
+fill queries by `games.endDate` would close it.
+
+### The status sweep scans the games table
+
+`sweepStatuses` is one query that returns only the games that are due, but
+`games` has no index on `status` or the dates, so the database scans the table
+on every tick. Harmless at the current size; an index on `(status, end_date)`
+would need a migration.
 
 ### Login throttle state is per-process
 

@@ -87,7 +87,7 @@ export const adminAuditLog = sqliteTable('admin_audit_log', {
 
 /**
  * Trading tournament instances. `status` is stored here but always recomputed
- * from `startDate`/`endDate` at read time via `recomputeGameStatus`.
+ * from `startDate`/`endDate` at read time via `GameLifecycle.recomputeStatus`.
  * Dates are stored as ISO 8601 text (SQLite has no native date type).
  */
 export const games = sqliteTable('games', {

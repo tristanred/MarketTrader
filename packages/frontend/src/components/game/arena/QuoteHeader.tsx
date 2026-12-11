@@ -2,6 +2,7 @@ import { Info } from 'lucide-react';
 import { Panel, PanelHeader, PanelBody } from '@/components/panel';
 import { cn } from '@/lib/utils';
 import { useCommandKStore } from '@/stores/commandKStore';
+import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import type { TradeDirection } from '@markettrader/shared';
 
 export interface QuoteHeaderProps {
@@ -9,6 +10,10 @@ export interface QuoteHeaderProps {
   last?: number;
   changeAbs?: number;
   changePct?: number;
+  /** `last` is a recent cached quote, not a fresh one. */
+  delayed?: boolean;
+  /** No source has a price for the symbol; shows "—" and says so instead of a blank. */
+  noQuote?: boolean;
   onTrade?: (direction: TradeDirection) => void;
   /** Opens the quote-information window. Without it the ticker is plain text. */
   onOpenQuote?: () => void;
@@ -28,6 +33,8 @@ export function QuoteHeader({
   last,
   changeAbs,
   changePct,
+  delayed = false,
+  noQuote = false,
   onTrade,
   onOpenQuote,
   className,
@@ -85,6 +92,12 @@ export function QuoteHeader({
           {last !== undefined ? (
             <span className="font-mono text-xl font-semibold tracking-tight text-text-strong">
               {new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(last)}
+              {delayed ? <DelayedTag className="ml-1.5 text-[10px] font-normal uppercase tracking-[0.14em]" /> : null}
+            </span>
+          ) : noQuote ? (
+            <span className="font-mono text-xl font-semibold tracking-tight text-text-strong">
+              —
+              <NoQuoteTag className="ml-1.5 text-[10px] font-normal uppercase tracking-[0.14em]" />
             </span>
           ) : null}
           {changePct !== undefined ? (

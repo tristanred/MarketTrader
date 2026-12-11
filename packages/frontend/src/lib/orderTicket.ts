@@ -162,10 +162,12 @@ export function evaluateOrderTicket(
     direction === 'buy'
       ? buyReservationPrice(orderType, fields.limitPrice.price, fields.stopPrice.price, position.quotePrice)
       : { unitPrice: position.quotePrice, basis: 'quote' as const };
+  // A negative count is a reservation that broke the server's reserved ≤ owned
+  // invariant: the dialog prints it as is, but sizing floors at 0.
   const maxQuantity =
     direction === 'buy'
       ? maxAffordable(position.cashBalance - commission, unitPrice)
-      : position.availableShares;
+      : Math.max(0, position.availableShares);
   const quantity = Math.min(Math.max(1, draft.quantity ?? 1), Math.max(1, maxQuantity));
   const total = unitPrice === undefined ? undefined : unitPrice * quantity + commission;
 

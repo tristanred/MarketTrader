@@ -55,6 +55,66 @@ export class HoldingInvariantError extends Error {
   }
 }
 
+/** One executed trade of a position, its price already a number. */
+export interface ReplayTrade {
+  id: string;
+  direction: string;
+  quantity: number;
+  price: number;
+  executedAt: string;
+  placedAt: string;
+}
+
+/** A position as its executed trades rebuild it; quantity 0 means closed. */
+export interface ReplayedPosition {
+  quantity: number;
+  avgCostBasis: number;
+  openedAt: string | null;
+}
+
+/** A replayed sell took more shares than the trades before it leave. */
+export class ReplayOversellError extends Error {
+  constructor(
+    readonly tradeId: string,
+    readonly sold: number,
+    readonly held: number,
+  ) {
+    super(`trade ${tradeId} sold ${sold} when the executed trades before it leave ${held}`);
+    this.name = 'ReplayOversellError';
+  }
+}
+
+/**
+ * Rebuilds a position from its executed trades in fill order, with the same
+ * weighted average {@link addShares} writes for a buy.
+ *
+ * @throws {ReplayOversellError} when a sell takes more than the trades before it leave.
+ */
+export function replayPosition(executed: readonly ReplayTrade[]): ReplayedPosition {
+  const ordered = [...executed].sort(
+    (a, b) =>
+      a.executedAt.localeCompare(b.executedAt) || a.placedAt.localeCompare(b.placedAt) || a.id.localeCompare(b.id),
+  );
+  let quantity = 0;
+  let avgCostBasis = 0;
+  let openedAt: string | null = null;
+  for (const t of ordered) {
+    if (t.direction === 'buy') {
+      avgCostBasis = quantity === 0 ? t.price : (quantity * avgCostBasis + t.quantity * t.price) / (quantity + t.quantity);
+      if (quantity === 0) openedAt = t.executedAt;
+      quantity += t.quantity;
+    } else {
+      if (t.quantity > quantity) throw new ReplayOversellError(t.id, t.quantity, quantity);
+      quantity -= t.quantity;
+      if (quantity === 0) {
+        avgCostBasis = 0;
+        openedAt = null;
+      }
+    }
+  }
+  return { quantity, avgCostBasis, openedAt };
+}
+
 function positionFilter(position: PositionRef) {
   const { portfolios } = schema;
   return and(eq(portfolios.gamePlayerId, position.gamePlayerId), eq(portfolios.symbol, position.symbol));

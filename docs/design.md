@@ -287,8 +287,8 @@ override is a `system_settings` row keyed `config.override.<KEY>`, audited as
 `system.config.override` / `system.config.reset`, applied from the next read, re-applied at boot
 (which logs a warning listing them), and wins over the environment until reset. A wait already in
 progress finishes first: an active rate-limit backoff or login lockout keeps its expiry. Worker
-intervals are the exception — `startIntervalWorker` re-reads its interval at least every 10 s, so
-lowering one takes effect within that window. Override bounds are
+intervals are the exception — `startIntervalWorker`, which every `BackgroundWork` loop runs on,
+re-reads its interval at least every 10 s, so lowering one takes effect within that window. Override bounds are
 tighter than environment parsing so a mis-click cannot, say, set a 1 ms cache TTL. Restart-only
 options are read-only and say why. The panel also shows the bundle's `VITE_*` build-time values.
 

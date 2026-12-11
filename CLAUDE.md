@@ -187,6 +187,35 @@ Every exported function, class, and interface must have a JSDoc comment unless t
 
 ---
 
+## Background Work
+
+Every timer, loop and worker the app starts is registered with the one `BackgroundWork` in
+`buildApp` (`workers/background-work.ts`, decorated as `app.backgroundWork`) — never a bare
+`setInterval` plus its own `onClose` hook. A periodic job is
+`app.backgroundWork.every(name, intervalMs, tick, { immediate? })`; `add(name, start)` is for a task
+with its own start or stop work (the indices broadcaster loads settings first, the usage rollup
+flushes on stop). Register before `buildApp` calls `start()` — a route plugin may, a later call throws.
+
+- **What the runner guarantees** (`startIntervalWorker`, `workers/interval-worker.ts`, which every
+  loop runs on): a tick never starts while the previous one is running (a slow upstream skips a
+  fire instead of stacking calls); `stop()` resolves only once the tick in flight has finished, so no
+  tick writes the database after `closeDb()`; a tick that rejects is logged and the next still runs
+  (`every` supplies the registry's logger; a direct caller must pass `onError`, or the failure shows
+  only as `outcome=error` on `markettrader.worker.ticks`); the timer is `unref`'d. A live interval is passed as a getter and re-read at least every 10 s, so an
+  admin override applies without a restart.
+- **Order.** `start()` runs after `ConfigOverridesService` has loaded the persisted overrides, so no
+  first tick reads a stale value. Tasks start in registration order and stop in reverse, each stop
+  awaited, from one `onClose` hook added last — Fastify runs `onClose` last-added first, so every
+  loop has finished before the analysis service stops and `EventBus.drain()` waits out the handlers
+  the loops' events started.
+- `disablePoller` (tests only; the name predates the registry) starts none of it.
+- The two WS revalidation sweeps still own a `setInterval` in their route (unref'd, cleared
+  `onClose`) and are the one exception left to move.
+- The CodeQL query `unpaired-background-start` reports a start in `buildApp` that is neither
+  returned from a `BackgroundWork.add` factory nor stopped from an `onClose` hook.
+
+---
+
 ## Authentication
 
 - Access token: 15-minute JWT, `Authorization: Bearer <token>` header on REST requests

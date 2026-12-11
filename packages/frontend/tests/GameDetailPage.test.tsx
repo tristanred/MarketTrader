@@ -66,6 +66,7 @@ vi.mock('@/api/trades', () => ({
           marketValue: 22730.4,
           unrealizedPnL: 1730.4,
           unrealizedPnLPercent: 8.24,
+          priceStatus: 'live',
         },
         {
           symbol: 'NVDA',
@@ -76,6 +77,7 @@ vi.mock('@/api/trades', () => ({
           marketValue: 47132,
           unrealizedPnL: 9132,
           unrealizedPnLPercent: 24.03,
+          priceStatus: 'live',
         },
       ],
     },

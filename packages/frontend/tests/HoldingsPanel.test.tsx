@@ -15,6 +15,7 @@ const ROWS: HoldingRow[] = [
     marketValue: 22730.4,
     unrealizedPnL: 1730.4,
     unrealizedPnLPercent: 8.24,
+    priceStatus: 'live',
   },
   {
     symbol: 'NVDA',
@@ -26,6 +27,7 @@ const ROWS: HoldingRow[] = [
     marketValue: 47132,
     unrealizedPnL: 9132,
     unrealizedPnLPercent: 24.03,
+    priceStatus: 'live',
   },
 ];
 

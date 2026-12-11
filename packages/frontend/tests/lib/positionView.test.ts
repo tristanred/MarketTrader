@@ -19,6 +19,7 @@ const HOLDING: EnrichedHolding = {
   marketValue: 1_040,
   unrealizedPnL: 40,
   unrealizedPnLPercent: 4,
+  priceStatus: 'live',
 };
 
 describe('resolveCurrentPrice', () => {
@@ -61,6 +62,7 @@ describe('derivePositionView', () => {
       marketValue: HOLDING.marketValue,
       unrealizedPnL: HOLDING.unrealizedPnL,
       unrealizedPnLPercent: HOLDING.unrealizedPnLPercent,
+      priceStatus: 'live',
     });
   });
 

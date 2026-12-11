@@ -49,6 +49,7 @@ const HELD: PlayerPortfolio = {
       marketValue: 1_040,
       unrealizedPnL: 40,
       unrealizedPnLPercent: 4,
+      priceStatus: 'live',
     },
   ],
   totalValue: 2_040,

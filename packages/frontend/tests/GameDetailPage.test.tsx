@@ -5,6 +5,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { useAuthStore } from '@/stores/authStore';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
+import type { GameStatus } from '@markettrader/shared';
+
+// Mutable so a test can render the page for a game in another phase.
+const gameFixture = vi.hoisted(() => ({ status: 'active' as GameStatus }));
 
 vi.mock('@/api/games', async () => {
   const actual = await vi.importActual<typeof import('@/api/games')>('@/api/games');
@@ -15,7 +19,7 @@ vi.mock('@/api/games', async () => {
         ? {
             id,
             name: 'Friday Night Bloodbath',
-            status: 'active',
+            status: gameFixture.status,
             startDate: '2026-05-12T00:00:00Z',
             endDate: '2026-05-25T23:59:59Z',
             startingBalance: 100000,
@@ -151,6 +155,9 @@ describe('GameDetailPage', () => {
       token: 't',
       user: { id: 'u2', username: 'tristan', groups: [] },
     });
+    gameFixture.status = 'active';
+    useQuoteDialogStore.getState().closeQuote();
+    useQuoteDialogStore.getState().closeTradeOrder();
   });
 
   it('renders all nine arena panels', () => {
@@ -199,5 +206,47 @@ describe('GameDetailPage', () => {
     render(wrap());
     const meRow = screen.getByText('tristan').closest('li');
     expect(meRow?.getAttribute('data-current-user')).toBe('true');
+  });
+
+  describe('trade affordances by game status', () => {
+    function tradeButtons() {
+      return {
+        buy: screen.getByRole('button', { name: 'BUY' }),
+        sell: screen.getByRole('button', { name: 'SELL' }),
+      };
+    }
+
+    it('offers Buy and Sell while the game is active', () => {
+      render(wrap());
+      expect(tradeButtons().buy).toBeEnabled();
+      expect(tradeButtons().sell).toBeEnabled();
+    });
+
+    it('offers no way to trade before the game starts', async () => {
+      gameFixture.status = 'pending';
+      render(wrap());
+      expect(tradeButtons().buy).toBeDisabled();
+      expect(tradeButtons().sell).toBeDisabled();
+      useQuoteDialogStore.getState().openQuote('AAPL');
+      expect(await screen.findByRole('link', { name: /view aapl on tradingview/i })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /trade aapl/i })).toBeNull();
+    });
+
+    // Business Rule 5: the server refuses every trade unless the game is active.
+    // Both fail today — the page gates on `status !== 'pending'`.
+    it.fails('disables Buy and Sell once the game has ended', () => {
+      gameFixture.status = 'ended';
+      render(wrap());
+      expect(tradeButtons().buy).toBeDisabled();
+      expect(tradeButtons().sell).toBeDisabled();
+    });
+
+    it.fails('offers no Trade button in the quote window once the game has ended', async () => {
+      gameFixture.status = 'ended';
+      render(wrap());
+      useQuoteDialogStore.getState().openQuote('AAPL');
+      expect(await screen.findByRole('link', { name: /view aapl on tradingview/i })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /trade aapl/i })).toBeNull();
+    });
   });
 });

@@ -253,11 +253,7 @@ export function TradeOrderDialog({
         result_kind: result.kind,
       });
       toast({
-        ...describeOutcome(
-          result,
-          { symbol: activeSymbol, direction: tradeDirection, quantity: effectiveQuantity, orderType, timeInForce },
-          displayPrice,
-        ),
+        ...describeOutcome(result, payload),
         variant: 'success',
       });
       onOpenChange(false);

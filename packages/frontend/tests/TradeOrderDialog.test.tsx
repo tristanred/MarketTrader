@@ -24,6 +24,7 @@ import {
 import { usePortfolio, usePlaceTrade } from '../src/api/trades';
 import { useLiveStore } from '../src/stores/liveStore';
 import { TradeOrderDialog } from '../src/components/TradeOrderDialog';
+import { useToastStore } from '../src/components/ui/toast';
 
 const PRICE = 100;
 const SYMBOL = 'AAPL';
@@ -99,7 +100,11 @@ beforeEach(() => {
     error: null,
   } as unknown as ReturnType<typeof usePortfolio>);
   placeMutate.mockReset();
-  placeMutate.mockResolvedValue({ kind: 'executed', priceWasStale: false });
+  placeMutate.mockResolvedValue({
+    kind: 'executed',
+    trade: { id: 't1', gamePlayerId: 'gp1', symbol: SYMBOL, direction: 'buy', quantity: 1, price: PRICE, executedAt: '2026-05-14T00:00:00Z' },
+    cashBalance: 100_000 - PRICE,
+  });
   vi.mocked(usePlaceTrade).mockReturnValue({
     mutateAsync: placeMutate,
     isPending: false,
@@ -265,6 +270,22 @@ describe('TradeOrderDialog', () => {
       timeInForce: 'day',
       limitPrice: 95,
     });
+  });
+
+  it('confirms a fill at the price the server filled, not the quote on screen', async () => {
+    useToastStore.setState({ toasts: [] });
+    placeMutate.mockResolvedValue({
+      kind: 'executed',
+      trade: { id: 't1', gamePlayerId: 'gp1', symbol: SYMBOL, direction: 'buy', quantity: 1, price: 101.5, executedAt: '2026-05-14T00:00:00Z' },
+      cashBalance: 100_000 - 101.5,
+    });
+    const user = userEvent.setup();
+    render(wrap(<TradeOrderDialog {...baseProps} />));
+    await user.click(submitBtn());
+
+    expect(useToastStore.getState().toasts).toMatchObject([
+      { title: `Bought 1 ${SYMBOL} at $101.50`, description: 'Total $101.50.', variant: 'success' },
+    ]);
   });
 
   it('disables submit when selling with no holdings', () => {

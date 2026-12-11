@@ -18,6 +18,7 @@ import type {
   PlaceTradeRequest,
   TimeInForce,
   TradeDirection,
+  WorkingOrder,
 } from '@markettrader/shared';
 import type { PlaceTradeResponse } from '@/api/trades';
 import type { MarketPrice } from '@/lib/positionView';
@@ -330,41 +331,63 @@ export function toPlaceTradeRequest(
   };
 }
 
-const ORDER_TYPE_COPY: Record<Exclude<OrderType, 'market'>, string> = {
-  limit: 'limit',
-  stop: 'stop',
-  stop_limit: 'stop-limit',
-  bracket: 'bracket',
-};
+const TERM_COPY: Record<TimeInForce, string> = { day: 'Day', gtc: 'Good til canceled' };
 
-/** The toast for a placed order: filled now, resting until its price, or queued for the open. */
+function restingPrices(order: WorkingOrder, isBracketEntry: boolean): string {
+  const usd = (n: number | null) => (n === null ? '—' : formatUSD(n));
+  if (isBracketEntry) {
+    const entry = order.limitPrice === null ? 'Entry at market' : `Entry limit ${usd(order.limitPrice)}`;
+    return `${entry}, take profit ${usd(order.takeProfitPrice)}, stop loss ${usd(order.stopLossPrice)}`;
+  }
+  switch (order.orderType) {
+    case 'stop':
+      return `Stop ${usd(order.stopPrice)}`;
+    case 'stop_limit':
+      return `Stop ${usd(order.stopPrice)}, limit ${usd(order.limitPrice)}`;
+    default:
+      return `Limit ${usd(order.limitPrice)}`;
+  }
+}
+
+/**
+ * The toast for a placed order, from what the server answered: a fill at the
+ * price and quantity it filled, a resting order at the prices it stored, or a
+ * queued order with the cash it held. A quote is never presented as a fill.
+ */
 export function describeOutcome(
   result: PlaceTradeResponse,
-  order: Pick<PlaceTradeRequest, 'symbol' | 'direction' | 'quantity'> & {
-    orderType: OrderType;
-    timeInForce: TimeInForce;
-  },
-  quotePrice: number | undefined,
+  order: Pick<PlaceTradeRequest, 'symbol' | 'direction' | 'quantity'>,
 ): { title: string; description?: string } {
-  const { symbol, direction, quantity, orderType, timeInForce } = order;
-  const verb = direction === 'buy' ? 'Buy' : 'Sell';
+  const verb = order.direction === 'buy' ? 'Buy' : 'Sell';
   if (result.kind === 'pending') {
-    return {
-      title: `${verb} ${quantity} ${symbol} queued`,
-      description: `Order will execute at next market open (~ ${formatUSD(result.pending.reservedPrice * quantity)}).`,
-    };
+    const { pending } = result;
+    const title = `${verb} ${pending.quantity} ${pending.symbol} queued for the open`;
+    const opens = 'Fills at the next market open.';
+    return pending.reservedCash === null
+      ? { title, description: opens }
+      : {
+          title,
+          description: `${formatUSD(pending.reservedCash)} held (${formatUSD(pending.reservedPrice)} a share). ${opens}`,
+        };
   }
   if (result.kind === 'working') {
-    const label = orderType === 'market' ? 'market' : ORDER_TYPE_COPY[orderType];
+    const title = `${verb} ${order.quantity} ${order.symbol} placed`;
+    // A bracket answers with three rows; the entry carries the exits, and its
+    // own orderType is 'limit' or 'market', not 'bracket'.
+    const entry = result.orders.find((o) => o.bracketRole === 'entry');
+    const row = entry ?? result.orders[0];
+    if (row === undefined) return { title };
     return {
-      title: `${verb} ${quantity} ${symbol} placed`,
-      description: `${label} ${timeInForce.toUpperCase()} order resting — will fill when the price condition is met.`,
+      title,
+      description: `${restingPrices(row, entry !== undefined)} · ${TERM_COPY[row.timeInForce]}. Fills when the price is reached.`,
     };
   }
-  const title = `${direction === 'buy' ? 'Bought' : 'Sold'} ${quantity} ${symbol}`;
+  const { trade } = result;
+  const title = `${trade.direction === 'buy' ? 'Bought' : 'Sold'} ${trade.quantity} ${trade.symbol} at ${formatUSD(trade.price)}`;
+  const total = `Total ${formatUSD(trade.price * trade.quantity)}.`;
   if (result.priceWasStale === true) {
     const ageSec = Math.round((result.priceAgeMs ?? 0) / 1000);
-    return { title, description: `Filled at last known price (${ageSec}s old) — live data was rate-limited.` };
+    return { title, description: `${total} Filled at the last known price (${ageSec}s old): live data was rate-limited.` };
   }
-  return quotePrice === undefined ? { title } : { title, description: `~ ${formatUSD(quotePrice * quantity)}` };
+  return { title, description: total };
 }

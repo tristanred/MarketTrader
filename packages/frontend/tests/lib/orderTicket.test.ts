@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import type { OrderType, TradeDirection } from '@markettrader/shared';
+import type { OrderType, TradeDirection, WorkingOrder } from '@markettrader/shared';
 import {
   allowedOrderTypes,
   describeOutcome,
@@ -350,37 +350,82 @@ describe('toPlaceTradeRequest', () => {
 });
 
 describe('describeOutcome', () => {
-  const order = { symbol: 'AAPL', direction: 'buy', quantity: 3, orderType: 'limit', timeInForce: 'gtc' } as const;
+  const order = { symbol: 'AAPL', direction: 'buy', quantity: 3 } as const;
+  const resting = (over: Partial<WorkingOrder>): WorkingOrder => ({
+    id: 'w',
+    gamePlayerId: 'gp',
+    symbol: 'AAPL',
+    direction: 'buy',
+    quantity: 3,
+    orderType: 'limit',
+    timeInForce: 'gtc',
+    limitPrice: null,
+    stopPrice: null,
+    stopTriggeredAt: null,
+    parentTradeId: null,
+    bracketRole: null,
+    takeProfitPrice: null,
+    stopLossPrice: null,
+    expiresAt: null,
+    reservedCash: null,
+    placedAt: '2026-05-14T00:00:00Z',
+    ...over,
+  });
+  const working = (...orders: WorkingOrder[]) => ({ kind: 'working', orders }) as const;
 
-  it('describes a resting order by its type and term', () => {
-    expect(describeOutcome({ kind: 'working', orders: [] }, order, 100)).toEqual({
-      title: 'Buy 3 AAPL placed',
-      description: 'limit GTC order resting — will fill when the price condition is met.',
-    });
-    expect(
-      describeOutcome({ kind: 'working', orders: [] }, { ...order, orderType: 'stop_limit', timeInForce: 'day' }, 100)
-        .description,
-    ).toBe('stop-limit DAY order resting — will fill when the price condition is met.');
+  it.each([
+    ['limit', [resting({ limitPrice: 95 })], 'Limit $95.00 · Good til canceled. Fills when the price is reached.'],
+    ['stop', [resting({ orderType: 'stop', stopPrice: 120, timeInForce: 'day' })], 'Stop $120.00 · Day. Fills when the price is reached.'],
+    [
+      'stop-limit',
+      [resting({ orderType: 'stop_limit', stopPrice: 120, limitPrice: 121 })],
+      'Stop $120.00, limit $121.00 · Good til canceled. Fills when the price is reached.',
+    ],
+    [
+      'bracket with an entry limit',
+      [
+        resting({ bracketRole: 'entry', limitPrice: 95, takeProfitPrice: 110, stopLossPrice: 90 }),
+        resting({ id: 'tp', direction: 'sell', bracketRole: 'take_profit', parentTradeId: 'w', limitPrice: 110 }),
+        resting({ id: 'sl', direction: 'sell', orderType: 'stop', bracketRole: 'stop_loss', parentTradeId: 'w', stopPrice: 90 }),
+      ],
+      'Entry limit $95.00, take profit $110.00, stop loss $90.00 · Good til canceled. Fills when the price is reached.',
+    ],
+    [
+      'bracket with a market entry',
+      [
+        resting({ id: 'sl', direction: 'sell', orderType: 'stop', bracketRole: 'stop_loss', parentTradeId: 'w', stopPrice: 90 }),
+        resting({ orderType: 'market', bracketRole: 'entry', takeProfitPrice: 110, stopLossPrice: 90, timeInForce: 'day' }),
+      ],
+      'Entry at market, take profit $110.00, stop loss $90.00 · Day. Fills when the price is reached.',
+    ],
+  ] as const)('states a resting %s order by the prices the server stored', (_name, orders, description) => {
+    expect(describeOutcome(working(...orders), order)).toEqual({ title: 'Buy 3 AAPL placed', description });
   });
 
-  it('describes a queued order at the price the server held', () => {
+  it('states a queued buy by the cash held, never as a fill', () => {
     const pending = {
       id: 'p',
       gamePlayerId: 'gp',
       symbol: 'AAPL',
-      direction: 'sell',
+      direction: 'buy',
       quantity: 3,
       reservedPrice: 101,
-      reservedCash: null,
+      reservedCash: 303,
       placedAt: '2026-05-14T00:00:00Z',
     } as const;
-    expect(describeOutcome({ kind: 'pending', pending }, { ...order, direction: 'sell' }, 100)).toEqual({
-      title: 'Sell 3 AAPL queued',
-      description: 'Order will execute at next market open (~ $303.00).',
+    expect(describeOutcome({ kind: 'pending', pending }, order)).toEqual({
+      title: 'Buy 3 AAPL queued for the open',
+      description: '$303.00 held ($101.00 a share). Fills at the next market open.',
     });
+    expect(
+      describeOutcome(
+        { kind: 'pending', pending: { ...pending, direction: 'sell', reservedCash: null } },
+        { ...order, direction: 'sell' },
+      ),
+    ).toEqual({ title: 'Sell 3 AAPL queued for the open', description: 'Fills at the next market open.' });
   });
 
-  it('describes a fill at the quote, or says the price was stale', () => {
+  it('states a fill at the price and quantity the server filled, stale or not', () => {
     const fill = {
       id: 't',
       gamePlayerId: 'gp',
@@ -391,10 +436,13 @@ describe('describeOutcome', () => {
       executedAt: '2026-05-14T00:00:00Z',
     } as const;
     const trade = { kind: 'executed', trade: fill, cashBalance: 0 } as const;
-    expect(describeOutcome(trade, order, 100)).toEqual({ title: 'Bought 3 AAPL', description: '~ $300.00' });
-    expect(describeOutcome(trade, order, undefined)).toEqual({ title: 'Bought 3 AAPL' });
-    expect(describeOutcome({ ...trade, priceWasStale: true, priceAgeMs: 42_400 }, order, 100).description).toBe(
-      'Filled at last known price (42s old) — live data was rate-limited.',
+    expect(describeOutcome(trade, order)).toEqual({ title: 'Bought 3 AAPL at $100.20', description: 'Total $300.60.' });
+    expect(describeOutcome({ ...trade, trade: { ...fill, direction: 'sell' } }, order).title).toBe(
+      'Sold 3 AAPL at $100.20',
     );
+    expect(describeOutcome({ ...trade, priceWasStale: true, priceAgeMs: 42_400 }, order)).toEqual({
+      title: 'Bought 3 AAPL at $100.20',
+      description: 'Total $300.60. Filled at the last known price (42s old): live data was rate-limited.',
+    });
   });
 });

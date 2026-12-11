@@ -176,9 +176,13 @@ describe('PATCH /admin/trades/:id/price', () => {
       expect(res.statusCode, res.body).toBe(204);
     });
 
-    await editPrice(bought.id, 90);
+    const res = await editPrice(bought.id, 90);
 
+    // The delta was computed from a price that is no longer on the row.
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ error: string }>().error).toBe('race_lost');
     const finalPrice = Number((await tradeRow(bought.id)).price);
+    expect(finalPrice).toBe(80);
     expect(await cashOf(gamePlayerId)).toBe(START - 10 * finalPrice);
   });
 });

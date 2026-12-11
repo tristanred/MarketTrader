@@ -53,6 +53,14 @@ describe('price fields', () => {
     expect(evaluate({ orderType, ...prices }).ready).toBe(ready);
   });
 
+  it('refuses a bracket entry limit that is typed but not positive, which the server would 400', () => {
+    const exits = { takeProfitPrice: '150', stopLossPrice: '50' };
+    const zero = evaluate({ orderType: 'bracket', limitPrice: '0', ...exits });
+    expect(zero.ready).toBe(false);
+    expect(zero.fields.limitPrice.invalid).toBe(true);
+    expect(evaluate({ orderType: 'bracket', limitPrice: '', ...exits }).ready).toBe(true);
+  });
+
   it('flags a non-positive required limit, but not an empty one', () => {
     expect(evaluate({ orderType: 'limit', limitPrice: '0' }).fields.limitPrice.invalid).toBe(true);
     expect(evaluate({ orderType: 'limit', limitPrice: '' }).fields.limitPrice.invalid).toBe(false);

@@ -135,3 +135,22 @@ describe('what the server reserves, per order type (shared with the trade ticket
     });
   });
 });
+
+describe('an optional bracket entry limit', () => {
+  it('is refused when it is not positive, before anything is reserved', async () => {
+    const app = await appFor(false);
+    const { place, portfolio } = await playerIn(app, 'sizing-entry', table.cash);
+
+    const res = await place({
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'bracket',
+      limitPrice: 0,
+      takeProfitPrice: 150,
+      stopLossPrice: 50,
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect((await portfolio()).cashBalance).toBe(table.cash);
+  });
+});

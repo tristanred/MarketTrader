@@ -106,9 +106,9 @@ function positive(text: string): number | null {
   return n > 0 ? n : null;
 }
 
-function field(shown: boolean, text: string, flagWhenInvalid: boolean): PriceFieldState {
+function field(shown: boolean, text: string): PriceFieldState {
   const price = positive(text);
-  return { shown, price, invalid: shown && flagWhenInvalid && text.length > 0 && price === null };
+  return { shown, price, invalid: shown && text.length > 0 && price === null };
 }
 
 /**
@@ -126,10 +126,10 @@ export function evaluateOrderTicket(
   const stopShown = orderType === 'stop' || orderType === 'stop_limit';
 
   const fields = {
-    limitPrice: field(limitRequired || isBracket, draft.limitPrice, limitRequired),
-    stopPrice: field(stopShown, draft.stopPrice, true),
-    takeProfitPrice: field(isBracket, draft.takeProfitPrice, false),
-    stopLossPrice: field(isBracket, draft.stopLossPrice, false),
+    limitPrice: field(limitRequired || isBracket, draft.limitPrice),
+    stopPrice: field(stopShown, draft.stopPrice),
+    takeProfitPrice: field(isBracket, draft.takeProfitPrice),
+    stopLossPrice: field(isBracket, draft.stopLossPrice),
   };
 
   const tp = fields.takeProfitPrice.price;
@@ -153,7 +153,8 @@ export function evaluateOrderTicket(
       case 'stop_limit':
         return fields.limitPrice.price !== null && fields.stopPrice.price !== null;
       case 'bracket':
-        return tp !== null && sl !== null && !exitsCross;
+        // The entry limit is optional, but one that is typed must be valid.
+        return tp !== null && sl !== null && !exitsCross && !fields.limitPrice.invalid;
     }
   })();
 

@@ -288,6 +288,18 @@ describe('TradeOrderDialog', () => {
     expect(submitBtn()).toBeEnabled();
   });
 
+  it('BRACKET: an entry limit that is typed must be positive', async () => {
+    const user = userEvent.setup();
+    render(wrap(<TradeOrderDialog {...baseProps} />));
+    await selectPriceType(user, 'BRACKET');
+    expect(submitBtn()).toBeEnabled();
+
+    fireEvent.change(screen.getByLabelText(/entry limit/i), { target: { value: '0' } });
+
+    expect(submitBtn()).toBeDisabled();
+    expect(screen.getByText(/must be greater than 0/i)).toBeInTheDocument();
+  });
+
   it('submits a LIMIT buy with the expected payload', async () => {
     const user = userEvent.setup();
     render(wrap(<TradeOrderDialog {...baseProps} />));

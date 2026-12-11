@@ -5,7 +5,12 @@ import { and, eq } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import { cancelledOrders, cancelOpenOrder, OpenOrderNotFoundError } from '../../services/order-lifecycle.js';
+import {
+  cancelledOrders,
+  cancelOpenOrder,
+  OpenOrderNotFoundError,
+  siblingsCancelledBy,
+} from '../../services/order-lifecycle.js';
 import { isOpenOrderStatus } from '../../services/open-order.js';
 import { fillOpenOrder } from '../../services/trade.js';
 import type { StockProvider } from '../../providers/index.js';
@@ -115,7 +120,10 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
 
       // The fill has committed in its own transaction. Nothing below may answer
       // as if it had not: an admin told "failed" would force-execute it again.
-      await announcer.announce({ kind: 'filled', result, origin: 'admin' });
+      await announcer.announceAll([
+        { kind: 'filled', result, origin: 'admin' },
+        { kind: 'cancelled', orders: siblingsCancelledBy(result, trade.gamePlayerId) },
+      ]);
       try {
         await db.transaction(async (tx) => {
           await recordAdminAction(tx, {

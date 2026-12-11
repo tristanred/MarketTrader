@@ -427,6 +427,28 @@ describe('order outcomes — what each transition announces', () => {
         ]),
       );
     });
+    it('an admin force-executing a bracket leg announces the sibling it cancelled', async () => {
+      const { gameId, headers } = await seedGame();
+      const res = await place(gameId, headers, {
+        symbol: 'AAPL', direction: 'buy', quantity: 1, orderType: 'bracket',
+        takeProfitPrice: 300, stopLossPrice: 100, timeInForce: 'gtc',
+      });
+      const orders = res.json<{ orders: Array<{ id: string; bracketRole: string }> }>().orders;
+      await tick();
+      const tp = orders.find((o) => o.bracketRole === 'take_profit')!;
+      const sl = orders.find((o) => o.bracketRole === 'stop_loss')!;
+      broadcast.mockClear();
+      const forced = await app.inject({
+        method: 'POST', url: `/admin/trades/${tp.id}/force-execute`, headers: adminHeaders, payload: { price: 310 },
+      });
+      expect(forced.statusCode, forced.body).toBe(200);
+      await quiet();
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'trade_executed', data: expect.objectContaining({ symbol: 'AAPL', direction: 'sell' }) },
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId: sl.id, reason: 'OCO_SIBLING_FILLED' }) },
+        { event: 'leaderboard_update', data: expect.any(Array) },
+      ]);
+    });
   });
 
   describe('triggered', () => {

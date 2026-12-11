@@ -6,7 +6,7 @@ import type { StockProvider } from '../providers/index.js';
 import { TradeError } from '../providers/index.js';
 import { releaseOrderHold } from './order-reservation.js';
 import { orderIsOpen, type OpenOrderStatus } from './open-order.js';
-import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
+import { fillOpenOrder, type ExecuteTradeResult, type OpenOrderFillResult } from './trade.js';
 
 /** Most single-symbol quote requests in flight when the provider has no batch path. */
 const MAX_CONCURRENT_QUOTES = 8;
@@ -125,6 +125,11 @@ export function cancelledOrders(input: CancelOpenOrderInput, cancelledIds: reado
     gamePlayerId: input.gamePlayerId,
     reason: tradeId === input.tradeId ? input.reason : 'PARENT_CANCELLED',
   }));
+}
+
+/** The bracket legs a fill cancelled ({@link OpenOrderFillResult.cancelledSiblingIds}), one record each. */
+export function siblingsCancelledBy(fill: OpenOrderFillResult, gamePlayerId: string): CancelledOrder[] {
+  return fill.cancelledSiblingIds.map((tradeId) => ({ tradeId, gamePlayerId, reason: 'OCO_SIBLING_FILLED' }));
 }
 
 /**
@@ -370,8 +375,8 @@ export async function sweepOpenOrders(
       // still being open and rolls everything back when it is not.
       const result = await fillOpenOrder(db, row, quote);
       outcomes.push({ kind: 'filled', ...ids, row, trade: result.trade, result });
-      for (const tradeId of result.cancelledSiblingIds) {
-        outcomes.push({ kind: 'cancelled', ...ids, tradeId, reason: 'OCO_SIBLING_FILLED' });
+      for (const sibling of siblingsCancelledBy(result, row.gamePlayerId)) {
+        outcomes.push({ kind: 'cancelled', stage, ...sibling });
       }
     } catch (err) {
       if (err instanceof TradeError && err.code === 'ORDER_NOT_WORKING') continue;

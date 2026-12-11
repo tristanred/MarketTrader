@@ -325,6 +325,17 @@ describe('toPlaceTradeRequest', () => {
     });
   });
 
+  // The route defaults it to 'day' and the market path never reads it, but a
+  // leftover 'gtc' would still meet the game's GTC gate.
+  it('sends no term on a market order, whatever the draft holds', () => {
+    expect(request({ orderType: 'market', timeInForce: 'gtc' })).toEqual({
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'market',
+    });
+  });
+
   it('sends only the prices the order type uses', () => {
     expect(request({ orderType: 'market', limitPrice: '95', stopPrice: '90' })).not.toHaveProperty('limitPrice');
     expect(request({ orderType: 'stop', limitPrice: '95', stopPrice: '120' })).toMatchObject({ stopPrice: 120 });

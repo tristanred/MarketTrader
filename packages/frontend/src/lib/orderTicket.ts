@@ -304,7 +304,8 @@ export function prefillPrices(
 
 /**
  * The request body for a ticket that is `ready`. Sends only the prices its
- * order type shows, so a limit left over from another type never reaches a market order.
+ * order type shows, so a limit left over from another type never reaches a
+ * market order, and no term on a market order, which has none.
  */
 export function toPlaceTradeRequest(
   symbol: string,
@@ -321,7 +322,7 @@ export function toPlaceTradeRequest(
     direction: draft.direction,
     quantity: ticket.quantity,
     orderType: draft.orderType,
-    timeInForce: draft.timeInForce,
+    ...(draft.orderType !== 'market' && { timeInForce: draft.timeInForce }),
     ...(limitPrice !== undefined && { limitPrice }),
     ...(stopPrice !== undefined && { stopPrice }),
     ...(takeProfitPrice !== undefined && { takeProfitPrice }),

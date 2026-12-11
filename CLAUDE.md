@@ -190,20 +190,40 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   `WS_HEARTBEAT_INTERVAL_MS` and terminates clients that missed the previous ping. Keep the interval
   under the shortest idle timeout on the deployed path (`proxy_read_timeout`), or intermediaries reap
   idle sockets and neither end is told.
-- **Client backoff lives in one place** — `ReconnectController` (`frontend/src/lib/reconnect.ts`).
-  Both socket hooks use it. Its attempt counter clears only after a connection has been open for 30s;
-  clearing on `open` pins a socket that opens and immediately drops to the base delay forever
-  (issue #27). Sockets stop after 10 consecutive attempts and publish `offline` on
+- **One client module owns the connection** — `openLiveSocket` (`frontend/src/lib/liveSocket.ts`),
+  mounted by `useLiveSocket` (`hooks/useLiveSocket.ts`), is the only code that constructs a
+  `WebSocket`: the subprotocol offer, close classification, backoff, the refresh path, resume, and
+  status on `useConnectionStore` live there once. `useGameSocket` and `useIndicesSocket` own only
+  their path, their channel, and what they do with frames — plus, for the game hook, the `subscribe`
+  frame and its 60 s re-send. A new socket goes through `useLiveSocket`; a hand-rolled one is how the
+  two hooks drifted apart on the rules below.
+- **Client backoff lives in one place** — `ReconnectController` (`frontend/src/lib/reconnect.ts`),
+  driven by `openLiveSocket` for both sockets. Its attempt counter clears only after a connection has
+  been open for 30s; clearing on `open` pins a socket that opens and immediately drops to the base
+  delay forever (issue #27). Sockets stop after 10 consecutive attempts and publish `offline` on
   `useConnectionStore`, which turns the `LIVE` pill into a retry button.
-- **A 1008 close is not a backoff case** — since the server now closes sockets on token expiry, both
-  hooks route a 1008 on an *established* socket (open ≥ `WS_CREDENTIAL_STALE_AFTER_MS`, a frontend
-  constant in `lib/wsAuth.ts` — not an env var) to
-  `tryRefresh()` instead of `scheduleReconnect`; the new token re-runs the effect. A 1008 that lands
-  immediately is an authorization refusal — not a member, account disabled — where a fresh token
-  changes nothing, so it takes the normal backoff and reaches `offline`. Keep the two apart:
+- **A 1008 close is not a backoff case** — since the server now closes sockets on token expiry,
+  `openLiveSocket` routes a 1008 on an *established* socket (open ≥ `WS_CREDENTIAL_STALE_AFTER_MS`,
+  a frontend constant in `lib/wsAuth.ts` — not an env var) to `tryRefresh()` instead of
+  `scheduleReconnect` and stops; `useLiveSocket` opens the replacement on the new token. A 1008 that
+  lands immediately is an authorization refusal — not a member, account disabled — where a fresh
+  token changes nothing, so it takes the normal backoff and reaches `offline`. Keep the two apart:
   refreshing on the second spins forever. A 4400 (rejected frame) is never a credential case and
-  always takes the backoff path — that is the whole reason it has its own code.
-  The same holds for a 4429 (connection cap).
+  always takes the backoff path — that is the whole reason it has its own code. The same holds for a
+  4429 (connection cap). `classifyClose` (`lib/wsAuth.ts`) names each close and `CLOSE_REACTION`
+  (`lib/liveSocket.ts`) maps each kind to refresh or backoff; it is a `Record`, so a new kind fails
+  typecheck until it is decided.
+- **Live data outlives its socket** — `useGameSocket` clears `liveStore` only when the game changes
+  or the page unmounts. A new token (every 15 minutes) or a reconnect replaces the socket but keeps
+  the last prices, leaderboard and trades on screen, and `useConnectionStore` makes the pill say they
+  are not live; clearing per socket blanked them on every renewal. The indices cache is likewise
+  never cleared by a reconnect (logout clears the whole query cache).
+- **A throwing frame handler is reported, never fatal** — `openLiveSocket` runs every hook callback
+  (`onMessage`, `onOpen`, `onClose`) behind one guard that reports the error once with
+  `captureException` (`@/lib/posthog`): the socket stays open, the next frame is handled, and a throw
+  in `onClose` cannot skip the reconnect decision. A hook catches only its own `JSON.parse` (a
+  malformed frame is dropped silently); a catch around the dispatch hides the error, and rethrowing
+  makes PostHog's unhandled-error capture report it twice.
 
 ---
 

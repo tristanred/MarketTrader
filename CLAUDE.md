@@ -394,7 +394,9 @@ pnpm --filter server db:studio     # open Drizzle Studio
 5. Trades only accepted when `game.status === 'active'`
 6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`, plus the cash open buy orders took
    out of `cashBalance` at placement. Shares in an open sell order never leave the holding
-   (`portfolios.reserved_quantity` marks them) — never add open sells back
+   (`portfolios.reserved_quantity` marks them) — never add open sells back. A holding whose quote
+   cannot be fetched is carried at average cost and marked as such in the response
+   (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order
 7. Leaderboard rank = descending portfolio value
 
 ---

@@ -76,10 +76,12 @@ export type ResetResult =
   | { kind: 'reset' };
 
 /**
- * Derives the correct status for a game based on the current time.
- * Once a game is stored as `'ended'` it stays ended regardless of dates.
+ * The status a game should have at `now`, without writing it. Once a game is
+ * stored as `'ended'` it stays ended regardless of dates. Code outside the
+ * server process (which has no bus subscribers) uses this rather than
+ * {@link GameLifecycle.recomputeStatus}, leaving the transition to the server.
  */
-function computeStatus(game: GameRecord, now: string): GameStatus {
+export function statusAt(game: GameRecord, now: string): GameStatus {
   if (game.status === 'ended') return 'ended';
   if (now >= game.endDate) return 'ended';
   if (now >= game.startDate) return 'active';
@@ -348,7 +350,7 @@ export class GameLifecycle {
   async recomputeStatus(game: GameRecord, now = new Date().toISOString()): Promise<GameStatus> {
     let seen = game;
     for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
-      const next = computeStatus(seen, now);
+      const next = statusAt(seen, now);
       if (next === seen.status) return next;
       const won = await this.db
         .update(schema.games)

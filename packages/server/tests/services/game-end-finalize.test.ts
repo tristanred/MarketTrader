@@ -4,6 +4,7 @@ import { createTestDb } from '../helpers/app.js';
 import { schema } from '../../src/db/index.js';
 import type { Db } from '../../src/db/index.js';
 import { GameLifecycle } from '../../src/services/game-lifecycle.js';
+import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { applySnapshotStats } from '../../src/services/game-player-stats.js';
 import { AchievementEngine } from '../../src/achievements/engine.js';
 import { EventBus } from '../../src/events/bus.js';
@@ -50,7 +51,7 @@ describe('game-end finalize path', () => {
     // End the game. recomputeStatus → recordSnapshot → finalizeSnapshotStats
     // → re-emit snapshot.recorded → engine dispatches rock-bottom which sets
     // progress = consecutiveDaysInLastPlace (now 3 after finalize) → unlock.
-    await new GameLifecycle({ db, bus }).recomputeStatus({ id: game!.id, startDate: game!.startDate, endDate: game!.endDate, status: 'active' }, '2026-05-26T00:00:00.000Z');
+    await new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment() }).recomputeStatus({ id: game!.id, startDate: game!.startDate, endDate: game!.endDate, status: 'active' }, '2026-05-26T00:00:00.000Z');
 
     // Give the engine handlers a tick to drain.
     await new Promise((r) => setImmediate(r));

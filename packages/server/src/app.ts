@@ -192,7 +192,7 @@ export async function buildApp(
     achievementEngine.stop();
   });
 
-  const lifecycle = new GameLifecycle({ db, bus, logger: app.log });
+  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log });
 
   const stopAnalytics = registerAnalytics(bus, db, analytics);
   app.addHook('onClose', async () => {
@@ -219,7 +219,7 @@ export async function buildApp(
   await app.register(healthRoutes);
   await app.register(versionRoutes);
   await app.register(authRoutes(db, new FailedLoginTracker(runtimeConfig, loginThrottle), limits));
-  await app.register(gameRoutes(db, limits, lifecycle, bus));
+  await app.register(gameRoutes(db, limits, lifecycle));
   await app.register(publicGamesRoutes(db, lifecycle));
   await app.register(stockRoutes(db, provider, runtimeConfig));
   const stockAnalysis = new StockAnalysisService({

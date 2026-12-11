@@ -8,7 +8,6 @@ import { recordAdminAction } from '../../services/admin-audit.js';
 import type { GameLifecycle } from '../../services/game-lifecycle.js';
 import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
-import { deleteHoldingsAlongWithOrders } from '../../services/holdings.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -40,7 +39,9 @@ const addPlayerBody = z.object({ userId: z.string() });
 const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(false) });
 
 /**
- * Registers admin game-management routes (all require requireAdmin):
+ * Registers admin game-management routes (all require requireAdmin). Status
+ * override, reset and enrolment go through `lifecycle`, which audits each in
+ * the mutation's transaction:
  *   GET    /admin/games
  *   GET    /admin/games/:id
  *   PATCH  /admin/games/:id                — edit settings
@@ -210,23 +211,9 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
     }, async (request, reply) => {
       const { id } = request.params;
       const { status } = request.body;
-      const adminId = request.user.id;
-
-      const [existing] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (!existing) return reply.status(404).send({ error: 'Game not found' });
-
-      await db.transaction(async (tx) => {
-        await tx.update(games).set({ status }).where(eq(games.id, id));
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'game.set_status',
-          targetType: 'game',
-          targetId: id,
-          before: { status: existing.status },
-          after: { status },
-        });
-      });
-
+      if (!(await lifecycle.forceStatus(request.user.id, id, status))) {
+        return reply.status(404).send({ error: 'Game not found' });
+      }
       return reply.status(204).send();
     });
 
@@ -236,46 +223,15 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
     }, async (request, reply) => {
       const { id } = request.params;
       const { force } = request.query;
-      const adminId = request.user.id;
-
-      const [game] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (!game) return reply.status(404).send({ error: 'Game not found' });
-
-      const tradesRow = await db
-        .select({ c: count() })
-        .from(trades)
-        .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-        .where(eq(gamePlayers.gameId, id));
-      const tradeCount = Number(tradesRow[0]?.c ?? 0);
-
-      if (!force && tradeCount > 0) {
+      const result = await lifecycle.reset(request.user.id, id, force);
+      if (result.kind === 'not_found') return reply.status(404).send({ error: 'Game not found' });
+      if (result.kind === 'has_dependents') {
         return reply.status(409).send({
           error: 'has_dependents',
           message: 'Game has trades; pass ?force=true to wipe.',
-          dependents: { executedTrades: tradeCount },
+          dependents: { executedTrades: result.executedTrades },
         });
       }
-
-      await db.transaction(async (tx) => {
-        const playerRows = await tx.select({ id: gamePlayers.id }).from(gamePlayers).where(eq(gamePlayers.gameId, id));
-        const playerIds = playerRows.map((p) => p.id);
-        if (playerIds.length > 0) {
-          await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
-          await deleteHoldingsAlongWithOrders(tx, playerIds);
-          await tx
-            .update(gamePlayers)
-            .set({ cashBalance: Number(game.startingBalance) })
-            .where(eq(gamePlayers.gameId, id));
-        }
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'game.reset',
-          targetType: 'game',
-          targetId: id,
-          metadata: { wipedTrades: tradeCount, playerCount: playerIds.length, force },
-        });
-      });
-
       return reply.status(204).send();
     });
 
@@ -321,36 +277,17 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
     }, async (request, reply) => {
       const { id } = request.params;
       const { userId } = request.body;
-      const adminId = request.user.id;
-
-      const [game] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (!game) return reply.status(404).send({ error: 'Game not found' });
-      const [user] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, userId)).limit(1);
-      if (!user) return reply.status(404).send({ error: 'User not found' });
-
-      const [existing] = await db
-        .select({ id: gamePlayers.id })
-        .from(gamePlayers)
-        .where(and(eq(gamePlayers.gameId, id), eq(gamePlayers.userId, userId)))
-        .limit(1);
-      if (existing) return reply.status(409).send({ error: 'User already enrolled' });
-
-      const inserted = await db.transaction(async (tx) => {
-        const rows = await tx
-          .insert(gamePlayers)
-          .values({ gameId: id, userId, cashBalance: Number(game.startingBalance) })
-          .returning({ id: gamePlayers.id });
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'game.add_player',
-          targetType: 'game',
-          targetId: id,
-          metadata: { userId },
-        });
-        return rows[0];
-      });
-
-      return reply.status(201).send({ playerId: inserted?.id });
+      const result = await lifecycle.addPlayer(request.user.id, id, userId);
+      switch (result.kind) {
+        case 'game_not_found':
+          return reply.status(404).send({ error: 'Game not found' });
+        case 'user_not_found':
+          return reply.status(404).send({ error: 'User not found' });
+        case 'already_enrolled':
+          return reply.status(409).send({ error: 'User already enrolled' });
+        case 'added':
+          return reply.status(201).send({ playerId: result.playerId });
+      }
     });
 
     app.delete('/admin/games/:id/players/:playerId', {

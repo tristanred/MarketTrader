@@ -1,22 +1,79 @@
-import { and, eq } from 'drizzle-orm';
+import { and, count, eq, inArray } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { GameStatus } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
+import { isUniqueConstraintError } from '../db/errors.js';
 import type { EventBus } from '../events/bus.js';
+import type { ConfigReader } from '../config/runtime-config.js';
 import { computeLeaderboard } from './leaderboard.js';
 import { finalizeSnapshotStats } from './game-player-stats.js';
 import { recordSnapshot } from './portfolio-snapshot.js';
+import { generateInviteCode } from './invite-code.js';
+import { recordAdminAction } from './admin-audit.js';
+import { deleteHoldingsAlongWithOrders } from './holdings.js';
+
+type GameRow = typeof schema.games.$inferSelect;
+type GamePlayerRow = typeof schema.gamePlayers.$inferSelect;
 
 /** The columns a status computation reads. Any `games` row satisfies it. */
 export type GameRecord = { id: string; startDate: string; endDate: string; status: GameStatus };
 
-/** What a {@link GameLifecycle} needs. The bus is not optional: a transition without it loses its effects. */
+/**
+ * What a {@link GameLifecycle} needs. The bus is not optional: a transition
+ * without it loses its effects. `config` supplies the live `GAME_MAX_PLAYERS`.
+ */
 export interface GameLifecycleDeps {
   db: Db;
   bus: EventBus;
+  config: ConfigReader;
   logger?: FastifyBaseLogger;
 }
+
+/** The settings a new game is created with; bounds are the caller's to check. */
+export interface NewGame {
+  name: string;
+  startDate: string;
+  endDate: string;
+  startingBalance: number;
+  allowShortSelling: boolean;
+  allowLimitOrders: boolean;
+  allowStopOrders: boolean;
+  allowBracketOrders: boolean;
+  allowGTC: boolean;
+  achievementsEnabled: boolean;
+  visibility: 'public' | 'private';
+}
+
+/** Outcome of {@link GameLifecycle.create}. `invite_code_exhausted`: five generated codes all collided. */
+export type CreateResult =
+  | { kind: 'created'; game: GameRow; status: GameStatus }
+  | { kind: 'invite_code_exhausted' };
+
+/**
+ * Outcome of {@link GameLifecycle.join}, in the order the checks run:
+ * `private` means the game is private and no matching invite code was given.
+ */
+export type JoinResult =
+  | { kind: 'not_found' }
+  | { kind: 'private' }
+  | { kind: 'ended' }
+  | { kind: 'already_joined' }
+  | { kind: 'full' }
+  | { kind: 'joined'; player: GamePlayerRow };
+
+/** Outcome of {@link GameLifecycle.addPlayer}. */
+export type AddPlayerResult =
+  | { kind: 'game_not_found' }
+  | { kind: 'user_not_found' }
+  | { kind: 'already_enrolled' }
+  | { kind: 'added'; playerId: string };
+
+/** Outcome of {@link GameLifecycle.reset}. `has_dependents`: trades exist and `force` was not set. */
+export type ResetResult =
+  | { kind: 'not_found' }
+  | { kind: 'has_dependents'; executedTrades: number }
+  | { kind: 'reset' };
 
 /**
  * Derives the correct status for a game based on the current time.
@@ -43,12 +100,241 @@ const MAX_TRANSITION_ATTEMPTS = 3;
 export class GameLifecycle {
   private readonly db: Db;
   private readonly bus: EventBus;
+  private readonly config: ConfigReader;
   private readonly logger: FastifyBaseLogger | undefined;
 
   constructor(deps: GameLifecycleDeps) {
     this.db = deps.db;
     this.bus = deps.bus;
+    this.config = deps.config;
     this.logger = deps.logger;
+  }
+
+  /**
+   * Creates a game with a fresh invite code and seats its creator, both in one
+   * transaction, then brings its status up to date and emits `game.created`
+   * and the creator's `player.joined`. Per-user quotas are the caller's to
+   * enforce, before this call.
+   */
+  async create(input: NewGame, creatorId: string): Promise<CreateResult> {
+    let created: { game: GameRow; creator: GamePlayerRow } | undefined;
+    // The unique index on invite_code makes a collision a hard failure rather
+    // than silent corruption, so retry the astronomically unlikely duplicate.
+    // One transaction per attempt: on Postgres the failed insert aborts the
+    // transaction it runs in, so the retry needs a fresh one.
+    for (let attempt = 0; attempt < 5 && !created; attempt++) {
+      try {
+        created = await this.db.transaction(async (tx) => {
+          const [game] = await tx
+            .insert(schema.games)
+            .values({ ...input, inviteCode: generateInviteCode(), createdBy: creatorId })
+            .returning();
+          if (!game) throw new Error('game insert returned no row');
+          const [creator] = await tx
+            .insert(schema.gamePlayers)
+            .values({ gameId: game.id, userId: creatorId, cashBalance: input.startingBalance })
+            .returning();
+          if (!creator) throw new Error('creator seat insert returned no row');
+          return { game, creator };
+        });
+      } catch (err: unknown) {
+        if (!isUniqueConstraintError(err)) throw err;
+      }
+    }
+    if (!created) return { kind: 'invite_code_exhausted' };
+    const { game, creator } = created;
+
+    const status = await this.recomputeStatus(game);
+    void this.bus.emit({
+      type: 'game.created',
+      gameId: game.id,
+      createdByUserId: creatorId,
+      visibility: game.visibility,
+      allowShortSelling: game.allowShortSelling,
+      allowGTC: game.allowGTC,
+      createdAt: game.createdAt,
+    });
+    void this.bus.emit({
+      type: 'player.joined',
+      gameId: game.id,
+      gamePlayerId: creator.id,
+      userId: creatorId,
+      joinedAt: creator.joinedAt,
+      joinSource: 'creator',
+    });
+    return { kind: 'created', game: { ...game, status }, status };
+  }
+
+  /**
+   * Seats `userId` in a game and emits `player.joined`. Refuses, in order: an
+   * unknown game, a private game without its invite code, an ended game, a
+   * seat already held, a full game (`GAME_MAX_PLAYERS`). `admit` runs after
+   * every refusal above and just before the insert — the caller's per-user
+   * quota checks go there, outside any transaction, and may throw.
+   */
+  async join(
+    gameId: string,
+    userId: string,
+    opts: { inviteCode?: string | undefined; admit: () => Promise<void> },
+  ): Promise<JoinResult> {
+    const { db } = this;
+    const { gamePlayers } = schema;
+    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId)).limit(1);
+    if (!game) return { kind: 'not_found' };
+
+    // Re-checked here rather than trusting the caller's listing, which can go
+    // stale in an open tab.
+    if (game.visibility === 'private' && opts.inviteCode !== game.inviteCode) {
+      return { kind: 'private' };
+    }
+
+    if ((await this.recomputeStatus(game)) === 'ended') return { kind: 'ended' };
+
+    // Before the caps, so a member at their limit still hears the accurate
+    // reason rather than a quota error for a seat they already hold.
+    const [already] = await db
+      .select({ id: gamePlayers.id })
+      .from(gamePlayers)
+      .where(and(eq(gamePlayers.gameId, gameId), eq(gamePlayers.userId, userId)))
+      .limit(1);
+    if (already) return { kind: 'already_joined' };
+
+    // Count-then-insert can overshoot by one under concurrent joins; the cap
+    // exists to stop leaderboard flooding, which one extra seat does not enable.
+    const [{ players } = { players: 0 }] = await db
+      .select({ players: count() })
+      .from(gamePlayers)
+      .where(eq(gamePlayers.gameId, gameId));
+    if (Number(players) >= this.config.get('GAME_MAX_PLAYERS')) return { kind: 'full' };
+
+    await opts.admit();
+
+    let player: GamePlayerRow | undefined;
+    try {
+      [player] = await db
+        .insert(gamePlayers)
+        .values({ gameId, userId, cashBalance: game.startingBalance })
+        .returning();
+    } catch (err: unknown) {
+      if (isUniqueConstraintError(err)) return { kind: 'already_joined' };
+      throw err;
+    }
+    if (!player) throw new Error('seat insert returned no row');
+
+    void this.bus.emit({
+      type: 'player.joined',
+      gameId: player.gameId,
+      gamePlayerId: player.id,
+      userId,
+      joinedAt: player.joinedAt,
+      joinSource: opts.inviteCode !== undefined && opts.inviteCode === game.inviteCode ? 'invite_code' : 'public',
+    });
+    return { kind: 'joined', player };
+  }
+
+  /**
+   * Admin: seats a user regardless of status, visibility or `GAME_MAX_PLAYERS`,
+   * audited in the same transaction. Emits no `player.joined` (current
+   * behaviour, see the lifecycle tests).
+   */
+  async addPlayer(adminId: string, gameId: string, userId: string): Promise<AddPlayerResult> {
+    const { db } = this;
+    const { gamePlayers } = schema;
+    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId)).limit(1);
+    if (!game) return { kind: 'game_not_found' };
+    const [user] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, userId)).limit(1);
+    if (!user) return { kind: 'user_not_found' };
+
+    const [existing] = await db
+      .select({ id: gamePlayers.id })
+      .from(gamePlayers)
+      .where(and(eq(gamePlayers.gameId, gameId), eq(gamePlayers.userId, userId)))
+      .limit(1);
+    if (existing) return { kind: 'already_enrolled' };
+
+    const inserted = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(gamePlayers)
+        .values({ gameId, userId, cashBalance: Number(game.startingBalance) })
+        .returning({ id: gamePlayers.id });
+      await recordAdminAction(tx, {
+        adminUserId: adminId,
+        action: 'game.add_player',
+        targetType: 'game',
+        targetId: gameId,
+        metadata: { userId },
+      });
+      return row;
+    });
+    if (!inserted) throw new Error('seat insert returned no row');
+    return { kind: 'added', playerId: inserted.id };
+  }
+
+  /**
+   * Admin: overwrites the stored status, audited in the same transaction. Runs
+   * no transition effects, and a forced `ended` is permanent — so forcing a game
+   * to end means its finale never runs (current behaviour, see the tests).
+   * Returns false when the game does not exist.
+   */
+  async forceStatus(adminId: string, gameId: string, status: GameStatus): Promise<boolean> {
+    const { db } = this;
+    const [existing] = await db.select().from(schema.games).where(eq(schema.games.id, gameId)).limit(1);
+    if (!existing) return false;
+
+    await db.transaction(async (tx) => {
+      await tx.update(schema.games).set({ status }).where(eq(schema.games.id, gameId));
+      await recordAdminAction(tx, {
+        adminUserId: adminId,
+        action: 'game.set_status',
+        targetType: 'game',
+        targetId: gameId,
+        before: { status: existing.status },
+        after: { status },
+      });
+    });
+    return true;
+  }
+
+  /**
+   * Admin: deletes every trade, holding and order of the game's players and
+   * restores each player's cash to the starting balance, audited in the same
+   * transaction. Refuses with `has_dependents` when trades exist unless `force`.
+   * Status, snapshots, stats and achievements are left as they are.
+   */
+  async reset(adminId: string, gameId: string, force: boolean): Promise<ResetResult> {
+    const { db } = this;
+    const { gamePlayers, trades } = schema;
+    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId)).limit(1);
+    if (!game) return { kind: 'not_found' };
+
+    const tradesRow = await db
+      .select({ c: count() })
+      .from(trades)
+      .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
+      .where(eq(gamePlayers.gameId, gameId));
+    const tradeCount = Number(tradesRow[0]?.c ?? 0);
+    if (!force && tradeCount > 0) return { kind: 'has_dependents', executedTrades: tradeCount };
+
+    await db.transaction(async (tx) => {
+      const playerRows = await tx.select({ id: gamePlayers.id }).from(gamePlayers).where(eq(gamePlayers.gameId, gameId));
+      const playerIds = playerRows.map((p) => p.id);
+      if (playerIds.length > 0) {
+        await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
+        await deleteHoldingsAlongWithOrders(tx, playerIds);
+        await tx
+          .update(gamePlayers)
+          .set({ cashBalance: Number(game.startingBalance) })
+          .where(eq(gamePlayers.gameId, gameId));
+      }
+      await recordAdminAction(tx, {
+        adminUserId: adminId,
+        action: 'game.reset',
+        targetType: 'game',
+        targetId: gameId,
+        metadata: { wipedTrades: tradeCount, playerCount: playerIds.length, force },
+      });
+    });
+    return { kind: 'reset' };
   }
 
   /**

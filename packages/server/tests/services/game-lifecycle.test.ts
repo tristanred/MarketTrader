@@ -6,6 +6,7 @@ import type { Db } from '../../src/db/index.js';
 import { EventBus } from '../../src/events/bus.js';
 import type { DomainEvent } from '../../src/events/types.js';
 import { GameLifecycle } from '../../src/services/game-lifecycle.js';
+import { RuntimeConfig } from '../../src/config/runtime-config.js';
 
 const NOW = '2026-06-01T00:00:00.000Z';
 
@@ -32,7 +33,7 @@ describe('GameLifecycle status transitions', () => {
         events.push(e);
       });
     }
-    return { lifecycle: new GameLifecycle({ db, bus }), events };
+    return { lifecycle: new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment() }), events };
   }
 
   async function insertGame(startDate: string, endDate: string, status: 'pending' | 'active' | 'ended' = 'pending') {

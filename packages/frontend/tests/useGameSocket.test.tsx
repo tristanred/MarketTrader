@@ -8,6 +8,8 @@ import { useLiveStore } from '../src/stores/liveStore';
 import { useConnectionStore } from '../src/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL } from '../src/lib/wsAuth';
 import { tryRefresh } from '../src/lib/api';
+import { gameKeys } from '../src/api/games';
+import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
 
 vi.mock('../src/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/api')>();
@@ -57,6 +59,27 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify(data) });
   }
 }
+
+const gameDetail: GameWithLeaderboard = {
+  id: 'game-1',
+  name: 'Test game',
+  startDate: '2026-05-01T00:00:00Z',
+  endDate: '2026-06-01T00:00:00Z',
+  startingBalance: 10_000,
+  allowShortSelling: false,
+  allowLimitOrders: true,
+  allowStopOrders: true,
+  allowBracketOrders: true,
+  allowGTC: true,
+  achievementsEnabled: true,
+  visibility: 'private',
+  inviteCode: null,
+  status: 'active',
+  createdBy: 'u1',
+  createdAt: '2026-04-30T00:00:00Z',
+  leaderboard: [],
+  viewerGamePlayerId: 'gp1',
+};
 
 function Harness({ symbols }: { symbols: string[] }) {
   useGameSocket('game-1', symbols, null);
@@ -309,6 +332,37 @@ describe('useGameSocket', () => {
 
     expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(1);
     expect(useLiveStore.getState().recentTrades[0]?.symbol).toBe('AAPL');
+  });
+
+  // Known defect (e2e/player/websocket.spec.ts fixme): the arena's leaderboard
+  // reads `gameKeys.detail(...).leaderboard`, and nothing the socket receives
+  // reaches it — the `● LIVE` badge sits over rows that only refresh on the
+  // viewer's own mutation.
+  it.fails('writes a leaderboard_update into the game-detail cache the leaderboard panel reads', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const before: LeaderboardEntry[] = [
+      { playerId: 'u1', gamePlayerId: 'gp1', username: 'alice', cashBalance: 10_000, totalValue: 10_000, rank: 1 },
+      { playerId: 'u2', gamePlayerId: 'gp2', username: 'bob', cashBalance: 10_000, totalValue: 10_000, rank: 2 },
+    ];
+    const after: LeaderboardEntry[] = [
+      { playerId: 'u2', gamePlayerId: 'gp2', username: 'bob', cashBalance: 8_200, totalValue: 10_400, rank: 1 },
+      { playerId: 'u1', gamePlayerId: 'gp1', username: 'alice', cashBalance: 10_000, totalValue: 10_000, rank: 2 },
+    ];
+    qc.setQueryData(gameKeys.detail('game-1'), { ...gameDetail, leaderboard: before });
+    render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+    await tick(0);
+    const ws = MockWebSocket.instances[0]!;
+
+    act(() => {
+      ws.receive({
+        event: 'trade_executed',
+        data: { playerId: 'u2', symbol: 'AAPL', direction: 'buy', quantity: 10, price: 180, executedAt: '2026-05-12T00:00:00Z' },
+      });
+      ws.receive({ event: 'leaderboard_update', data: after });
+    });
+
+    const detail = qc.getQueryData<GameWithLeaderboard>(gameKeys.detail('game-1'));
+    expect(detail?.leaderboard).toEqual(after);
   });
 
   it("refreshes the portfolio when one of the player's own orders starts resting, not for anyone else's", async () => {

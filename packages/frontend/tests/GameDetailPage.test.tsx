@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { useAuthStore } from '@/stores/authStore';
@@ -11,7 +11,10 @@ import { useLiveStore } from '@/stores/liveStore';
 // Mutable so a test can render the page for a game in another phase.
 const gameFixture = vi.hoisted(() => ({ status: 'active' as GameStatus }));
 // What the REST quote for the selected symbol has returned, if anything.
-const quoteFixture = vi.hoisted(() => ({ data: undefined as StockQuote | undefined }));
+const quoteFixture = vi.hoisted(() => ({
+  data: undefined as StockQuote | undefined,
+  dataUpdatedAt: 0,
+}));
 // How the server priced the AAPL holding.
 const aaplFixture = vi.hoisted(() => ({ priceStatus: 'live' as HoldingPriceStatus }));
 
@@ -118,7 +121,7 @@ vi.mock('@/api/stocks', async () => {
   const actual = await vi.importActual<typeof import('@/api/stocks')>('@/api/stocks');
   return {
     ...actual,
-    useStockQuote: () => ({ data: quoteFixture.data, isLoading: false }),
+    useStockQuote: () => ({ data: quoteFixture.data, dataUpdatedAt: quoteFixture.dataUpdatedAt, isLoading: false }),
     useStockSearch: () => ({ data: [], isLoading: false, error: null }),
   };
 });
@@ -176,6 +179,7 @@ describe('GameDetailPage', () => {
     });
     gameFixture.status = 'active';
     quoteFixture.data = undefined;
+    quoteFixture.dataUpdatedAt = 0;
     aaplFixture.priceStatus = 'live';
     useLiveStore.setState({ pricesBySymbol: {} });
     useQuoteDialogStore.getState().closeQuote();
@@ -296,10 +300,35 @@ describe('GameDetailPage', () => {
       { live: false, quote: true, price: '102.00', change: '+1.50 (+0.50%)' },
       { live: false, quote: false, price: '189.42', change: null },
     ])('live=$live quote=$quote → $price', ({ live, quote, price, change }) => {
-      if (live) useLiveStore.setState({ pricesBySymbol: { AAPL: tick(101) } });
+      if (live) useLiveStore.getState().applyPriceUpdate([tick(101)]);
       if (quote) quoteFixture.data = tick(102);
       render(wrap());
       expect(strip()).toEqual({ price, change });
+    });
+
+    describe('against a fetched quote, the later observation wins', () => {
+      beforeEach(() => vi.useFakeTimers({ toFake: ['Date'] }));
+      afterEach(() => vi.useRealTimers());
+
+      const tickAt = (observedAt: number, price: number) => {
+        vi.setSystemTime(observedAt);
+        useLiveStore.getState().applyPriceUpdate([{ ...tick(price), change: 3, changePercent: 3 }]);
+      };
+
+      it.each([
+        // A tick kept through a reconnect, and a quote refetched since: price and change both follow the quote.
+        { tickAt: 1_000, quoteAt: 61_000, price: '102.00', change: '+1.50 (+0.50%)' },
+        // A quote fetched a minute before the tick that just arrived.
+        { tickAt: 61_000, quoteAt: 1_000, price: '101.00', change: '+3.00 (+3.00%)' },
+        // A refetch landing 3 ms after a tick shows until the next tick, at most one poll interval.
+        { tickAt: 61_000, quoteAt: 61_003, price: '102.00', change: '+1.50 (+0.50%)' },
+      ])('tick at $tickAt, quote at $quoteAt → $price', ({ tickAt: t, quoteAt, price, change }) => {
+        tickAt(t, 101);
+        quoteFixture.data = tick(102);
+        quoteFixture.dataUpdatedAt = quoteAt;
+        render(wrap());
+        expect(strip()).toEqual({ price, change });
+      });
     });
 
     it('never shows the cost basis of a holding the server could not quote', () => {

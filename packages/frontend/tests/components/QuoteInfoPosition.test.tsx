@@ -1,7 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PlayerPortfolio, StockQuote } from '@markettrader/shared';
-import { useLiveStore } from '@/stores/liveStore';
+import type { PlayerPortfolio } from '@markettrader/shared';
+import { useLiveStore, type LiveQuote } from '@/stores/liveStore';
 import { QuoteInfo } from '@/components/QuoteInfo';
 
 const sources = vi.hoisted(() => ({
@@ -9,10 +9,11 @@ const sources = vi.hoisted(() => ({
     | { symbol: string; price?: number; change?: number; changePercent?: number; fetchedAt: string; stale?: boolean }
     | undefined,
   portfolio: undefined as PlayerPortfolio | undefined,
+  detailsUpdatedAt: 0,
 }));
 
 vi.mock('@/api/stocks', () => ({
-  useStockDetails: () => ({ data: sources.details, isError: false }),
+  useStockDetails: () => ({ data: sources.details, dataUpdatedAt: sources.detailsUpdatedAt, isError: false }),
   useStockSearch: () => ({ data: [] }),
 }));
 vi.mock('@/api/market-status', () => ({ useMarketStatus: () => ({ data: undefined }) }));
@@ -34,8 +35,9 @@ vi.mock('@/api/stock-analysis', () => ({
 const SYMBOL = 'AAPL';
 const FETCHED_AT = '2026-05-14T00:00:00Z';
 
-function liveTick(price: number): StockQuote {
-  return { symbol: SYMBOL, price, change: 1, changePercent: 1, fetchedAt: FETCHED_AT };
+// Received now, so it is newer than details fetched at `detailsUpdatedAt`'s default.
+function liveTick(price: number): LiveQuote {
+  return { symbol: SYMBOL, price, change: 1, changePercent: 1, fetchedAt: FETCHED_AT, observedAt: Date.now() };
 }
 
 // 10 shares at a $100 cost basis, which the server last priced at $104.
@@ -70,6 +72,7 @@ describe('QuoteInfo prices', () => {
   beforeEach(() => {
     sources.details = undefined;
     sources.portfolio = undefined;
+    sources.detailsUpdatedAt = 0;
     useLiveStore.setState({ pricesBySymbol: {} });
   });
 
@@ -80,6 +83,14 @@ describe('QuoteInfo prices', () => {
     sources.details = { symbol: SYMBOL, price: 103, fetchedAt: FETCHED_AT };
     render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
     expect(heroPrice()).toBe('$101.00');
+  });
+
+  it('prices the hero at details fetched after the last tick', () => {
+    useLiveStore.setState({ pricesBySymbol: { [SYMBOL]: { ...liveTick(101), observedAt: 1_000 } } });
+    sources.details = { symbol: SYMBOL, price: 103, fetchedAt: FETCHED_AT };
+    sources.detailsUpdatedAt = 61_000;
+    render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
+    expect(heroPrice()).toBe('$103.00');
   });
 
   it("falls back to the holding's server price before details load", () => {

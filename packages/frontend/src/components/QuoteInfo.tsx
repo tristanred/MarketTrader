@@ -65,7 +65,11 @@ export function QuoteInfo({
   const data = details.data;
   // Outside a game there is no position, whatever the portfolio query holds.
   const gamePortfolio = gameId ? portfolio.data : undefined;
-  const { price, position } = usePositionView(symbol, { portfolio: gamePortfolio, details: data });
+  const { price, position } = usePositionView(symbol, {
+    portfolio: gamePortfolio,
+    details: data,
+    detailsObservedAt: details.dataUpdatedAt,
+  });
   const displayPrice = price?.value;
   const change = data?.change ?? 0;
   const changePercent = data?.changePercent ?? 0;

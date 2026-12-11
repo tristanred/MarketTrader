@@ -49,6 +49,8 @@ import { startPortfolioSnapshotWorker } from './workers/portfolio-snapshot.js';
 import { startDiscoverWorker } from './workers/discover.js';
 import { startUsageRollupWorker } from './workers/usage-rollup.js';
 import { startAnalysisPruneWorker } from './workers/stock-analysis-prune.js';
+import { startIntervalWorker } from './workers/interval-worker.js';
+import { BackgroundWork } from './workers/background-work.js';
 import { stockAnalysisRoutes } from './routes/stock-analysis.js';
 import { StockAnalysisService } from './services/stock-analysis/service.js';
 import { createLlmClient } from './providers/llm/factory.js';
@@ -65,11 +67,22 @@ import { FailedLoginTracker, type FailedLoginOptions } from './services/failed-l
 import { adminAchievementsRoutes } from './routes/admin/achievements.js';
 import { RuntimeConfig } from './config/runtime-config.js';
 
+/** Period of the `engine.tick` domain event. */
+const ENGINE_TICK_MS = 60_000;
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    /** The app's background loops; {@link BackgroundWork.running} says which are live. */
+    backgroundWork: BackgroundWork;
+  }
+}
+
 export async function buildApp(
   opts: FastifyServerOptions & {
     db?: Db;
     provider?: StockProvider;
     marketStatusProvider?: MarketStatusProvider;
+    /** Starts none of the app's background loops (see {@link BackgroundWork}). Tests only. */
     disablePoller?: boolean;
     /** When true, registers the rate-limit plugin with no real ceiling. Tests only. */
     disableRateLimit?: boolean;
@@ -196,16 +209,6 @@ export async function buildApp(
     stopAnalytics();
   });
 
-  const indicesBroadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry, {
-    logger: app.log,
-  });
-  if (!disablePoller) {
-    await indicesBroadcaster.start();
-  }
-  app.addHook('onClose', async () => {
-    await indicesBroadcaster.stop();
-  });
-
   // Fan ticker-tape config changes out to every connected /ws/live client so
   // the frontend can invalidate its cached symbol list without polling.
   systemSettings.on('change', (symbols: string[]) => {
@@ -256,29 +259,38 @@ export async function buildApp(
   );
   await app.register(globalLiveRoute(db, globalRegistry, env.WS_REVALIDATE_INTERVAL_MS, wsLimits));
 
-  if (!disablePoller) {
-    // Keeps idle sockets from being reaped by an intermediary, and reaps peers
-    // that vanished without a close frame.
-    const heartbeat = startWsHeartbeat(
+  // Registered here, started together below, and stopped from one onClose hook
+  // in reverse order. That hook is added after every other one in this
+  // function, and Fastify runs onClose hooks last-added first, so every loop has
+  // drained before the bus subscribers and the analysis service stop.
+  const background = new BackgroundWork({ enabled: !disablePoller });
+  app.decorate('backgroundWork', background);
+
+  background.add('indices-broadcaster', async () => {
+    const broadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry, { logger: app.log });
+    await broadcaster.start();
+    return broadcaster;
+  });
+
+  // Keeps idle sockets from being reaped by an intermediary, and reaps peers
+  // that vanished without a close frame.
+  background.add('ws-heartbeat', () =>
+    startWsHeartbeat(
       function* () {
         yield* registry.sockets();
         yield* globalRegistry.sockets();
       },
       { intervalMs: env.WS_HEARTBEAT_INTERVAL_MS, logger: app.log },
-    );
-    app.addHook('onClose', async () => {
-      await heartbeat.stop();
-    });
+    ),
+  );
 
-    const poller = startPricePoller(db, provider, registry, runtimeConfig, app.log);
-    app.addHook('onClose', async () => {
-      await poller.stop();
-    });
+  background.add('price-poller', () => startPricePoller(db, provider, registry, runtimeConfig, app.log));
 
-    // Runs in every mode, not only `pending`: the same tick fills resting
-    // limit/stop/bracket orders and expires day orders, and MARKET_HOURS_MODE
-    // can change at runtime, so pending rows may exist under any mode.
-    const pendingWorker = startPendingOrdersWorker({
+  // Runs in every mode, not only `pending`: the same tick fills resting
+  // limit/stop/bracket orders and expires day orders, and MARKET_HOURS_MODE
+  // can change at runtime, so pending rows may exist under any mode.
+  background.add('pending-orders', () =>
+    startPendingOrdersWorker({
       db,
       provider,
       marketStatusProvider,
@@ -286,48 +298,46 @@ export async function buildApp(
       bus,
       config: runtimeConfig,
       logger: app.log,
-    });
-    app.addHook('onClose', async () => {
-      await pendingWorker.stop();
-    });
+    }),
+  );
 
-    const snapshotWorker = startPortfolioSnapshotWorker({
-      db,
-      bus,
-      config: runtimeConfig,
-      logger: app.log,
-    });
-    app.addHook('onClose', async () => {
-      await snapshotWorker.stop();
-    });
+  background.add('portfolio-snapshot', () =>
+    startPortfolioSnapshotWorker({ db, bus, config: runtimeConfig, logger: app.log }),
+  );
 
-    const discoverWorker = startDiscoverWorker({ db, provider, config: runtimeConfig, logger: app.log });
-    app.addHook('onClose', async () => {
-      await discoverWorker.stop();
-    });
+  background.add('discover', () => startDiscoverWorker({ db, provider, config: runtimeConfig, logger: app.log }));
 
+  background.add('usage-rollup', () => {
     const tracker = limits.tracker;
     const usageWorker = startUsageRollupWorker({ db, tracker, config: runtimeConfig, logger: app.log });
-    app.addHook('onClose', async () => {
-      await usageWorker.stop();
-      // Counts gathered since the last tick; a graceful shutdown loses nothing.
-      await flushUsage(db, tracker.swap());
-    });
+    return {
+      stop: async () => {
+        await usageWorker.stop();
+        // Counts gathered since the last tick; a graceful shutdown loses nothing.
+        await flushUsage(db, tracker.swap());
+      },
+    };
+  });
 
-    const analysisPruneWorker = startAnalysisPruneWorker({ db, config: runtimeConfig, logger: app.log });
-    app.addHook('onClose', async () => {
-      await analysisPruneWorker.stop();
-    });
+  background.add('stock-analysis-prune', () =>
+    startAnalysisPruneWorker({ db, config: runtimeConfig, logger: app.log }),
+  );
 
-    // Engine tick: feeds time-based achievements without external triggers.
-    // Cheap because the bus skips event types nobody listens to.
-    const tickHandle = setInterval(() => {
-      void bus.emit({ type: 'engine.tick', at: new Date().toISOString() });
-    }, 60_000);
-    app.addHook('onClose', async () => {
-      clearInterval(tickHandle);
-    });
-  }
+  // Engine tick: feeds time-based achievements without external triggers.
+  // Cheap because the bus skips event types nobody listens to.
+  background.add('engine-tick', () =>
+    startIntervalWorker(
+      'engine-tick',
+      () => bus.emit({ type: 'engine.tick', at: new Date().toISOString() }),
+      ENGINE_TICK_MS,
+      (err) => app.log.error({ err }, 'engine tick failed'),
+    ),
+  );
+
+  await background.start();
+  app.addHook('onClose', async () => {
+    await background.stop();
+  });
 
   attachErrorCapture(app, analytics);
 

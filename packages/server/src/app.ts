@@ -196,12 +196,14 @@ export async function buildApp(
     stopAnalytics();
   });
 
-  const indicesBroadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry);
+  const indicesBroadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry, {
+    logger: app.log,
+  });
   if (!disablePoller) {
     await indicesBroadcaster.start();
   }
   app.addHook('onClose', async () => {
-    indicesBroadcaster.stop();
+    await indicesBroadcaster.stop();
   });
 
   // Fan ticker-tape config changes out to every connected /ws/live client so

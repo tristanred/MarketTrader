@@ -1,4 +1,4 @@
-import { and, count, eq, gt, gte, inArray, min, ne } from 'drizzle-orm';
+import { and, count, eq, gt, gte, inArray, min, ne, type SQL } from 'drizzle-orm';
 import type { LimitKey } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -42,14 +42,15 @@ export interface WindowCount<S extends CountScope = CountScope> {
 }
 
 /**
- * A cap per game or per list. `scopesOf` lists the user's scopes in which
- * enforcement can still refuse; the admin figure is the fullest of them.
+ * A cap per game or per list. `fullest` is the admin figure: the largest `count`
+ * over the user's scopes in which enforcement can still refuse (0 when none), in
+ * one grouped query built from the same predicate as `count`.
  */
 export interface ScopedCount<S extends CountScope = CountScope> {
   source: 'scoped';
   scope: S;
   count(reader: Reader, id: string): Promise<number>;
-  scopesOf(reader: Reader, userId: string, nowIso: string): Promise<string[]>;
+  fullest(reader: Reader, userId: string, nowIso: string): Promise<number>;
 }
 
 /** Counted in process memory, not rows; the admin view reads it through {@link LiveCounts}. */
@@ -90,6 +91,8 @@ export type CountFor<K extends LimitKey> =
 const OPEN_ORDER_STATUSES = ['working', 'pending'] as const;
 
 const one = async (rows: Promise<{ n: number }[]>): Promise<number> => Number((await rows)[0]?.n ?? 0);
+const largest = async (rows: Promise<{ n: number }[]>): Promise<number> =>
+  (await rows).reduce((m, row) => Math.max(m, Number(row.n)), 0);
 // ISO, because Retry-After parses it and the stored SQLite format would be read as local time.
 const oldestIso = async (rows: Promise<{ at: string | null }[]>): Promise<string | null> => {
   const at = (await rows)[0]?.at;
@@ -105,6 +108,11 @@ function gamesCreatedBy(userId: string, since: string) {
 function seatsTakenBy(userId: string, since: string) {
   const { gamePlayers } = schema;
   return and(eq(gamePlayers.userId, userId), gte(gamePlayers.joinedAt, since));
+}
+
+function openOrdersWhere(scope: SQL | undefined) {
+  const { trades } = schema;
+  return and(scope, inArray(trades.status, [...OPEN_ORDER_STATUSES]));
 }
 
 function registeredFrom(ip: string, since: string) {
@@ -200,25 +208,21 @@ export const LIMIT_COUNTS = {
     scope: 'gamePlayerId',
     count: (r, gamePlayerId) => {
       const { trades } = schema;
-      return one(
-        r
-          .select({ n: count() })
-          .from(trades)
-          .where(
-            and(eq(trades.gamePlayerId, gamePlayerId), inArray(trades.status, [...OPEN_ORDER_STATUSES])),
-          ),
-      );
+      return one(r.select({ n: count() }).from(trades).where(openOrdersWhere(eq(trades.gamePlayerId, gamePlayerId))));
     },
     // Only running games: an ended game keeps its open rows (nothing settles or
     // cancels them) but refuses every new order before the cap is reached.
-    scopesOf: async (r, userId, nowIso) => {
-      const { games, gamePlayers } = schema;
-      const rows = await r
-        .select({ id: gamePlayers.id })
-        .from(gamePlayers)
-        .innerJoin(games, eq(gamePlayers.gameId, games.id))
-        .where(and(eq(gamePlayers.userId, userId), running(nowIso)));
-      return rows.map((row) => row.id);
+    fullest: (r, userId, nowIso) => {
+      const { games, gamePlayers, trades } = schema;
+      return largest(
+        r
+          .select({ n: count() })
+          .from(trades)
+          .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
+          .innerJoin(games, eq(gamePlayers.gameId, games.id))
+          .where(openOrdersWhere(and(eq(gamePlayers.userId, userId), running(nowIso))))
+          .groupBy(trades.gamePlayerId),
+      );
     },
   },
   watchlists: {
@@ -237,10 +241,16 @@ export const LIMIT_COUNTS = {
           .from(schema.watchlistItems)
           .where(eq(schema.watchlistItems.watchlistId, watchlistId)),
       ),
-    scopesOf: async (r, userId) => {
-      const { watchlists } = schema;
-      const rows = await r.select({ id: watchlists.id }).from(watchlists).where(eq(watchlists.userId, userId));
-      return rows.map((row) => row.id);
+    fullest: (r, userId) => {
+      const { watchlists, watchlistItems } = schema;
+      return largest(
+        r
+          .select({ n: count() })
+          .from(watchlistItems)
+          .innerJoin(watchlists, eq(watchlistItems.watchlistId, watchlists.id))
+          .where(eq(watchlists.userId, userId))
+          .groupBy(watchlistItems.watchlistId),
+      );
     },
   },
   wsConnections: {
@@ -361,11 +371,8 @@ export async function usedBy(
       return null;
     case 'memory':
       return entry.used(live, target.userId);
-    case 'scoped': {
-      const scopes = await entry.scopesOf(reader, target.userId, new Date(now).toISOString());
-      const counts = await Promise.all(scopes.map((id) => entry.count(reader, id)));
-      return counts.reduce((m, n) => Math.max(m, n), 0);
-    }
+    case 'scoped':
+      return entry.fullest(reader, target.userId, new Date(now).toISOString());
     case 'rows':
     case 'window': {
       const id = entry.scope === 'ip' ? target.registrationIp : target.userId;

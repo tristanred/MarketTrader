@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { eq } from 'drizzle-orm';
 import type { AdminUserLimitsResponse, LimitExceededBody, LimitKey } from '@markettrader/shared';
@@ -344,6 +344,39 @@ describe('limit counts: the admin figure is the enforced count', () => {
     expectRefused(await analyze('MSFT'), 'stockAnalyses');
     await override(u.userId, 'stockAnalyses', 2);
     expect((await analyze('MSFT')).statusCode).toBe(200);
+  });
+
+  // The card loads for any account, so its cost must not grow with how many games
+  // or lists that account has: one statement per key, whatever the data.
+  it('one load of the card runs as many statements for four games and lists as for one', async () => {
+    const statementsFor = async (n: number): Promise<number> => {
+      const u = await registerUser(app, fresh('cost'));
+      for (let i = 0; i < n; i += 1) {
+        const id = await gameId(createGame(u));
+        expect((await restingBuy(u, id)).statusCode).toBe(202);
+        const list = await app.inject({
+          method: 'POST',
+          url: '/watchlists',
+          headers: u.headers,
+          payload: { name: fresh('cost-list') },
+        });
+        const listId = list.json<{ id: string }>().id;
+        expect((await app.inject({
+          method: 'POST',
+          url: `/watchlists/${listId}/items`,
+          headers: u.headers,
+          payload: { symbol: 'AAPL' },
+        })).statusCode).toBe(200);
+      }
+      const spy = vi.spyOn(db.$client, 'execute');
+      try {
+        expect(await used(u.userId, 'openOrders')).toBe(1);
+        return spy.mock.calls.length;
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    expect(await statementsFor(4)).toBe(await statementsFor(1));
   });
 
   it('rate keys counted by @fastify/rate-limit stores report no figure', async () => {

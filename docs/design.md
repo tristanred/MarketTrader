@@ -42,17 +42,25 @@ User picks a username and password. JWT token returned. No email required (MVP).
 `TradeOrderDialog` only renders what it returns. It takes the position view's `MarketPrice | null`
 and the shares no open sell holds, and decides Max, Total, the dollar Amount, the allocation bar,
 which price fields are valid, and the request body. A buy is sized and priced at the price the
-server reserves cash at:
+server reserves cash at; a sell, which holds shares rather than cash, is estimated at the price it
+fills at or better:
 
-| Order | Price a buy is sized at | A sell is capped by |
-|---|---|---|
-| Market (filled now, or queued while closed) | the quote | shares owned − shares in open sells |
-| Limit, stop-limit | the limit | the same |
-| Stop | the stop | the same |
-| Bracket | the entry limit, or the quote for a market entry | the same |
+| Order | Price a buy is sized at | A sell is estimated at | A sell is capped by |
+|---|---|---|---|
+| Market (filled now, or queued while closed) | the quote | the quote | shares owned − shares in open sells |
+| Limit, stop-limit | the limit | the limit | the same |
+| Stop | the stop | the quote (it sells at the market once triggered) | the same |
+| Bracket | the entry limit, or the quote for a market entry | the same as a buy | the same |
 
-A sell's estimate is at the quote: it holds shares, not cash. With no market price the ticket
-sizes no buy of any type and shows no figure, though a sell is still sized from its shares. Max is
+With no market price, an order whose price column reads "the quote" has nothing to be sized or
+estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, and
+a market or stop sell is still sized from its shares but shows no figure. Every other order is
+sized, totalled and submittable from the price the player typed, exactly as with a quote, since the
+server reserves it there without one; only what needs the market price is withheld — the
+positions' Value, the allocation bar and the distance of a typed price from the last price. A cost
+basis is never used in place of the quote. The dialog's REST quote query is skipped only while the
+game socket is live and has ticked the symbol; in any other socket state it polls, so a tick kept
+through a reconnect can be replaced. Max is
 the largest quantity the server's own `price × quantity > cash` test accepts, in the same
 floating-point arithmetic. `packages/shared/fixtures/order-reservation-cases.json` is one table
 read by a server route test and the ticket's test, so a change to what the server reserves fails
@@ -209,15 +217,20 @@ contract.
 **The position view** (`frontend/src/lib/positionView.ts`, hook
 `hooks/usePositionView.ts`) is the one place the frontend joins a holding with
 prices. Of the market-price sources — the symbol's live WebSocket tick, the REST
-quote and REST details — the one this browser observed most recently wins: a
-tick's time is when `liveStore` applied the frame (`observedAt`), a query's is
-its `dataUpdatedAt`, and server timestamps are never compared with client ones.
-Ties, and sources passed without a time (which count as oldest), fall back to
-the order tick, quote, details. This matters while the game socket is down: the
-store keeps its last tick through a reconnect, and a quote refetched since then
-must not lose to it. Only when none of the three holds a price does the
-holding's server price count, and only when the server quoted it. Each source
-carries its own staleness, so `delayed` follows whichever won. The result is a
+quote, REST details and the holding's server price — the one this browser
+observed most recently wins: a tick's time is when `liveStore` applied the
+frame (`observedAt`), a query's is its `dataUpdatedAt` (the portfolio query's
+for the holding's server price), and server timestamps are never compared with
+client ones. Ties, and sources passed without a time (which count as oldest),
+fall back to the order tick, quote, details, server price. This matters while
+the game socket is down: the store keeps its last tick through a reconnect, and
+a quote or portfolio refetched since then must not lose to it, so the holdings
+rail, the portfolio total and the quote strip agree. While the socket is live, a
+portfolio refetched after a tick (after a trade, say) prices the holding until
+the next tick, a few seconds at most. The holding's server price takes part only
+when the server quoted it (`priceStatus` `live` or `delayed`); a holding carried
+at cost is never a price, however recent. Each source carries its own staleness,
+so `delayed` follows whichever won. The result is a
 `MarketPrice | null` and a `Position` that is either `valuedAt: 'market'` (with
 P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller cannot trade on a carrying
 value without a type error or an explicit null check.

@@ -33,7 +33,6 @@ describe('buildApp background work', () => {
         'discover',
         'usage-rollup',
         'stock-analysis-prune',
-        'engine-tick',
       ]);
     } finally {
       await app.close();

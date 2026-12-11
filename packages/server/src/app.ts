@@ -49,7 +49,6 @@ import { startPortfolioSnapshotWorker } from './workers/portfolio-snapshot.js';
 import { startDiscoverWorker } from './workers/discover.js';
 import { startUsageRollupWorker } from './workers/usage-rollup.js';
 import { startAnalysisPruneWorker } from './workers/stock-analysis-prune.js';
-import { startIntervalWorker } from './workers/interval-worker.js';
 import { BackgroundWork } from './workers/background-work.js';
 import { stockAnalysisRoutes } from './routes/stock-analysis.js';
 import { StockAnalysisService } from './services/stock-analysis/service.js';
@@ -66,9 +65,6 @@ import { achievementsRoutes } from './routes/achievements.js';
 import { FailedLoginTracker, type FailedLoginOptions } from './services/failed-login.js';
 import { adminAchievementsRoutes } from './routes/admin/achievements.js';
 import { RuntimeConfig } from './config/runtime-config.js';
-
-/** Period of the `engine.tick` domain event. */
-const ENGINE_TICK_MS = 60_000;
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -330,17 +326,6 @@ export async function buildApp(
 
   background.add('stock-analysis-prune', () =>
     startAnalysisPruneWorker({ db, config: runtimeConfig, logger: app.log }),
-  );
-
-  // Engine tick: feeds time-based achievements without external triggers.
-  // Cheap because the bus skips event types nobody listens to.
-  background.add('engine-tick', () =>
-    startIntervalWorker(
-      'engine-tick',
-      () => bus.emit({ type: 'engine.tick', at: new Date().toISOString() }),
-      ENGINE_TICK_MS,
-      (err) => app.log.error({ err }, 'engine tick failed'),
-    ),
   );
 
   await background.start();

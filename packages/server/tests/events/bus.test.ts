@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { EventBus } from '../../src/events/bus.js';
+import type { DomainEventOf } from '../../src/events/types.js';
 
 function gate() {
   let release!: () => void;
@@ -9,7 +10,12 @@ function gate() {
   return { promise, release };
 }
 
-const tick = { type: 'engine.tick', at: '2026-01-01T00:00:00.000Z' } as const;
+const ended: DomainEventOf<'game.ended'> = {
+  type: 'game.ended',
+  gameId: 'g',
+  endedAt: '2026-01-01T00:00:00.000Z',
+  finalRanking: [],
+};
 
 describe('EventBus.drain', () => {
   it('resolves at once when nothing is in flight', async () => {
@@ -20,12 +26,12 @@ describe('EventBus.drain', () => {
     const bus = new EventBus();
     const log: string[] = [];
     const g = gate();
-    bus.on('engine.tick', async () => {
+    bus.on('game.ended', async () => {
       await g.promise;
       log.push('handled');
     });
 
-    void bus.emit(tick);
+    void bus.emit(ended);
     const drained = bus.drain().then(() => log.push('drained'));
     await Promise.resolve();
     expect(log).toEqual([]);
@@ -39,14 +45,14 @@ describe('EventBus.drain', () => {
     const bus = new EventBus();
     const log: string[] = [];
     const g = gate();
-    bus.on('engine.tick', async () => {
+    bus.on('game.ended', async () => {
       await g.promise;
       void bus.emit({
         type: 'achievement.unlocked',
         gameId: 'g',
         gamePlayerId: 'p',
         achievementKey: 'k',
-        unlockedAt: tick.at,
+        unlockedAt: ended.endedAt,
       });
     });
     bus.on('achievement.unlocked', async () => {
@@ -54,7 +60,7 @@ describe('EventBus.drain', () => {
       log.push('follow-up handled');
     });
 
-    void bus.emit(tick);
+    void bus.emit(ended);
     const drained = bus.drain().then(() => log.push('drained'));
     g.release();
     await drained;
@@ -63,10 +69,10 @@ describe('EventBus.drain', () => {
 
   it('is not held up by a handler that throws', async () => {
     const bus = new EventBus();
-    bus.on('engine.tick', async () => {
+    bus.on('game.ended', async () => {
       throw new Error('boom');
     });
-    void bus.emit(tick);
+    void bus.emit(ended);
     await bus.drain();
   });
 });

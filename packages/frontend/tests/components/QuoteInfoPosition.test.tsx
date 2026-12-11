@@ -98,13 +98,13 @@ describe('QuoteInfo prices', () => {
     expect(screen.getByText(/today/).parentElement?.textContent).toMatch(/-2\.00 -1\.90%/);
   });
 
-  it('shows the position card at the server price while the hero is live', () => {
+  it('values the position card at the same live price as the hero', () => {
     useLiveStore.setState({ pricesBySymbol: { [SYMBOL]: liveTick(110) } });
     sources.portfolio = HELD;
     render(<QuoteInfo symbol={SYMBOL} variant="compact" gameId="g1" />);
     expect(heroPrice()).toBe('$110.00');
     expect(screen.getByText('4 in orders')).toBeInTheDocument();
-    expect(unrealized()).toBe('+$40.00 (+4.00%)');
+    expect(unrealized()).toBe('+$100.00 (+10.00%)');
   });
 
   it('shows no position card without a game', () => {

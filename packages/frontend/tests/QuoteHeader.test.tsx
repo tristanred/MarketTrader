@@ -51,4 +51,21 @@ describe('QuoteHeader', () => {
     expect(screen.queryByRole('button', { name: 'AAPL details' })).toBeNull();
     expect(screen.getByText('AAPL')).toBeInTheDocument();
   });
+
+  it('labels a delayed price', () => {
+    render(<QuoteHeader symbol="AAPL" last={189.42} delayed />);
+    expect(screen.getByText('Delayed').className).toMatch(/text-loss/);
+    expect(screen.getByText('Delayed').parentElement).toHaveTextContent('189.42Delayed');
+  });
+
+  it('shows a dash and says why when the symbol has no quote', () => {
+    render(<QuoteHeader symbol="AAPL" noQuote />);
+    expect(screen.getByText('No quote').parentElement).toHaveTextContent('—No quote');
+  });
+
+  it('shows neither while there is simply no price yet', () => {
+    render(<QuoteHeader symbol="AAPL" />);
+    expect(screen.queryByText('No quote')).toBeNull();
+    expect(screen.queryByText('—')).toBeNull();
+  });
 });

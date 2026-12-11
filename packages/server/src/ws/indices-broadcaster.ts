@@ -2,11 +2,15 @@ import type { StockProvider } from '../providers/index.js';
 import type { SystemSettingsService } from '../services/system-settings.js';
 import type { GlobalClientRegistry } from './global-registry.js';
 import type { IndexQuote, LiveWsMessage } from '@markettrader/shared';
+import type { FastifyBaseLogger } from 'fastify';
+import { startIntervalWorker, type IntervalWorker } from '../workers/interval-worker.js';
 
 const MAJOR_INDICES = ['^GSPC', '^IXIC', '^DJI'] as const;
 
 export interface IndicesBroadcasterOptions {
   intervalMs?: number;
+  /** Receives a tick that rejected; the loop keeps running. */
+  logger?: Pick<FastifyBaseLogger, 'error'>;
 }
 
 /**
@@ -16,11 +20,16 @@ export interface IndicesBroadcasterOptions {
  *
  * Re-reads the symbol list when {@link SystemSettingsService} emits a
  * `'change'` event, so admin edits propagate without a restart.
+ *
+ * Ticks run on {@link startIntervalWorker}: a slow upstream skips a fire rather
+ * than stacking ticks, and {@link IndicesBroadcaster.stop} waits for the tick in
+ * flight, whose quote-cache writes would otherwise race the database close.
  */
 export class IndicesBroadcaster {
   private symbols: string[] = [];
-  private timer: NodeJS.Timeout | null = null;
+  private worker: IntervalWorker | null = null;
   private readonly intervalMs: number;
+  private readonly logger: Pick<FastifyBaseLogger, 'error'> | undefined;
   private readonly onSettingsChange = (newSymbols: string[]) => {
     this.symbols = mergeSymbols(MAJOR_INDICES, newSymbols);
   };
@@ -32,25 +41,29 @@ export class IndicesBroadcaster {
     options: IndicesBroadcasterOptions = {},
   ) {
     this.intervalMs = options.intervalMs ?? 5000;
+    this.logger = options.logger;
   }
 
+  /** Loads the tape symbols, then starts the loop; the first tick fires after one interval. */
   async start(): Promise<void> {
     const tape = await this.settings.getTickerTapeSymbols();
     const tapeSymbols = tape?.symbols ?? [];
     this.symbols = mergeSymbols(MAJOR_INDICES, tapeSymbols);
     this.settings.on('change', this.onSettingsChange);
-    this.timer = setInterval(() => {
-      // Mirror the price-poller: swallow per-tick errors so a single failed
-      // tick can't become an unhandled rejection that crashes the process if
-      // tick() ever grows a throwing path before its internal try/catch.
-      void this.tick().catch(() => {});
-    }, this.intervalMs);
+    this.worker = startIntervalWorker(
+      'indices-broadcaster',
+      () => this.tick(),
+      this.intervalMs,
+      (err) => this.logger?.error({ err }, 'indices broadcast tick failed'),
+    );
   }
 
-  stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+  /** Stops the loop and resolves once the tick in flight, if any, has finished. */
+  async stop(): Promise<void> {
     this.settings.off('change', this.onSettingsChange);
+    const worker = this.worker;
+    this.worker = null;
+    await worker?.stop();
   }
 
   private async tick(): Promise<void> {

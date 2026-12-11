@@ -38,6 +38,14 @@ export async function unrelated(m: Map<string, unknown>) {
   m.set('k', { cashBalance: 5 });
 }
 
+// POSITIVE: a reset written in a route is not allowlisted; only resetGameCash in services/cash.ts is.
+app.post('/admin/games/:id/reset', {}, async (request: any) => {
+  const [game] = await db.select().from(schema.games).where(eq(schema.games.id, request.params.id));
+  await db.transaction(async (tx: any) => {
+    await tx.update(gamePlayers).set({ cashBalance: Number(game.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
+  });
+});
+
 // POSITIVE: the admin cash route no longer has an allowlist of its own; a write
 // derived from an earlier read is flagged there like anywhere else.
 app.patch('/admin/players/:playerId/cash', {}, async (request: any) => {

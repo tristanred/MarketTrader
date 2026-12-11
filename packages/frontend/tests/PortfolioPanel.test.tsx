@@ -34,4 +34,14 @@ describe('PortfolioPanel', () => {
     render(<PortfolioPanel value={100} pnlPct={0} cash={0} dayPnl={0} />);
     expect(screen.getByText(/your portfolio/i)).toBeInTheDocument();
   });
+
+  it('notes when the total carries a holding at cost', () => {
+    render(<PortfolioPanel value={100} pnlPct={0} cash={0} dayPnl={0} carriesAtCost />);
+    expect(screen.getByText(/no current quote and are valued at cost/)).toBeInTheDocument();
+  });
+
+  it('adds no note when every holding is priced', () => {
+    render(<PortfolioPanel value={100} pnlPct={0} cash={0} dayPnl={0} />);
+    expect(screen.queryByText(/valued at cost/)).toBeNull();
+  });
 });

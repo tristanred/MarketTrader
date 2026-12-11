@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL, WS_CREDENTIAL_STALE_AFTER_MS, WS_POLICY_CLOSE_CODE } from '@/lib/wsAuth';
 import { tryRefresh } from '@/lib/api';
+import { captureException } from '@/lib/posthog';
 import type { IndexQuote, WsIndicesEvent, WsTickerTapeConfigChangedEvent } from '@markettrader/shared';
 import type React from 'react';
 import { FakeWebSocket } from './fakeWebSocket';
@@ -19,6 +20,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
   return { ...actual, tryRefresh: vi.fn(async () => true) };
 });
+
+vi.mock('@/lib/posthog', () => ({ captureException: vi.fn() }));
 
 function wrapper(qc: QueryClient) {
   return ({ children }: { children: React.ReactNode }) => (
@@ -34,6 +37,7 @@ describe('useIndicesSocket', () => {
     vi.useFakeTimers();
     FakeWebSocket.install();
     vi.mocked(tryRefresh).mockClear();
+    vi.mocked(captureException).mockClear();
     useAuthStore.setState({ token: 'tok', user: { id: 'u', username: 'u', groups: [] } });
     useConnectionStore.setState({ game: 'idle', global: 'idle', retryNonce: 0 });
   });
@@ -94,10 +98,36 @@ describe('useIndicesSocket', () => {
     expect(spy).toHaveBeenCalledWith({ queryKey: TICKER_TAPE_QUERY_KEY });
   });
 
-  it('swallows malformed messages without throwing', async () => {
+  it('swallows malformed messages without throwing or reporting them', async () => {
     const { qc, socket } = await mountOpen();
     expect(() => socket.receiveRaw('not-json')).not.toThrow();
     expect(qc.getQueryData<IndexQuote[]>(INDICES_QUERY_KEY)).toBeUndefined();
+    expect(captureException).not.toHaveBeenCalled();
+  });
+
+  it('reports a handler that throws once, and handles the next frame on the same socket', async () => {
+    const qc = new QueryClient();
+    const { socket } = await mountOpen(qc);
+    vi.spyOn(qc, 'setQueryData').mockImplementationOnce(() => {
+      throw new Error('boom');
+    });
+    const indices = (last: number): WsIndicesEvent => ({
+      event: 'indices',
+      data: { quotes: [{ symbol: '^GSPC', last, changeAbs: 1, changePct: 0.02 }], at: '2026-05-15T14:00:00Z' },
+    });
+
+    expect(() => socket.receive(indices(1))).not.toThrow();
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(captureException).toHaveBeenCalledWith(expect.objectContaining({ message: 'boom' }), {
+      boundary: 'live_socket',
+      channel: 'global',
+      callback: 'onMessage',
+    });
+
+    socket.receive(indices(2));
+    expect(qc.getQueryData<IndexQuote[]>(INDICES_QUERY_KEY)?.[0]?.last).toBe(2);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(useConnectionStore.getState().global).toBe('live');
   });
 
   it('offers the token as a subprotocol on /ws/live and keeps it out of the URL', async () => {

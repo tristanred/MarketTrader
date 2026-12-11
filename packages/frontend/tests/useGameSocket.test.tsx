@@ -8,12 +8,15 @@ import { useLiveStore } from '../src/stores/liveStore';
 import { useConnectionStore } from '../src/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL, WS_CREDENTIAL_STALE_AFTER_MS, WS_POLICY_CLOSE_CODE } from '../src/lib/wsAuth';
 import { tryRefresh } from '../src/lib/api';
+import { captureException } from '../src/lib/posthog';
 import { FakeWebSocket } from './fakeWebSocket';
 
 vi.mock('../src/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/api')>();
   return { ...actual, tryRefresh: vi.fn(async () => true) };
 });
+
+vi.mock('../src/lib/posthog', () => ({ captureException: vi.fn() }));
 
 function withQueryClient(children: React.ReactNode, qc?: QueryClient) {
   const client = qc ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -38,6 +41,7 @@ describe('useGameSocket', () => {
     vi.useFakeTimers();
     FakeWebSocket.install();
     vi.mocked(tryRefresh).mockClear();
+    vi.mocked(captureException).mockClear();
     useAuthStore.setState({ token: 'jwt-abc', user: { id: 'u1', username: 'alice', groups: [] }, ready: true });
     useLiveStore.getState().reset();
     useConnectionStore.setState({ game: 'idle', global: 'idle', retryNonce: 0 });
@@ -271,9 +275,38 @@ describe('useGameSocket', () => {
       expect(portfolioRefreshes()).toBe(1);
     });
 
-    it('drops a malformed frame without throwing', async () => {
+    it('drops a malformed frame without throwing or reporting it', async () => {
       const { ws } = await mountOpen(['AAPL']);
       expect(() => ws.receiveRaw('not-json')).not.toThrow();
+      expect(captureException).not.toHaveBeenCalled();
+    });
+
+    it('reports a handler that throws once, and handles the next frame on the same socket', async () => {
+      const { ws } = await mountOpen(['AAPL']);
+      const applyLeaderboard = useLiveStore.getState().applyLeaderboard;
+      useLiveStore.setState({
+        applyLeaderboard: () => {
+          throw new Error('boom');
+        },
+      });
+      const leaderboard = (rank: number) => ({
+        event: 'leaderboard_update',
+        data: [{ playerId: 'u1', username: 'alice', totalValue: 1000, rank }],
+      });
+
+      act(() => ws.receive(leaderboard(1)));
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(captureException).toHaveBeenCalledWith(expect.objectContaining({ message: 'boom' }), {
+        boundary: 'live_socket',
+        channel: 'game',
+        callback: 'onMessage',
+      });
+
+      useLiveStore.setState({ applyLeaderboard });
+      act(() => ws.receive(leaderboard(2)));
+      expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(2);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(useConnectionStore.getState().game).toBe('live');
     });
   });
 });

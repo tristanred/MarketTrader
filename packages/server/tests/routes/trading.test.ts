@@ -199,9 +199,10 @@ describe('GET /games/:id/portfolio', () => {
   let app: FastifyInstance;
   let token: string;
   let gameId: string;
+  let provider: MockStockProvider;
 
   beforeAll(async () => {
-    const provider = new MockStockProvider();
+    provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 120 });
     app = await createTestApp(provider);
     ({ token } = await registerUser(app, 'trader4'));
@@ -246,6 +247,49 @@ describe('GET /games/:id/portfolio', () => {
     expect(body.holdings[0]?.currentPrice).toBe(120);
     expect(body.holdings[0]?.unrealizedPnL).toBe(0);
     expect(body.totalValue).toBeCloseTo(10000);
+  });
+
+  // The response schema drops any field it does not list, so this pins the
+  // whole wire shape, priceStatus included.
+  it.each([
+    ['live', () => provider.setQuote('AAPL', { price: 130 }), 130],
+    ['delayed', () => provider.setStale('AAPL', 30_000, { price: 125 }), 125],
+    ['unavailable', () => provider.setError('AAPL', 'PROVIDER_ERROR'), 120],
+  ] as const)('sends priceStatus %s on the wire', async (priceStatus, arrange, currentPrice) => {
+    provider.clear();
+    arrange();
+    const res = await app.inject({
+      method: 'GET',
+      url: `/games/${gameId}/portfolio`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      cashBalance: 8800,
+      reservedCash: 0,
+      totalValue: 8800 + 10 * currentPrice,
+      holdings: [
+        {
+          symbol: 'AAPL',
+          quantity: 10,
+          reservedQuantity: 0,
+          avgCostBasis: 120,
+          currentPrice,
+          marketValue: 10 * currentPrice,
+          unrealizedPnL: 10 * (currentPrice - 120),
+          unrealizedPnLPercent: ((currentPrice - 120) / 120) * 100,
+          priceStatus,
+        },
+      ],
+    });
+  });
+
+  it('documents priceStatus in the OpenAPI contract', async () => {
+    const res = await app.inject({ method: 'GET', url: '/docs/json' });
+    const spec = res.json<{ paths: Record<string, { get?: { responses?: Record<string, unknown> } }> }>();
+    const ok = JSON.stringify(spec.paths['/games/{id}/portfolio']?.get?.responses?.['200']);
+    expect(ok).toContain('"priceStatus"');
+    expect(ok).toContain('"unavailable"');
   });
 
   it('returns 401 when not authenticated', async () => {

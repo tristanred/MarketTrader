@@ -38,7 +38,7 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Balance and portfolio updated atomically
 
 ### 5. Monitor portfolio
-- View current holdings with unrealized P&L
+- View current holdings with unrealized P&L; a holding whose price cannot be fetched is shown at cost, with no price and no P&L (see *Pricing a holding*)
 - View trade history
 - See leaderboard ranking in real-time
 
@@ -116,6 +116,43 @@ puts them back once, from the player's executed trades, and records that it ran
 in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
+
+### Pricing a holding
+
+A position always has a carrying value, but a number is only called a price if
+it is one. `loadPlayerPortfolio` (`services/portfolio.ts`) quotes every held
+symbol and gives each `EnrichedHolding` a `priceStatus`:
+
+- **`live`** — a fresh quote.
+- **`delayed`** — `CachedProvider` served a recent cached quote because the
+  upstream is rate-limiting (`StockQuote.stale`). A real market price: it values
+  the holding and its P&L, and the UI labels it "Delayed".
+- **`unavailable`** — the quote failed with a `StockProviderError`. The holding
+  is carried at its average cost (`currentPrice = avgCostBasis`, `marketValue =
+  quantity × avgCostBasis`, P&L 0) so `totalValue` does not collapse, but that
+  figure is not a price. The UI shows "—" and "No quote" where the price would
+  be, marks the value "at cost", shows P&L as "—", and adds a note under any
+  total that carries such a holding. Nothing sizes, estimates or caps an order
+  from it. Any error other than `StockProviderError` propagates.
+
+Both portfolio reads declare `playerPortfolioSchema` (`routes/_common-schemas.ts`)
+as their response schema, so the field and its meaning are in the OpenAPI
+contract.
+
+**The position view** (`frontend/src/lib/positionView.ts`, hook
+`hooks/usePositionView.ts`) is the one place the frontend joins a holding with
+prices. Precedence: the symbol's live WebSocket tick, then the REST quote, then
+REST details, then the holding's server price — the last only when the server
+quoted it. Each source carries its own staleness, so `delayed` follows whichever
+won. The result is a `MarketPrice | null` and a `Position` that is either
+`valuedAt: 'market'` (with P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller
+cannot trade on a carrying value without a type error or an explicit null check.
+The holdings rail, the arena quote strip and portfolio total, the quote window,
+the trade dialog and the admin portfolio view all read prices through it.
+
+The leaderboard, portfolio snapshots and the final ranking value holdings from
+`stock_price_cache` instead, with their own silent cost-basis fallback (see
+*Known Gaps*).
 
 ### Watchlist symbol notes
 
@@ -406,7 +443,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
 5. **Trades only accepted while game is `active`.** Rejected with 409 if the game is `pending` or `ended`.
-6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back.
+6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back. A holding whose quote cannot be fetched is carried at average cost and marked `priceStatus: 'unavailable'`; that figure is never shown as a price or used to size an order.
 7. **Leaderboard rank** = descending order of portfolio value.
 
 ---
@@ -456,6 +493,15 @@ These are candidates for future design cycles. None are committed.
 ---
 
 ## Known Gaps
+
+### The leaderboard values an unquoted holding at cost without saying so
+
+`computeLeaderboard` (`services/leaderboard.ts`), and through it the portfolio
+snapshot worker and the final ranking at game end, prices each holding from its
+`stock_price_cache` row whatever the row's age, and falls back to
+`avgCostBasis` when there is no row. Neither case is marked. The portfolio
+endpoint labels the same situation (*Pricing a holding*); the leaderboard does
+not yet.
 
 ### Open orders are capped per game-player
 

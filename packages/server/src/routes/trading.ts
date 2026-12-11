@@ -36,6 +36,7 @@ import type { Limits } from '../limits/index.js';
 import { subjectOf } from '../limits/resolver.js';
 import { rateLimitFor } from '../limits/rate.js';
 import { setRetryAfter } from './retry-after.js';
+import { errorResponseSchema, playerPortfolioSchema } from './_common-schemas.js';
 import { meters } from '../observability/telemetry.js';
 
 const LEADERBOARD_THROTTLE_MS = 1_000;
@@ -689,8 +690,12 @@ export function tradingRoutes(
         schema: {
           tags: ['Trading'],
           summary: 'Current holdings enriched with live prices and unrealized P&L.',
+          description:
+            'Each holding names its priceStatus. An "unavailable" holding had no quote: it is carried at ' +
+            'average cost so totalValue stays whole, but its currentPrice is not a price and its P&L is not real.',
           security: [{ bearerAuth: [] }],
           params: gameIdParamsSchema,
+          response: { 200: playerPortfolioSchema, 404: errorResponseSchema },
         },
       },
       async (request, reply) => {

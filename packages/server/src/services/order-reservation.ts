@@ -49,19 +49,22 @@ async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise<boolea
  * reserveForOrder, releaseOrderHold and settleFill, never through
  * `services/cash.ts` or `services/holdings.ts` directly; reverseFill undoes an
  * executed fill the same way. Each runs inside the caller's transaction and
- * must come *before* the statement that inserts the order or flips its status,
- * so every order path takes its row locks in one order: the player's cash row,
- * then the holding, then the `trades` row (ADR-020).
+ * reads what the order holds from its stored row, so a reservation, its refund
+ * and its fill always move the same figure. Locks are taken in one order on
+ * every path: the player's cash row, then the holding, then an existing
+ * `trades` row — so releaseOrderHold and settleFill come before the guarded
+ * flip of the order's status. reserveForOrder comes right after the insert of
+ * a new order, whose row no other transaction can see until commit (ADR-021).
  */
 
-/** The `trades` values of an order about to be placed, as far as its reservation is concerned. */
+/** An order just inserted, as `.returning()` gave it back, as far as its reservation is concerned. */
 export interface NewOrderHold extends ReservationKeyed {
   gamePlayerId: string;
   symbol: string;
   direction: TradeDirection;
   quantity: number;
-  /** Cash a reserving buy takes out of the balance; the same value is written to the row. */
-  reservedCash: number | null;
+  /** Cash a reserving buy takes out of the balance, as stored (a string on Postgres, rounded to cents). */
+  reservedCash: number | string | null;
 }
 
 /** Messages for a reservation the player cannot cover. */
@@ -73,8 +76,8 @@ export interface ReserveRefusalMessages {
 /**
  * Sets aside what a new resting order needs: debits `reservedCash` for a buy,
  * reserves the shares of a sell. Takes nothing for a bracket take-profit or
- * stop-loss leg ({@link holdsOwnReservation}). Call it with the values the
- * order row will be inserted with, before the insert.
+ * stop-loss leg ({@link holdsOwnReservation}). Call it with the row the insert
+ * returned, so the debit is the stored figure a cancel will refund.
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` when the player cannot cover it.
  */
@@ -88,7 +91,7 @@ export async function reserveForOrder(
     if (order.reservedCash == null) {
       throw new Error(`a resting buy for ${order.symbol} has no cash reservation to take`);
     }
-    await debitCash(tx, order.gamePlayerId, order.reservedCash, messages.funds);
+    await debitCash(tx, order.gamePlayerId, Number(order.reservedCash), messages.funds);
   } else {
     await reserveShares(tx, { gamePlayerId: order.gamePlayerId, symbol: order.symbol }, order.quantity, messages.shares);
   }

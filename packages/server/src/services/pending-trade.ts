@@ -84,21 +84,20 @@ export async function reservePendingTrade(
       validateSell(await availableShares(tx, { gamePlayerId, symbol }), quantity);
     }
 
-    const order = {
-      gamePlayerId,
-      symbol,
-      direction,
-      quantity,
-      reservedCash,
-      parentTradeId: null,
-      bracketRole: null,
-    };
-    await reserveForOrder(tx, order);
     const [row] = await tx
       .insert(trades)
-      .values({ ...order, status: 'pending', reservedPrice })
+      .values({
+        gamePlayerId,
+        symbol,
+        direction,
+        quantity,
+        status: 'pending',
+        reservedPrice,
+        reservedCash,
+      })
       .returning();
     if (!row) throw new Error('Failed to insert pending trade');
+    await reserveForOrder(tx, row);
     return rowToPending(row);
   });
 }

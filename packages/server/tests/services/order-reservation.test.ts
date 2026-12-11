@@ -113,6 +113,15 @@ describe('reserveForOrder', () => {
     expect(await cashOf(db, gamePlayerId)).toBe(START - 200);
   });
 
+  // On Postgres a decimal column comes back as a string, rounded to its scale:
+  // the order is reserved from its inserted row so the debit is the figure a
+  // cancel will refund.
+  it('takes the reserved cash as the inserted row returns it, string or number', async () => {
+    const { db, gamePlayerId } = await seedPlayer();
+    await db.transaction((tx) => reserveForOrder(tx, newOrder(gamePlayerId, { reservedCash: '33.34' })));
+    expect(await cashOf(db, gamePlayerId)).toBe(START - 33.34);
+  });
+
   it('reserves a sell’s shares on the holding and leaves the cash alone', async () => {
     const { db, gamePlayerId } = await seedPlayer({ quantity: 10 });
     await db.transaction((tx) => reserveForOrder(tx, newOrder(gamePlayerId, { direction: 'sell', reservedCash: null })));

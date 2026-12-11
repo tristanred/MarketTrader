@@ -270,21 +270,6 @@ export async function placeWorkingOrder(
       // Insert parent (entry) — uses `limit` semantics if limitPrice is set,
       // otherwise `market` (executes at next available quote when triggered).
       const entryOrderType: OrderType = limitPrice != null ? 'limit' : 'market';
-      // Only the entry reserves — a buy entry its cost, a sell entry its shares
-      // on the holding. It is reserved before the insert, like every other order.
-      const entry = {
-        gamePlayerId,
-        symbol,
-        direction,
-        quantity,
-        parentTradeId: null,
-        bracketRole: 'entry' as const,
-        reservedCash: direction === 'buy' ? (limitPrice ?? input.referencePrice ?? 0) * quantity : null,
-      };
-      await reserveForOrder(tx, entry, {
-        funds: 'Insufficient cash for bracket entry',
-        shares: 'Insufficient shares for bracket entry',
-      });
       // Bracket parents (market entries) don't have a "trigger" — they
       // execute on the next worker tick at the current quote. We still
       // store them as `working` so the worker picks them up; the evaluator
@@ -292,18 +277,34 @@ export async function placeWorkingOrder(
       const [parent] = await tx
         .insert(trades)
         .values({
-          ...entry,
+          gamePlayerId,
+          symbol,
+          direction,
+          quantity,
           status: 'working',
           orderType: entryOrderType,
           timeInForce,
           limitPrice: limitPrice ?? null,
+          parentTradeId: null,
+          bracketRole: 'entry',
           takeProfitPrice: takeProfitPrice ?? null,
           stopLossPrice: stopLossPrice ?? null,
           expiresAt: expiresAt ?? null,
+          // Cash reservation on the parent: a buy entry's cost. A sell entry
+          // reserves shares instead, on the holding.
           reservedPrice: limitPrice ?? input.referencePrice ?? null,
+          reservedCash:
+            direction === 'buy'
+              ? (limitPrice ?? input.referencePrice ?? 0) * quantity
+              : null,
         })
         .returning();
       if (!parent) throw new Error('Failed to insert bracket parent');
+      // Only the entry reserves; the legs below take nothing of their own.
+      await reserveForOrder(tx, parent, {
+        funds: 'Insufficient cash for bracket entry',
+        shares: 'Insufficient shares for bracket entry',
+      });
 
       // Children: opposite direction. They become eligible only after parent fills.
       const childDirection: TradeDirection = direction === 'buy' ? 'sell' : 'buy';
@@ -346,33 +347,28 @@ export async function placeWorkingOrder(
       return [rowToWorkingOrder(parent), rowToWorkingOrder(tp), rowToWorkingOrder(sl)];
     }
 
-    const order = {
-      gamePlayerId,
-      symbol,
-      direction,
-      quantity,
-      parentTradeId: null,
-      bracketRole: null,
-      reservedCash: direction === 'buy' ? computeBuyReservation(input) : null,
-    };
-    await reserveForOrder(tx, order, {
-      funds: 'Insufficient cash to reserve order',
-      shares: 'Insufficient shares to reserve order',
-    });
     const [row] = await tx
       .insert(trades)
       .values({
-        ...order,
+        gamePlayerId,
+        symbol,
+        direction,
+        quantity,
         status: 'working',
         orderType,
         timeInForce,
         limitPrice: limitPrice ?? null,
         stopPrice: stopPrice ?? null,
         reservedPrice: limitPrice ?? stopPrice ?? input.referencePrice ?? null,
+        reservedCash: direction === 'buy' ? computeBuyReservation(input) : null,
         expiresAt: expiresAt ?? null,
       })
       .returning();
     if (!row) throw new Error('Failed to insert working order');
+    await reserveForOrder(tx, row, {
+      funds: 'Insufficient cash to reserve order',
+      shares: 'Insufficient shares to reserve order',
+    });
     return [rowToWorkingOrder(row)];
   });
 }

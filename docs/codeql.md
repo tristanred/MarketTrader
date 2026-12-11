@@ -114,12 +114,12 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 
 | Query id | Invariant | Status |
 |---|---|---|
-| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions | 1: `PATCH /admin/trades/:id/price` |
-| `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | 1: creator seat insert in `routes/games.ts` |
+| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions. Allowlisted: the operator's value in `PATCH /admin/players/:playerId/cash`, and `startingBalance` in `GameLifecycle.reset` | 1: `PATCH /admin/trades/:id/price` |
+| `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | Holds (the creator seat is inserted in the game's transaction, in `GameLifecycle.create`) |
 | `open-order-cap-missing` | Working/pending inserts sit behind `assertOpenOrderCapacity` (the resolved `openOrders` limit) | Holds |
 | `direct-pending-cancel` | Pending cancels go through `cancelPendingTrade` (releases cash *and* shares) | Holds |
 | `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
-| `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation |
+| `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation (the pending-orders tick sweeps statuses before both, which leaves a window of under one tick) |
 | `valuation-adds-back-open-sells` | A valuation never adds quantity × price for open orders: an open sell's shares are still in `portfolios` (ADR-020) | Holds |
 | `portfolios-write-outside-holdings` | Every insert/update/delete on `portfolios` is in `services/holdings.ts` (or the one-time conversion) | Holds |
 | `unbounded-quote-fan-out` | No per-item `getQuote` loops or unbounded `Promise.all` maps | 4: pending settle, trigger evaluation, `loadPlayerPortfolio`, indices broadcaster |

@@ -571,6 +571,39 @@ falls between the sweep and the fills in that same tick can still fill then.
 The `fill-ignores-end-date` CodeQL warnings stay open for this. Bounding the
 fill queries by `games.endDate` would close it.
 
+### Admin trade edits leave statistics and achievements as they were
+
+`TODO(admin-trade-edit-derived-values)`. `POST /admin/trades/:id/reverse` and
+`PATCH /admin/trades/:id/price` move cash and shares and, for a buy price edit,
+re-derive the holding's average cost (*Cash and what an open order holds*).
+Three derived things are not brought back in line:
+
+- **`game_player_stats`.** The trade counts, volume, realized P&L, win/loss
+  counts, streaks, extremes and per-day counters are accumulated once per fill
+  and never rebuilt. A reversed sell of 10 bought at 90 and sold at 150 still
+  counts 2 trades, 2,400 of volume and 600 of realized P&L; editing that sell
+  to 130 and the buy to 100 still shows 600 where 300 is right. There is no
+  recompute to call: the trade row does not store a sell's realized P&L, the
+  streaks and extremes cannot be decremented, and a rebuild from trades would
+  also rewrite the zero P&L that pre-v1.5.0 order fills deliberately keep
+  (ADR-020). The fix is a per-player rebuild that replays executed trades
+  through the same arithmetic as `applyTradeStats` / `applyPositionCloseStats`,
+  run in the admin action's transaction, with an owner decision on whether old
+  fills may be re-scored.
+- **Average cost after a reversal.** Reversing one buy of a multi-lot position
+  leaves its price in the average (10 @ 100 + 10 @ 200, second reversed: 150
+  where 100 is right), and reversing a sell that closed a position re-opens it
+  at the sale price. `repriceBuyInHolding`'s replay would serve here too, but a
+  reversal can leave a history the replay cannot order (a sell earlier than any
+  remaining buy), which needs its own refusal.
+- **Achievements.** Unlocks are permanent and progress counters only
+  increase, so a reversed or re-priced trade keeps any achievement it earned
+  (`first-sale`, the realized-P&L and streak achievements), and stale stats
+  can unlock more later.
+
+The skipped tests in `tests/routes/admin/trade-edit-derived-values.test.ts`
+state the expected values.
+
 ### The status sweep scans the games table
 
 `sweepStatuses` is one query that returns only the games that are due, but

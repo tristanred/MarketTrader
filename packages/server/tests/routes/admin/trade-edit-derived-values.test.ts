@@ -13,7 +13,7 @@ const SYMBOL = 'DRVD';
 
 /**
  * What an admin price edit or reversal does to the values derived from a
- * trade: the holding's average cost basis.
+ * trade: the holding's average cost basis, and the player's statistics.
  */
 describe('admin trade edits and derived values', () => {
   let app: FastifyInstance;
@@ -72,6 +72,9 @@ describe('admin trade edits and derived values', () => {
   const editPrice = (tradeId: string, price: number) =>
     app.inject({ method: 'PATCH', url: `/admin/trades/${tradeId}/price`, headers: auth(), payload: { price } });
 
+  const reverse = (tradeId: string) =>
+    app.inject({ method: 'POST', url: `/admin/trades/${tradeId}/reverse`, headers: auth() });
+
   async function holding(gamePlayerId: string) {
     const [row] = await db
       .select({ quantity: schema.portfolios.quantity, avgCostBasis: schema.portfolios.avgCostBasis })
@@ -87,6 +90,14 @@ describe('admin trade edits and derived values', () => {
       .from(schema.gamePlayers)
       .where(eq(schema.gamePlayers.id, gamePlayerId));
     return Number(row?.cash);
+  }
+
+  async function statsOf(gamePlayerId: string) {
+    const [row] = await db
+      .select()
+      .from(schema.gamePlayerStats)
+      .where(eq(schema.gamePlayerStats.gamePlayerId, gamePlayerId));
+    return row;
   }
 
   describe('average cost basis after a buy price edit', () => {
@@ -165,6 +176,72 @@ describe('admin trade edits and derived values', () => {
       expect((await editPrice(sold.id, 130)).statusCode).toBe(204);
 
       expect(await holding(gamePlayerId)).toEqual({ quantity: 6, avgCostBasis: 100 });
+    });
+  });
+  describe('average cost basis after a reversal', () => {
+    // TODO(admin-trade-edit-derived-values): a reversal moves cash and shares but
+    // does not re-derive the average; see docs/design.md → Known Gaps.
+    it.skip('a reversed buy no longer weighs in the average', async () => {
+      const gamePlayerId = await newPlayer();
+      await trade(gamePlayerId, 'buy', 10, 100);
+      const second = await trade(gamePlayerId, 'buy', 10, 200);
+
+      expect((await reverse(second.id)).statusCode).toBe(204);
+
+      // Today: { quantity: 10, avgCostBasis: 150 }.
+      expect(await holding(gamePlayerId)).toEqual({ quantity: 10, avgCostBasis: 100 });
+    });
+
+    // TODO(admin-trade-edit-derived-values): as above.
+    it.skip('a reversed closing sell reopens the position at what the shares cost', async () => {
+      const gamePlayerId = await newPlayer();
+      await trade(gamePlayerId, 'buy', 10, 100);
+      const sold = await trade(gamePlayerId, 'sell', 10, 150);
+
+      expect((await reverse(sold.id)).statusCode).toBe(204);
+
+      // Today: { quantity: 10, avgCostBasis: 150 }, the sale price.
+      expect(await holding(gamePlayerId)).toEqual({ quantity: 10, avgCostBasis: 100 });
+    });
+  });
+
+  describe('game_player_stats after a reversal or a price edit', () => {
+    // TODO(admin-trade-edit-derived-values): the statistics are accumulated per
+    // fill and never rebuilt; see docs/design.md → Known Gaps.
+    it.skip('a reversed sell leaves the trade counts, volume and realized P&L', async () => {
+      const gamePlayerId = await newPlayer();
+      await trade(gamePlayerId, 'buy', 10, 90);
+      const sold = await trade(gamePlayerId, 'sell', 10, 150);
+
+      expect((await reverse(sold.id)).statusCode).toBe(204);
+
+      // Today: totalTrades 2, sellTrades 1, totalVolumeTraded 2,400,
+      // realizedPnl 600, winningClosedPositions 1, bestSinglePnl 600.
+      expect(await statsOf(gamePlayerId)).toMatchObject({
+        totalTrades: 1,
+        sellTrades: 0,
+        totalVolumeTraded: 900,
+        realizedPnl: 0,
+        winningClosedPositions: 0,
+        bestSinglePnl: null,
+      });
+    });
+
+    // TODO(admin-trade-edit-derived-values): as above.
+    it.skip('a price edit leaves the realized P&L and volume of the old price', async () => {
+      const gamePlayerId = await newPlayer();
+      const bought = await trade(gamePlayerId, 'buy', 10, 90);
+      const sold = await trade(gamePlayerId, 'sell', 10, 150);
+
+      expect((await editPrice(sold.id, 130)).statusCode).toBe(204);
+      expect((await editPrice(bought.id, 100)).statusCode).toBe(204);
+
+      // Today: realizedPnl 600 and totalVolumeTraded 2,400 (the fills' prices).
+      expect(await statsOf(gamePlayerId)).toMatchObject({
+        totalVolumeTraded: 2300,
+        realizedPnl: 300,
+        bestSinglePnl: 300,
+      });
     });
   });
 });

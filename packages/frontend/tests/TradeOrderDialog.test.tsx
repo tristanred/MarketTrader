@@ -668,17 +668,78 @@ describe('TradeOrderDialog', () => {
       expect(submitBtn()).toBeDisabled();
     });
 
-    it('cannot size or submit a limit buy either, though its limit is typed', async () => {
+    // The server reserves a limit buy at its limit and needs no quote to take it.
+    it('sizes, totals and submits a limit buy at its limit', async () => {
       unpricedHolding();
       const user = userEvent.setup();
       render(wrap(<TradeOrderDialog {...baseProps} />));
       await selectPriceType(user, 'LIMIT');
       fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByRole('button', { name: /^max 1250$/i })).toBeEnabled();
+      expect(summary('Price per share')).toBe('$80.00');
+      expect(summary('Total')).toBe('$800.00*');
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('$800.00');
+      // No market price to measure the limit against.
+      expect(screen.queryByText(/vs last/)).toBeNull();
+      expect(submitBtn()).toBeEnabled();
+      await user.click(submitBtn());
+      expect(placeMutate).toHaveBeenCalledWith(
+        expect.objectContaining({ orderType: 'limit', limitPrice: 80, quantity: 10 }),
+      );
+    });
+
+    it('sizes a stop buy at its stop', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'STOP');
+      fireEvent.change(screen.getByLabelText(/stop price/i), { target: { value: '125' } });
+
+      expect(screen.getByRole('button', { name: /^max 800$/i })).toBeEnabled();
+      expect(submitBtn()).toBeEnabled();
+    });
+
+    it('projects the cost after a limit buy, but values neither position', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      // 50 held at $90, 10 more at $80.
+      const row = (label: string) => screen.getAllByText(label).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Avg cost')).toEqual(['$90.00', '$88.33']);
+      expect(row('Value')).toEqual(['—', '—']);
+      expect(screen.queryByText('Portfolio after this trade')).toBeNull();
+    });
+
+    it('cannot size a bracket buy with a market entry', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'BRACKET');
+      fireEvent.change(screen.getByLabelText(/take profit/i), { target: { value: '110' } });
+      fireEvent.change(screen.getByLabelText(/stop loss/i), { target: { value: '80' } });
 
       expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
       expect(submitBtn()).toBeDisabled();
-      expect(summary('Price per share')).toBe('—');
-      expect(summary('Total')).toBe('—*');
+    });
+
+    it('shows the shares a market sell leaves, though it prices nothing', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+      await user.click(quickFill('+10'));
+
+      const row = (label: string) =>
+        screen.getAllByText(label, { selector: 'span' }).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Shares')).toEqual(['50', '40']);
+      expect(row('Avg cost')).toEqual(['$90.00', '$90.00']);
+      expect(row('Value')).toEqual(['—', '—']);
     });
 
     it('draws no allocation and no position values', () => {

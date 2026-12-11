@@ -50,7 +50,8 @@ export interface OrderTicketPosition {
   availableShares: number;
   /**
    * The position view's market price. `null` when no source quotes the symbol
-   * (a holding carried at cost included): no buy is sized and nothing is priced.
+   * (a holding carried at cost included): an order sized at the quote is then
+   * not sized or priced; one sized at a price the player typed still is.
    */
   price: MarketPrice | null;
 }
@@ -187,10 +188,9 @@ export function evaluateOrderTicket(
       ? buyReservationPrice(orderType, fields.limitPrice.price, fields.stopPrice.price, quote)
       : { unitPrice: quote, basis: 'quote' as const };
   const priceBasis = reservation.basis;
-  // Without a market price the player cannot judge any order against the
-  // market, so even a limit buy, which the server would reserve without a
-  // quote, is neither sized nor priced.
-  const unitPrice = position.price === null ? undefined : reservation.unitPrice;
+  // With no market price `quote` is undefined, so an order sized at the quote
+  // is not sized; one sized at a typed price is, as the server reserves it.
+  const unitPrice = reservation.unitPrice;
   // A negative count is a reservation that broke the server's reserved ≤ owned
   // invariant: the dialog prints it as is, but sizing floors at 0.
   const maxQuantity =

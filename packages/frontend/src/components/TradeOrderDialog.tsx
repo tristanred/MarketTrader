@@ -510,6 +510,7 @@ export function TradeOrderDialog({
                     current={currentPosition}
                     after={afterPosition}
                     priced={displayPrice !== undefined}
+                    afterCostKnown={!isBuy || ticket.unitPrice !== undefined}
                   />
                 </section>
               )}
@@ -931,17 +932,20 @@ const PositionCompare = memo(function PositionCompare({
   current,
   after,
   priced,
+  afterCostKnown,
 }: {
   current: PositionSnapshot;
   after: PositionSnapshot;
-  /** False without a market price: values, and the after-trade cost, are then unknown. */
+  /** False without a market price: both positions' values are then unknown. */
   priced: boolean;
+  /** False while the price the new shares cost is unknown: a buy sized at a missing quote. */
+  afterCostKnown: boolean;
 }) {
   return (
     <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-3">
-      <PositionCard label="Current" snapshot={current} priced={priced} />
+      <PositionCard label="Current" snapshot={current} priced={priced} costKnown />
       <div className="flex items-center justify-center text-muted">→</div>
-      <PositionCard label="After" snapshot={after} priced={priced} highlight />
+      <PositionCard label="After" snapshot={after} priced={priced} costKnown={afterCostKnown} highlight />
     </div>
   );
 });
@@ -950,11 +954,13 @@ const PositionCard = memo(function PositionCard({
   label,
   snapshot,
   priced,
+  costKnown,
   highlight = false,
 }: {
   label: string;
   snapshot: PositionSnapshot;
   priced: boolean;
+  costKnown: boolean;
   highlight?: boolean;
 }) {
   return (
@@ -977,7 +983,7 @@ const PositionCard = memo(function PositionCard({
       <CompareRow label="Shares" value={String(snapshot.shares)} />
       <CompareRow
         label="Avg cost"
-        value={snapshot.shares > 0 && (priced || !highlight) ? formatUSD(snapshot.avgCost) : '—'}
+        value={snapshot.shares > 0 && costKnown ? formatUSD(snapshot.avgCost) : '—'}
       />
       <CompareRow label="Value" value={priced ? formatUSD(snapshot.value) : '—'} bold />
     </div>

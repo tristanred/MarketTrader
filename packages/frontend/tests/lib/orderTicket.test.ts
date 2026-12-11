@@ -209,9 +209,25 @@ describe('sizing', () => {
     ]);
   });
 
-  it('estimates a sell at the quote, whatever its order type', () => {
-    const t = evaluate({ direction: 'sell', orderType: 'limit', limitPrice: '125', quantity: 10 });
-    expect([t.unitPrice, t.notional, t.total, t.priceBasis]).toEqual([100, 1_000, 1_000, 'quote']);
+  // A sell holds shares, not cash: its estimate is where it fills. A limit fills
+  // at its limit or better; a market order, and a stop once triggered, at the market.
+  it.each([
+    ['market', {}, 100, 'quote'],
+    ['stop', { stopPrice: '80' }, 100, 'quote'],
+    ['limit', { limitPrice: '125' }, 125, 'limit'],
+    ['stop_limit', { stopPrice: '80', limitPrice: '79' }, 79, 'limit'],
+    ['bracket', { limitPrice: '110', takeProfitPrice: '90', stopLossPrice: '120' }, 110, 'limit'],
+    ['bracket', { takeProfitPrice: '90', stopLossPrice: '120' }, 100, 'quote'],
+  ] as const)('estimates a %s sell (%j) at %d', (orderType, prices, unit, basis) => {
+    const t = evaluate({ direction: 'sell', orderType, quantity: 10, ...prices });
+    expect([t.unitPrice, t.notional, t.total, t.priceBasis]).toEqual([unit, unit * 10, unit * 10, basis]);
+  });
+
+  it('estimates a limit sell at its limit without a market price, and a market sell at nothing', () => {
+    const limit = evaluate({ direction: 'sell', orderType: 'limit', limitPrice: '125', quantity: 10 }, { price: null });
+    expect([limit.unitPrice, limit.total, limit.ready]).toEqual([125, 1_250, true]);
+    const market = evaluate({ direction: 'sell', quantity: 10 }, { price: null });
+    expect([market.unitPrice, market.total, market.ready]).toEqual([undefined, undefined, true]);
   });
 
   it('values the shares at the reservation price, before commission', () => {
@@ -450,6 +466,15 @@ describe('describeOutcome', () => {
     ],
   ] as const)('states a resting %s order by the prices the server stored', (_name, orders, description) => {
     expect(describeOutcome(working(...orders), order)).toEqual({ title: 'Buy 3 AAPL placed', description });
+  });
+
+  it('states a resting limit sell by its limit, not by the estimate', () => {
+    expect(
+      describeOutcome(working(resting({ direction: 'sell', limitPrice: 125, timeInForce: 'day' })), {
+        ...order,
+        direction: 'sell',
+      }),
+    ).toEqual({ title: 'Sell 3 AAPL placed', description: 'Limit $125.00 · Day. Fills when the price is reached.' });
   });
 
   it('states a queued buy by the cash held, never as a fill', () => {

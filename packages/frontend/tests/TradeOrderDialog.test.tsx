@@ -474,6 +474,37 @@ describe('TradeOrderDialog', () => {
     });
   });
 
+  // 50 shares held at a $100 quote.
+  describe('estimating a sell', () => {
+    it('estimates a limit sell at its limit, and says so', async () => {
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} initialDirection="sell" />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '125' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Price per share').parentElement).toHaveTextContent('$125.00');
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$1,250.00');
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('$1,250.00');
+      expect(screen.getByText(/estimate at your limit price or better/i)).toBeInTheDocument();
+      // The shares left are still worth the market's price.
+      const row = (label: string) =>
+        screen.getAllByText(label, { selector: 'span' }).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Value')).toEqual(['$5,000.00', '$4,000.00']);
+    });
+
+    it('estimates a stop sell at the quote, since it sells at the market once triggered', async () => {
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} initialDirection="sell" />));
+      await selectPriceType(user, 'STOP');
+      fireEvent.change(screen.getByLabelText(/stop price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$1,000.00');
+      expect(screen.getByText(/estimate at current quote price/i)).toBeInTheDocument();
+    });
+  });
+
   describe('quick-fill quantity buttons', () => {
     it('jumps to the increment on the first press instead of adding to the default', async () => {
       const user = userEvent.setup();

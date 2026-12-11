@@ -75,7 +75,7 @@ export interface PriceFieldState {
   error: string | null;
 }
 
-/** The price an estimate is made at: the quote, or a price the player set on the order. */
+/** The price an estimate is made at: the quote, or a price the player set on the order. A sell is never at its stop. */
 export type PriceBasis = 'quote' | 'limit' | 'stop';
 
 /** Everything the dialog renders from a draft. */
@@ -86,14 +86,15 @@ export interface OrderTicket {
   quantity: number;
   /**
    * Price per share the estimate uses: for a buy, the price the server reserves
-   * cash at ({@link buyReservationPrice}); for a sell, the quote. `undefined` until known.
+   * cash at ({@link buyReservationPrice}); for a sell, the price it fills at or
+   * better ({@link sellEstimatePrice}). `undefined` until known.
    */
   unitPrice: number | undefined;
   /** Where `unitPrice` comes from. */
   priceBasis: PriceBasis;
   /**
-   * `unitPrice × quantity`: the shares' worth at the price the order reserves,
-   * which the dialog's Amount and allocation bar show. `undefined` while `unitPrice` is.
+   * `unitPrice × quantity`: the shares' worth at the order's own price, which
+   * the dialog's Amount and allocation bar show. `undefined` while `unitPrice` is.
    */
   notional: number | undefined;
   /** `notional + commission`; `undefined` while `unitPrice` is. */
@@ -183,14 +184,12 @@ export function evaluateOrderTicket(
   })();
 
   const quote = position.price?.value;
-  const reservation =
+  // With no market price `quote` is undefined, so an order estimated at the
+  // quote is not sized or priced; one at a typed price is, as the server reserves it.
+  const { unitPrice, basis: priceBasis } =
     direction === 'buy'
       ? buyReservationPrice(orderType, fields.limitPrice.price, fields.stopPrice.price, quote)
-      : { unitPrice: quote, basis: 'quote' as const };
-  const priceBasis = reservation.basis;
-  // With no market price `quote` is undefined, so an order sized at the quote
-  // is not sized; one sized at a typed price is, as the server reserves it.
-  const unitPrice = reservation.unitPrice;
+      : sellEstimatePrice(orderType, fields.limitPrice.price, quote);
   // A negative count is a reservation that broke the server's reserved ≤ owned
   // invariant: the dialog prints it as is, but sizing floors at 0.
   const maxQuantity =
@@ -237,6 +236,28 @@ export function buyReservationPrice(
         ? { unitPrice: limitPrice, basis: 'limit' }
         : { unitPrice: quotePrice, basis: 'quote' };
     case 'market':
+      return { unitPrice: quotePrice, basis: 'quote' };
+  }
+}
+
+/**
+ * The price per share a sell's proceeds are estimated at: the limit for a
+ * limit, stop-limit or limit-entry bracket sell, which fills there or better;
+ * otherwise the quote (a market order, or a stop, which sells at the market once triggered).
+ */
+export function sellEstimatePrice(
+  orderType: OrderType,
+  limitPrice: number | null,
+  quotePrice: number | undefined,
+): { unitPrice: number | undefined; basis: PriceBasis } {
+  switch (orderType) {
+    case 'limit':
+    case 'stop_limit':
+      return { unitPrice: limitPrice ?? undefined, basis: 'limit' };
+    case 'bracket':
+      return limitPrice !== null ? { unitPrice: limitPrice, basis: 'limit' } : { unitPrice: quotePrice, basis: 'quote' };
+    case 'market':
+    case 'stop':
       return { unitPrice: quotePrice, basis: 'quote' };
   }
 }

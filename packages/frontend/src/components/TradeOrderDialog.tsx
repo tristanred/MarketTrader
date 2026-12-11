@@ -52,10 +52,18 @@ interface TradeOrderDialogProps {
 
 const COMMISSION_USD = 0;
 
-const ESTIMATE_BASIS_NOTE: Record<PriceBasis, string> = {
-  quote: 'Estimate at current quote price',
-  limit: 'Cash held at your limit price',
-  stop: 'Cash held at your stop price',
+// A buy holds cash at its price; a sell holds shares, so its figure is only an estimate.
+const ESTIMATE_BASIS_NOTE: Record<TradeDirection, Record<PriceBasis, string>> = {
+  buy: {
+    quote: 'Estimate at current quote price',
+    limit: 'Cash held at your limit price',
+    stop: 'Cash held at your stop price',
+  },
+  sell: {
+    quote: 'Estimate at current quote price',
+    limit: 'Estimate at your limit price or better',
+    stop: 'Estimate at your stop price',
+  },
 };
 
 /**
@@ -624,7 +632,7 @@ export function TradeOrderDialog({
                   />
                 </div>
                 <p className="text-right text-[10px] uppercase tracking-[0.14em] text-muted">
-                  * {ESTIMATE_BASIS_NOTE[ticket.priceBasis]}
+                  * {ESTIMATE_BASIS_NOTE[tradeDirection][ticket.priceBasis]}
                 </p>
               </section>
             </>

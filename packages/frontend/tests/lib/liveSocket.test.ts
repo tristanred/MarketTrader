@@ -10,12 +10,15 @@ import {
 } from '@/lib/wsAuth';
 import { RECONNECT_MAX_ATTEMPTS, RECONNECT_STABLE_MS } from '@/lib/reconnect';
 import { tryRefresh } from '@/lib/api';
+import { captureException } from '@/lib/posthog';
 import { FakeWebSocket } from '../fakeWebSocket';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
   return { ...actual, tryRefresh: vi.fn(async () => true) };
 });
+
+vi.mock('@/lib/posthog', () => ({ captureException: vi.fn() }));
 
 describe('openLiveSocket', () => {
   let socket: LiveSocket | null = null;
@@ -24,6 +27,7 @@ describe('openLiveSocket', () => {
     vi.useFakeTimers();
     FakeWebSocket.install();
     vi.mocked(tryRefresh).mockClear();
+    vi.mocked(captureException).mockClear();
     useConnectionStore.setState({ game: 'idle', global: 'idle', retryNonce: 0 });
     // Jitter pinned to its upper bound so delays are exactly the curve.
     vi.spyOn(Math, 'random').mockReturnValue(1);
@@ -120,6 +124,71 @@ describe('openLiveSocket', () => {
       FakeWebSocket.latest().closeWith(1006);
       expect(live.isOpen).toBe(false);
       expect(live.send('late')).toBe(false);
+    });
+  });
+
+  describe('a throwing callback', () => {
+    const boom = () => {
+      throw new Error('boom');
+    };
+
+    it('is reported once, keeps the socket open, and the next frame is still handled', async () => {
+      const seen: string[] = [];
+      open({
+        onMessage: (data) => {
+          seen.push(data);
+          if (seen.length === 1) boom();
+        },
+      });
+      await handshake();
+      const ws = FakeWebSocket.latest();
+
+      expect(() => ws.receive({ n: 1 })).not.toThrow();
+      ws.receive({ n: 2 });
+
+      expect(seen).toEqual(['{"n":1}', '{"n":2}']);
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(captureException).toHaveBeenCalledWith(expect.objectContaining({ message: 'boom' }), {
+        boundary: 'live_socket',
+        channel: 'global',
+        callback: 'onMessage',
+      });
+      expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+      expect(status()).toBe('live');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(count()).toBe(1);
+    });
+
+    it('in onClose still lets the close schedule its reconnect', async () => {
+      open({ onClose: boom });
+      await handshake();
+      expect(() => FakeWebSocket.latest().closeWith(1006)).not.toThrow();
+
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(status()).toBe('reconnecting');
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(count()).toBe(2);
+    });
+
+    it('in onClose still lets a credential close refresh the token', async () => {
+      open({ onClose: boom });
+      await handshake();
+      await vi.advanceTimersByTimeAsync(WS_CREDENTIAL_STALE_AFTER_MS);
+      FakeWebSocket.latest().closeWith(WS_POLICY_CLOSE_CODE);
+
+      expect(tryRefresh).toHaveBeenCalledTimes(1);
+      expect(status()).toBe('reconnecting');
+    });
+
+    it('in onOpen leaves the socket live and its frames handled', async () => {
+      const onMessage = vi.fn();
+      open({ onOpen: boom, onMessage });
+      await handshake();
+
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(status()).toBe('live');
+      FakeWebSocket.latest().receive({ n: 1 });
+      expect(onMessage).toHaveBeenCalledTimes(1);
     });
   });
 

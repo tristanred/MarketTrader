@@ -217,9 +217,9 @@ Every exported function, class, and interface must have a JSDoc comment unless t
 Every timer, loop and worker the app starts is registered with the one `BackgroundWork` in
 `buildApp` (`workers/background-work.ts`, decorated as `app.backgroundWork`) — never a bare
 `setInterval` plus its own `onClose` hook. A periodic job is
-`app.backgroundWork.every(name, intervalMs, tick, { immediate? })`; `add(name, start)` is for a task
-with its own start or stop work (the indices broadcaster loads settings first, the usage rollup
-flushes on stop). Register before `buildApp` calls `start()` — a route plugin may, a later call throws.
+`app.backgroundWork.every(name, intervalMs, tick, { immediate?, runsWhenDisabled? })`;
+`add(name, start, { runsWhenDisabled? })` is for a task with its own start or stop work (the
+indices broadcaster loads settings first, the usage rollup flushes on stop). Register before `buildApp` calls `start()` — a route plugin may, a later call throws.
 
 - **What the runner guarantees** (`startIntervalWorker`, `workers/interval-worker.ts`, which every
   loop runs on): a tick never starts while the previous one is running (a slow upstream skips a

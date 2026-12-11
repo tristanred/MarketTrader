@@ -129,27 +129,28 @@ describe('order lifecycle — rules that live in one path only', () => {
     expect(sibling.cancelReason).toBe('OCO_SIBLING_FILLED');
   });
 
-  // Owner decision: the trigger worker never fills a leg whose entry has not
-  // filled, but force-execute does — the leg sells from what the player
-  // already held before the bracket, its sibling is cancelled (OCO), and the
-  // entry stays working: when it fills, the position has no exits.
-  it('force-executing an unarmed bracket leg sells shares held before the bracket (pinned)', async () => {
+  // The trigger worker never fills a leg whose entry has not filled, and nor
+  // may an admin: the leg would sell shares held before the bracket and
+  // cancel its sibling, leaving the entry with no exits once it fills.
+  it('force-executing a bracket leg whose entry has not filled is refused', async () => {
     const { gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     await executeTrade(db, { gamePlayerId, symbol, direction: 'buy', quantity: 10, price: 50 });
     const { entry, tp, sl } = await placeBracket(gamePlayerId, symbol);
 
     const res = await forceExecute(tp.id, 120);
-    expect(res.statusCode, res.body).toBe(200);
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'bracket_entry_not_filled' });
 
     expect((await tradeOf(entry.id)).status).toBe('working');
-    expect(await tradeOf(sl.id)).toMatchObject({ status: 'cancelled', cancelReason: 'OCO_SIBLING_FILLED' });
-    expect((await holdingOf(gamePlayerId, symbol))?.quantity).toBe(5);
+    expect((await tradeOf(tp.id)).status).toBe('working');
+    expect((await tradeOf(sl.id)).status).toBe('working');
+    expect(await holdingOf(gamePlayerId, symbol)).toMatchObject({ quantity: 10, reservedQuantity: 0 });
   });
 
-  // Owner decision: the request path refuses GAME_NOT_ACTIVE and both workers
-  // skip ended games, but force-execute fills there.
-  it('force-execute fills an order in an ended game (pinned)', async () => {
+  // The request path refuses GAME_NOT_ACTIVE and the sweep skips games that
+  // are not running; force-execute does the same.
+  it('force-execute is refused in a game that is not active', async () => {
     const { gameId, gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     const [order] = await placeWorkingOrder(db, {
@@ -161,11 +162,34 @@ describe('order lifecycle — rules that live in one path only', () => {
       timeInForce: 'gtc',
       limitPrice: 50,
     });
+    const cashBefore = await cashOf(gamePlayerId);
     await endGame(gameId);
 
     const res = await forceExecute(order!.id, 50);
-    expect(res.statusCode, res.body).toBe(200);
-    expect((await tradeOf(order!.id)).status).toBe('executed');
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'game_not_active' });
+    expect((await tradeOf(order!.id)).status).toBe('working');
+    expect(await cashOf(gamePlayerId)).toBe(cashBefore);
+  });
+
+  // Stored status lags the clock until the tick sweeps it; the dates decide.
+  it('force-execute is refused in a game past its end date that is still marked active', async () => {
+    const { gameId, gamePlayerId } = await newGame();
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: nextSymbol(),
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 50,
+    });
+    await db.update(schema.games).set({ endDate: '2021-01-01T00:00:00.000Z' }).where(eq(schema.games.id, gameId));
+
+    const res = await forceExecute(order!.id, 50);
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'game_not_active' });
+    expect((await tradeOf(order!.id)).status).toBe('working');
   });
 
   // An ended game holds no open orders. The game's end cancels them; the tick

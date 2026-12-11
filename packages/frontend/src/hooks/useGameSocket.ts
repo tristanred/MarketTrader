@@ -2,23 +2,11 @@ import { useEffect, useRef, type MutableRefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuthStore } from '@/stores/authStore';
 import { useLiveStore } from '@/stores/liveStore';
-import { useConnectionStore } from '@/stores/connectionStore';
-import { ReconnectController, attachResumeListeners } from '@/lib/reconnect';
 import { applyGameEvent } from '@/api/game-events';
 import { toast } from '@/components/ui/toast';
 import { useAchievementUnlockStream } from './useAchievementUnlockStream';
-import { isStaleCredentialClose, wsAuthProtocols } from '@/lib/wsAuth';
-import { tryRefresh } from '@/lib/api';
+import { useLiveSocket } from './useLiveSocket';
 import type { WsClientEvent, WsServerEvent } from '@markettrader/shared';
-
-/**
- * WebSocket URL for a game. Carries no credential: the access token is offered
- * in the `Sec-WebSocket-Protocol` header — see {@link wsAuthProtocols}.
- */
-function buildWsUrl(gameId: string): string {
-  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${window.location.host}/api/games/${gameId}/live`;
-}
 
 /**
  * Quiet period before a changed symbol set is pushed. The server caps
@@ -43,13 +31,18 @@ function clearTimer(ref: TimerRef): void {
   ref.current = null;
 }
 
+/** Order-insensitive identity of a symbol set, for skipping repeat subscribes. */
+function subscribeKey(symbols: string[]): string {
+  return [...symbols].sort().join(',');
+}
+
 /**
- * Opens a per-game WebSocket connection, puts price ticks into the live store
- * and every other game event through {@link applyGameEvent}, sends a
- * `subscribe` message once a changed symbol list settles, and reconnects
- * under {@link ReconnectController}'s backoff policy. Publishes
- * its health on the `game` channel of {@link useConnectionStore}. Returns
- * nothing; tear-down happens on unmount.
+ * Keeps the per-game live socket open, puts price ticks into the live store and
+ * every other game event through {@link applyGameEvent}, and sends a
+ * `subscribe` message once a changed symbol list settles.
+ * The connection itself — reconnects, status on the `game` channel, credential
+ * refresh — is {@link useLiveSocket}'s. The live store is cleared when `gameId`
+ * changes or on unmount, never on a reconnect or a new token.
  *
  * @param myGamePlayerId - The viewer's gamePlayerId, used to filter
  *   achievement_unlocked events to only those belonging to the current player.
@@ -58,10 +51,6 @@ function clearTimer(ref: TimerRef): void {
 export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId: string | null): void {
   const token = useAuthStore((s) => s.token);
   const qc = useQueryClient();
-  // Stash qc + store setters in refs so the primary effect can depend only on
-  // [gameId, token]. The setters happen to be stable today (Zustand v5), but
-  // a stable dep list keeps the WS from ever tearing down on incidental
-  // provider remounts.
   const qcRef = useRef(qc);
   qcRef.current = qc;
 
@@ -72,166 +61,100 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
   const myUserIdRef = useRef(myUserId);
   myUserIdRef.current = myUserId;
 
-  const wsRef = useRef<WebSocket | null>(null);
   const symbolsRef = useRef<string[]>(symbols);
   symbolsRef.current = symbols;
   // Tracks the last sorted-joined symbol set actually sent on this socket.
   // Reset on socket open so the first subscribe after a reconnect always fires.
   const lastSentKeyRef = useRef<string | null>(null);
   // Pending re-send after a refused subscribe. While set, symbol changes wait
-  // for it instead of spending more of the refused window.
+  // for it instead of spending more of the refused window. Cleared on every
+  // open and close, so when it fires the socket it was armed on is still open.
   const subscribeRetryRef: TimerRef = useRef(null);
 
+  // Live data belongs to the game, not to one socket: a new token (every 15
+  // minutes) or a dropped connection replaces the socket but keeps the last
+  // numbers on screen, and the connection pill says they are not live. Only a
+  // different game, or leaving the page, clears them.
+  useEffect(() => () => useLiveStore.getState().reset(), [gameId]);
+
+  // Per-socket state goes with the socket useLiveSocket replaces on the same
+  // [game, token]; dispose does not call onClose, so it is dropped here.
   useEffect(() => {
     if (!gameId || !token) return;
-    let cancelled = false;
-    useLiveStore.getState().reset();
-    const { setStatus } = useConnectionStore.getState();
-    const reconnect = new ReconnectController();
-
-    const sendSubscribe = (ws: WebSocket, syms: string[]) => {
-      if (syms.length === 0) return;
-      const key = [...syms].sort().join(',');
-      if (lastSentKeyRef.current === key) return;
-      const msg: WsClientEvent = { event: 'subscribe', data: { symbols: syms } };
-      try {
-        ws.send(JSON.stringify(msg));
-        lastSentKeyRef.current = key;
-      } catch {
-        // socket may have just closed
-      }
-    };
-
-    const connect = () => {
-      if (cancelled) return;
-      setStatus('game', 'connecting');
-      const ws = new WebSocket(buildWsUrl(gameId), wsAuthProtocols(token));
-      wsRef.current = ws;
-      let openedAt = 0;
-
-      ws.onopen = () => {
-        openedAt = Date.now();
-        reconnect.markOpen();
-        setStatus('game', 'live');
-        lastSentKeyRef.current = null;
-        clearTimer(subscribeRetryRef);
-        sendSubscribe(ws, symbolsRef.current);
-      };
-
-      ws.onmessage = (evt) => {
-        try {
-          const parsed = JSON.parse(evt.data) as WsServerEvent;
-          if (parsed.event === 'price_update') {
-            useLiveStore.getState().applyPriceUpdate(parsed.data);
-          } else if (parsed.event === 'error') {
-            if (parsed.data.limit !== 'wsSubscribes') return;
-            // The server still holds the previous set, so what we last sent is
-            // not what it has; forget it so the retry is not skipped as a repeat.
-            lastSentKeyRef.current = null;
-            clearTimer(subscribeRetryRef);
-            subscribeRetryRef.current = setTimeout(() => {
-              subscribeRetryRef.current = null;
-              if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
-              sendSubscribe(ws, symbolsRef.current);
-            }, SUBSCRIBE_RETRY_MS);
-          } else {
-            if (parsed.event === 'order_triggered') {
-              toast({
-                title: 'Stop triggered',
-                description: `Order ${parsed.data.tradeId.slice(0, 8)} now resting as a limit at ${parsed.data.triggerPrice.toFixed(2)}.`,
-                variant: 'success',
-              });
-            } else if (parsed.event === 'achievement_unlocked') {
-              handleAchievementUnlockRef.current(parsed.data);
-            }
-            applyGameEvent(qcRef.current, { gameId, viewerUserId: myUserIdRef.current }, parsed);
-          }
-        } catch {
-          // malformed — drop
-        }
-      };
-
-      ws.onerror = () => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      };
-
-      ws.onclose = (evt?: CloseEvent) => {
-        clearTimer(subscribeRetryRef);
-        if (cancelled) return;
-        // The server closes established sockets with the policy code once the
-        // access token expires. Reconnecting re-offers the same dead token, so
-        // refresh instead and let the new token re-run this effect. One that
-        // lands immediately is an authorization refusal, which a fresh token
-        // would not fix — back off normally so it can reach `offline`. A frame
-        // this socket sent and the server refused carries its own code and
-        // takes the backoff path too.
-        if (isStaleCredentialClose(evt?.code, openedAt)) {
-          setStatus('game', 'reconnecting');
-          void tryRefresh();
-          return;
-        }
-        setStatus('game', reconnect.scheduleReconnect(connect) === null ? 'offline' : 'reconnecting');
-      };
-    };
-
-    // Only revives a socket that has spent its attempt budget — a healthy or
-    // already-pending one is left alone.
-    const resume = () => {
-      if (cancelled || !reconnect.exhausted) return;
-      reconnect.reset();
-      connect();
-    };
-    const detachResume = attachResumeListeners(resume);
-    const unsubscribeRetry = useConnectionStore.subscribe((s, prev) => {
-      if (s.retryNonce !== prev.retryNonce) resume();
-    });
-
-    connect();
-
     return () => {
-      cancelled = true;
       clearTimer(subscribeRetryRef);
-      detachResume();
-      unsubscribeRetry();
-      reconnect.cancel();
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {
-          // ignore
-        }
-        wsRef.current = null;
-      }
       lastSentKeyRef.current = null;
-      setStatus('game', 'idle');
     };
   }, [gameId, token]);
+
+  const sendSubscribe = (syms: string[]) => {
+    const socket = socketRef.current;
+    if (!socket?.isOpen || syms.length === 0) return;
+    const key = subscribeKey(syms);
+    if (lastSentKeyRef.current === key) return;
+    const msg: WsClientEvent = { event: 'subscribe', data: { symbols: syms } };
+    if (socket.send(JSON.stringify(msg))) lastSentKeyRef.current = key;
+  };
+
+  const handleMessage = (data: string) => {
+    // Only the parse is caught here: a handler's own throw is left to
+    // openLiveSocket, which reports it once and keeps the socket open.
+    let parsed: WsServerEvent;
+    try {
+      parsed = JSON.parse(data) as WsServerEvent;
+    } catch {
+      return;
+    }
+    if (parsed.event === 'price_update') {
+      useLiveStore.getState().applyPriceUpdate(parsed.data);
+      return;
+    }
+    if (parsed.event === 'error') {
+      if (parsed.data.limit !== 'wsSubscribes') return;
+      // The server still holds the previous set, so what we last sent is
+      // not what it has; forget it so the retry is not skipped as a repeat.
+      lastSentKeyRef.current = null;
+      clearTimer(subscribeRetryRef);
+      subscribeRetryRef.current = setTimeout(() => {
+        subscribeRetryRef.current = null;
+        sendSubscribe(symbolsRef.current);
+      }, SUBSCRIBE_RETRY_MS);
+      return;
+    }
+    if (parsed.event === 'order_triggered') {
+      toast({
+        title: 'Stop triggered',
+        description: `Order ${parsed.data.tradeId.slice(0, 8)} now resting as a limit at ${parsed.data.triggerPrice.toFixed(2)}.`,
+        variant: 'success',
+      });
+    } else if (parsed.event === 'achievement_unlocked') {
+      handleAchievementUnlockRef.current(parsed.data);
+    }
+    applyGameEvent(qcRef.current, { gameId, viewerUserId: myUserIdRef.current }, parsed);
+  };
+
+  const socketRef = useLiveSocket('game', gameId ? `/api/games/${gameId}/live` : null, {
+    onMessage: handleMessage,
+    onOpen: () => {
+      lastSentKeyRef.current = null;
+      clearTimer(subscribeRetryRef);
+      sendSubscribe(symbolsRef.current);
+    },
+    onClose: () => clearTimer(subscribeRetryRef),
+  });
 
   // When the parent's symbol list changes, push a fresh subscribe once the set
   // has been stable for SUBSCRIBE_DEBOUNCE_MS — but only when the sorted set
   // actually differs from what was last sent. Keyed on the sorted set rather
   // than the array, so a parent that rebuilds an equal array every render
   // cannot keep resetting the timer.
-  const symbolsKey = [...symbols].sort().join(',');
+  const symbolsKey = subscribeKey(symbols);
   useEffect(() => {
     if (symbolsKey === '') return;
     const handle = setTimeout(() => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       // A refused subscribe is waiting to retry, and it sends the latest set.
       if (subscribeRetryRef.current !== null) return;
-      if (lastSentKeyRef.current === symbolsKey) return;
-      const msg: WsClientEvent = { event: 'subscribe', data: { symbols: symbolsRef.current } };
-      try {
-        ws.send(JSON.stringify(msg));
-        lastSentKeyRef.current = symbolsKey;
-      } catch {
-        // ignore
-      }
+      sendSubscribe(symbolsRef.current);
     }, SUBSCRIBE_DEBOUNCE_MS);
     return () => clearTimeout(handle);
   }, [symbolsKey]);

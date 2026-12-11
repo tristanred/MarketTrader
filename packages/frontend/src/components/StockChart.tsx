@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 import { useStockHistory } from '@/api/stocks';
 import { useMarketStatus } from '@/api/market-status';
 import { usePortfolio, useTradeHistory } from '@/api/trades';
+import { findHolding } from '@/lib/positionView';
 import { useChartPrefsStore, type ChartType } from '@/stores/chartPrefsStore';
 import {
   CHART_DOWN_COLOR,
@@ -160,7 +161,7 @@ export function ChartCanvas({
 
   const tradeHistory = useTradeHistory(gameId ?? '');
   const portfolio = usePortfolio(gameId ?? '');
-  const avgCost = portfolio.data?.holdings.find((h) => h.symbol === symbol)?.avgCostBasis;
+  const avgCost = findHolding(portfolio.data, symbol)?.avgCostBasis;
   const overlayTrades = !!gameId && showTrades;
 
   const bars = useMemo(() => history.data?.bars ?? EMPTY_BARS, [history.data]);

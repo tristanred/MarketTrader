@@ -38,7 +38,7 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Balance and portfolio updated atomically
 
 ### 5. Monitor portfolio
-- View current holdings with unrealized P&L
+- View current holdings with unrealized P&L; a holding whose price cannot be fetched is shown at cost, with no price and no P&L (see *Pricing a holding*)
 - View trade history
 - See leaderboard ranking in real-time
 
@@ -116,6 +116,43 @@ puts them back once, from the player's executed trades, and records that it ran
 in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
+
+### Pricing a holding
+
+A position always has a carrying value, but a number is only called a price if
+it is one. `loadPlayerPortfolio` (`services/portfolio.ts`) quotes every held
+symbol and gives each `EnrichedHolding` a `priceStatus`:
+
+- **`live`** — a fresh quote.
+- **`delayed`** — `CachedProvider` served a recent cached quote because the
+  upstream is rate-limiting (`StockQuote.stale`). A real market price: it values
+  the holding and its P&L, and the UI labels it "Delayed".
+- **`unavailable`** — the quote failed with a `StockProviderError`. The holding
+  is carried at its average cost (`currentPrice = avgCostBasis`, `marketValue =
+  quantity × avgCostBasis`, P&L 0) so `totalValue` does not collapse, but that
+  figure is not a price. The UI shows "—" and "No quote" where the price would
+  be, marks the value "at cost", shows P&L as "—", and adds a note under any
+  total that carries such a holding. Nothing sizes, estimates or caps an order
+  from it. Any error other than `StockProviderError` propagates.
+
+Both portfolio reads declare `playerPortfolioSchema` (`routes/_common-schemas.ts`)
+as their response schema, so the field and its meaning are in the OpenAPI
+contract.
+
+**The position view** (`frontend/src/lib/positionView.ts`, hook
+`hooks/usePositionView.ts`) is the one place the frontend joins a holding with
+prices. Precedence: the symbol's live WebSocket tick, then the REST quote, then
+REST details, then the holding's server price — the last only when the server
+quoted it. Each source carries its own staleness, so `delayed` follows whichever
+won. The result is a `MarketPrice | null` and a `Position` that is either
+`valuedAt: 'market'` (with P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller
+cannot trade on a carrying value without a type error or an explicit null check.
+The holdings rail, the arena quote strip and portfolio total, the quote window,
+the trade dialog and the admin portfolio view all read prices through it.
+
+The leaderboard, portfolio snapshots and the final ranking value holdings from
+`stock_price_cache` instead, with their own silent cost-basis fallback (see
+*Known Gaps*).
 
 ### Watchlist symbol notes
 
@@ -287,8 +324,8 @@ override is a `system_settings` row keyed `config.override.<KEY>`, audited as
 `system.config.override` / `system.config.reset`, applied from the next read, re-applied at boot
 (which logs a warning listing them), and wins over the environment until reset. A wait already in
 progress finishes first: an active rate-limit backoff or login lockout keeps its expiry. Worker
-intervals are the exception — `startIntervalWorker` re-reads its interval at least every 10 s, so
-lowering one takes effect within that window. Override bounds are
+intervals are the exception — `startIntervalWorker`, which every `BackgroundWork` loop runs on,
+re-reads its interval at least every 10 s, so lowering one takes effect within that window. Override bounds are
 tighter than environment parsing so a mis-click cannot, say, set a 1 ms cache TTL. Restart-only
 options are read-only and say why. The panel also shows the bundle's `VITE_*` build-time values.
 
@@ -406,7 +443,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
 5. **Trades only accepted while game is `active`.** Rejected with 409 if the game is `pending` or `ended`.
-6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back.
+6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back. A holding whose quote cannot be fetched is carried at average cost and marked `priceStatus: 'unavailable'`; that figure is never shown as a price or used to size an order.
 7. **Leaderboard rank** = descending order of portfolio value.
 
 ---
@@ -421,9 +458,11 @@ After each trade, the server rebroadcasts a `leaderboard_update` event recalcula
 
 The server pings every connected socket every `WS_HEARTBEAT_INTERVAL_MS` (default 30s) and terminates any client that missed the previous round trip. This keeps an idle socket from being reaped unannounced by a reverse proxy or NAT table, and clears peers that disappeared without a close frame.
 
-Both browser hooks (`useGameSocket`, `useIndicesSocket`) reconnect through `ReconnectController` in `packages/frontend/src/lib/reconnect.ts`: exponential backoff from 1s to a 30s ceiling, jittered into the lower half of each window, and capped at 10 consecutive attempts. The attempt counter clears only once a connection has stayed open for 30s — clearing it on `open` instead pins a socket that opens and immediately drops to the base delay forever, which is what produced ~15k reconnects/day on the self-hosted instance (issue #27).
+Both browser sockets — `useGameSocket` on `/games/:id/live` and `useIndicesSocket` on `/ws/live` — run on one module, `openLiveSocket` in `packages/frontend/src/lib/liveSocket.ts` (mounted through `useLiveSocket`). It owns the authenticated connect, close classification, the refresh-or-backoff decision, resume, and connection status; the hooks keep their path, channel and frame handling. It reconnects through `ReconnectController` in `packages/frontend/src/lib/reconnect.ts`: exponential backoff from 1s to a 30s ceiling, jittered into the lower half of each window, and capped at 10 consecutive attempts. The attempt counter clears only once a connection has stayed open for 30s — clearing it on `open` instead pins a socket that opens and immediately drops to the base delay forever, which is what produced ~15k reconnects/day on the self-hosted instance (issue #27).
 
-Once the attempt budget is spent the hook stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
+Once the attempt budget is spent the socket stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
+
+A 1008 close on a socket open for at least 5s means the access token expired: the socket refreshes the token instead of reconnecting, and a new socket opens on the new one. The game's live data (prices, leaderboard, recent trades in `liveStore`) belongs to the game, not to one socket: it is kept through a reconnect or a token renewal, with the pill showing the connection state, and cleared only when the player switches game or leaves the page. A frame handler that throws is reported to PostHog error tracking once; the socket stays open and keeps handling frames.
 
 ### Price chart
 
@@ -456,6 +495,15 @@ These are candidates for future design cycles. None are committed.
 ---
 
 ## Known Gaps
+
+### The leaderboard values an unquoted holding at cost without saying so
+
+`computeLeaderboard` (`services/leaderboard.ts`), and through it the portfolio
+snapshot worker and the final ranking at game end, prices each holding from its
+`stock_price_cache` row whatever the row's age, and falls back to
+`avgCostBasis` when there is no row. Neither case is marked. The portfolio
+endpoint labels the same situation (*Pricing a holding*); the leaderboard does
+not yet.
 
 ### Open orders are capped per game-player
 

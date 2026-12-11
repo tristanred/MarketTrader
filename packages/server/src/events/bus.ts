@@ -13,11 +13,13 @@ export type DomainEventHandler<T extends DomainEventType> = (
  * originating request. Rejections are logged but never propagated.
  *
  * Not a substitute for a durable queue — events are lost on process exit.
- * That is acceptable for achievements (forward-only by design).
+ * That is acceptable for achievements (forward-only by design). A graceful
+ * shutdown loses nothing already emitted: {@link EventBus.drain} waits for it.
  */
 export class EventBus {
   private readonly handlers = new Map<DomainEventType, Set<DomainEventHandler<DomainEventType>>>();
   private logger: FastifyBaseLogger | undefined;
+  private readonly inflight = new Set<Promise<void>>();
 
   /** Attach a logger so swallowed handler errors are still observable. */
   setLogger(logger: FastifyBaseLogger): void {
@@ -57,6 +59,22 @@ export class EventBus {
         this.logger?.error({ err, eventType: event.type }, 'event handler threw');
       }
     });
-    await Promise.allSettled(runs);
+    const settled: Promise<void> = Promise.allSettled(runs).then(() => {
+      this.inflight.delete(settled);
+    });
+    this.inflight.add(settled);
+    await settled;
+  }
+
+  /**
+   * Resolves once every handler of every event emitted so far has settled,
+   * including events those handlers emit in turn. Emitters do not await
+   * {@link emit}, so this is what keeps a handler's database work from
+   * outliving shutdown.
+   */
+  async drain(): Promise<void> {
+    while (this.inflight.size > 0) {
+      await Promise.all(this.inflight);
+    }
   }
 }

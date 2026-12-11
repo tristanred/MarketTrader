@@ -1,14 +1,41 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { HoldingsPanel, type HoldingRow } from '@/components/game/arena/HoldingsPanel';
+import { useLiveStore } from '@/stores/liveStore';
 
 const ROWS: HoldingRow[] = [
-  { symbol: 'AAPL', name: 'Apple Inc.', quantity: 120, reservedQuantity: 0, avgCost: 175, marketValue: 22730.4, pnlPct: 8.24 },
-  { symbol: 'NVDA', name: 'Nvidia', quantity: 40, reservedQuantity: 0, avgCost: 950, marketValue: 47132, pnlPct: 24.03 },
+  {
+    symbol: 'AAPL',
+    name: 'Apple Inc.',
+    quantity: 120,
+    reservedQuantity: 0,
+    avgCostBasis: 175,
+    currentPrice: 189.42,
+    marketValue: 22730.4,
+    unrealizedPnL: 1730.4,
+    unrealizedPnLPercent: 8.24,
+    priceStatus: 'live',
+  },
+  {
+    symbol: 'NVDA',
+    name: 'Nvidia',
+    quantity: 40,
+    reservedQuantity: 0,
+    avgCostBasis: 950,
+    currentPrice: 1178.3,
+    marketValue: 47132,
+    unrealizedPnL: 9132,
+    unrealizedPnLPercent: 24.03,
+    priceStatus: 'live',
+  },
 ];
 
 describe('HoldingsPanel', () => {
+  beforeEach(() => {
+    useLiveStore.setState({ pricesBySymbol: {} });
+  });
+
   it('renders one row per holding with all columns', () => {
     render(<HoldingsPanel rows={ROWS} />);
     expect(screen.getByText('AAPL')).toBeInTheDocument();
@@ -44,7 +71,73 @@ describe('HoldingsPanel', () => {
   });
 
   it('uses loss color for negative P&L', () => {
-    render(<HoldingsPanel rows={[{ ...ROWS[0]!, pnlPct: -3.5 }]} />);
+    // $175 cost basis priced at $168.875 is −3.5%.
+    render(<HoldingsPanel rows={[{ ...ROWS[0]!, currentPrice: 168.875 }]} />);
     expect(screen.getByText('−3.50%').className).toMatch(/text-loss/);
+  });
+
+  // Wiring into the position view, whose own suite carries the valuation rules.
+  // AAPL: 120 shares at $175, server value $22,730.40 (+8.24%).
+  describe('live ticks', () => {
+    function aaplRow() {
+      return screen.getByRole('button', { name: /^AAPL,/ });
+    }
+
+    it('re-values the row at the live tick', () => {
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z' },
+        },
+      });
+      render(<HoldingsPanel rows={ROWS} onSelect={vi.fn()} />);
+      expect(aaplRow()).toHaveTextContent('$24,000.00');
+      expect(aaplRow()).toHaveTextContent('+$3,000');
+      expect(aaplRow()).toHaveTextContent('+14.29%');
+    });
+  });
+
+  describe('price status', () => {
+    function aaplRow() {
+      return screen.getByRole('button', { name: /^AAPL,/ });
+    }
+    // The server had no quote: AAPL is carried at its $175 cost, 120 × 175.
+    const unpriced: HoldingRow = {
+      ...ROWS[0]!,
+      currentPrice: 175,
+      marketValue: 21_000,
+      unrealizedPnL: 0,
+      unrealizedPnLPercent: 0,
+      priceStatus: 'unavailable',
+    };
+
+    it('shows a holding with no quote at cost, with no P&L', () => {
+      render(<HoldingsPanel rows={[unpriced, ROWS[1]!]} onSelect={vi.fn()} />);
+      expect(aaplRow()).toHaveTextContent('at cost$21,000.00');
+      expect(aaplRow()).not.toHaveTextContent('+$0');
+      expect(aaplRow()).not.toHaveTextContent('0.00%');
+      expect(aaplRow()).toHaveTextContent(/175\.00——$/);
+      expect(aaplRow()).toHaveAccessibleName(/no quote, valued at cost/);
+      expect(screen.getByRole('button', { name: /^NVDA,/ })).not.toHaveTextContent('at cost');
+    });
+
+    it('values it at market again once a tick prices it', () => {
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z' },
+        },
+      });
+      render(<HoldingsPanel rows={[unpriced]} onSelect={vi.fn()} />);
+      expect(aaplRow()).not.toHaveTextContent('at cost');
+      expect(aaplRow()).toHaveTextContent('$24,000.00');
+      expect(aaplRow()).toHaveTextContent('+14.29%');
+    });
+
+    it('labels a delayed price', () => {
+      render(<HoldingsPanel rows={[{ ...ROWS[0]!, priceStatus: 'delayed' }, ROWS[1]!]} onSelect={vi.fn()} />);
+      expect(screen.getByText('Delayed').className).toMatch(/text-loss/);
+      expect(aaplRow()).toHaveTextContent('Delayed$22,730.40');
+      expect(aaplRow()).toHaveTextContent('+8.24%');
+      expect(aaplRow()).toHaveAccessibleName(/delayed price/);
+    });
   });
 });

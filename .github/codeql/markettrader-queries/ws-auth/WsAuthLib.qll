@@ -52,6 +52,31 @@ module WsAuth {
   }
 
   /**
+   * A function that owns an upgraded socket's lifecycle listeners: a WebSocket
+   * route handler (the socket is its first parameter), or a server function
+   * with a parameter typed `WebSocket` from `ws` — the session module a handler
+   * hands its socket to. Without the second arm, moving the listeners out of
+   * the handler would take them out of every query that checks them.
+   */
+  class SocketReceiver extends Function {
+    DataFlow::ParameterNode socket;
+
+    SocketReceiver() {
+      exists(WsRoute r | this = r.getHandler().getFunction() and socket = r.getSocketParam())
+      or
+      MarketTrader::isServerSrc(this.getFile()) and
+      exists(Parameter p |
+        p = this.getAParameter() and
+        p.getTypeAnnotation().hasUnderlyingType("ws", ["WebSocket", "default"]) and
+        socket = DataFlow::parameterNode(p)
+      )
+    }
+
+    /** The parameter that receives the socket. */
+    DataFlow::ParameterNode getSocketParam() { result = socket }
+  }
+
+  /**
    * A guard expression used as a lifecycle hook value: either the value itself
    * or, for an array literal, one of its elements.
    */

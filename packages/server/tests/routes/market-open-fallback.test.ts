@@ -15,9 +15,8 @@ import { EventBus } from '../../src/events/bus.js';
 
 /**
  * When the market status cannot be read, the trade route and the pending-orders
- * worker fall back in opposite directions: the route treats the market as open
- * (and fills at once), the worker as closed (and fills nothing). Both pinned;
- * which one is intended is an owner decision.
+ * worker agree that the market is closed: the route queues the order, the
+ * worker fills nothing, and it settles at the next confirmed open.
  */
 describe('market status unavailable', () => {
   let app: FastifyInstance;
@@ -53,17 +52,32 @@ describe('market status unavailable', () => {
     await app.close();
   });
 
-  it('the trade route treats the market as open and fills a market order at once (pinned)', async () => {
+  it('the trade route treats the market as closed and queues a market order', async () => {
     const res = await app.inject({
       method: 'POST',
       url: `/games/${gameId}/trades`,
       headers: { Authorization: `Bearer ${token}` },
       payload: { symbol: 'MOFA', direction: 'buy', quantity: 1 },
     });
-    expect(res.statusCode, res.body).toBe(201);
+    expect(res.statusCode, res.body).toBe(202);
+    const { pending } = res.json<{ pending: { id: string; reservedPrice: number } }>();
+    expect(pending.reservedPrice).toBe(100);
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
+    expect(row?.status).toBe('pending');
+
+    // It settles once the market is confirmed open.
+    await runPendingOrdersTick({
+      db,
+      provider,
+      marketStatusProvider: new MockMarketStatusProvider(),
+      lifecycle: new GameLifecycle({ db, bus: new EventBus(), config }),
+      config,
+    });
+    const [settled] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
+    expect(settled?.status).toBe('executed');
   });
 
-  it('the worker treats the market as closed and fills nothing (pinned)', async () => {
+  it('the worker treats the market as closed and fills nothing', async () => {
     const [player] = await db
       .select({ id: schema.gamePlayers.id })
       .from(schema.gamePlayers)
@@ -89,5 +103,47 @@ describe('market status unavailable', () => {
 
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, orderId));
     expect(row?.status).toBe('working');
+  });
+});
+
+// The same reading in the mode that refuses out-of-hours orders: during a
+// market-status outage it refuses them too.
+describe('market status unavailable, pending orders disabled', () => {
+  let app: FastifyInstance;
+  const provider = new MockStockProvider();
+  const marketStatus = new MockMarketStatusProvider();
+  const config = RuntimeConfig.fromEnvironment({ MARKET_HOURS_MODE: 'disabled' });
+
+  beforeAll(async () => {
+    provider.setQuote('MOFB', { price: 100 });
+    ({ app } = await createTestAppWithDb(provider, marketStatus, { runtimeConfig: config }));
+    marketStatus.setError('PROVIDER_ERROR');
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('refuses a market order as MARKET_CLOSED', async () => {
+    const { token } = await registerUser(app, `mod-${Math.random().toString(36).slice(2, 8)}`);
+    const game = await app.inject({
+      method: 'POST',
+      url: '/games',
+      headers: { Authorization: `Bearer ${token}` },
+      payload: {
+        name: 'mod',
+        startDate: '2020-01-01T00:00:00.000Z',
+        endDate: '2099-01-01T00:00:00.000Z',
+        startingBalance: 10000,
+      },
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: `/games/${game.json<{ id: string }>().id}/trades`,
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { symbol: 'MOFB', direction: 'buy', quantity: 1 },
+    });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ code: 'MARKET_CLOSED' });
   });
 });

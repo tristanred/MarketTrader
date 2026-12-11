@@ -320,14 +320,13 @@ export function tradingRoutes(
             const ms = await marketStatusProvider.getStatus();
             marketState = ms.state;
           } catch {
-            // If we can't determine market state, fall through to instant
-            // semantics — better to accept the trade than to silently break
-            // when the upstream is flaky. Operators who care can set the
-            // static provider for a guaranteed answer.
+            // Unknown means closed, as it does for the pending-orders worker:
+            // an order placed during a market-status outage is queued and
+            // settles at the next confirmed open, never filled on a guess.
           }
 
           if (
-            marketState !== null &&
+            marketState === null ||
             !isTradingOpen(marketState, config.get('MARKET_HOURS_INCLUDE_EXTENDED'))
           ) {
             if (marketHoursMode === 'disabled') {

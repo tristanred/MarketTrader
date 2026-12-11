@@ -21,12 +21,7 @@ import type { RequestAccount } from '../../limits/account.js';
 import { LIMIT_CATALOGUE } from '../../limits/catalogue.js';
 import { secondsUntilWindowFrees } from '../../limits/enforce.js';
 import { LimitExceededError } from '../../limits/errors.js';
-import {
-  countStockAnalysesSince,
-  oldestStockAnalysisSince,
-  toSqlTimestamp,
-  windowStart,
-} from '../../limits/quota-counts.js';
+import { countOf, oldestCounted, toSqlTimestamp } from '../../limits/quota-counts.js';
 import type { StockProvider } from '../../providers/interface.js';
 import { LlmError, type LlmClient, type LlmCompletion } from '../../providers/llm/interface.js';
 import { meters, tracer } from '../../observability/telemetry.js';
@@ -187,10 +182,9 @@ export class StockAnalysisService {
   /** The caller's allowance of fresh analyses in the rolling quota window. */
   async usage(caller: AnalysisCaller, now: number = Date.now()): Promise<AnalysisUsage> {
     const resolved = await this.deps.limits.resolver.resolve(caller, 'stockAnalyses');
-    const since = windowStart('stockAnalyses', now);
     const userId = caller.account.id;
-    const used = await countStockAnalysesSince(this.deps.db, userId, since);
-    const oldest = used > 0 ? await oldestStockAnalysisSince(this.deps.db, userId, since) : null;
+    const used = await countOf('stockAnalyses', this.deps.db, { userId }, now);
+    const oldest = used > 0 ? await oldestCounted('stockAnalyses', this.deps.db, { userId }, now) : null;
     return {
       limit: resolved.max,
       used,
@@ -254,11 +248,10 @@ export class StockAnalysisService {
     const { db, limits } = this.deps;
     const userId = caller.account.id;
     const now = Date.now();
-    const since = windowStart('stockAnalyses', now);
-    await limits.enforcer.enforceFor(caller, 'stockAnalyses', () => countStockAnalysesSince(db, userId, since), {
+    await limits.enforcer.enforceFor(caller, 'stockAnalyses', () => countOf('stockAnalyses', db, { userId }, now), {
       retryAfter: async () =>
         secondsUntilWindowFrees(
-          await oldestStockAnalysisSince(db, userId, since),
+          await oldestCounted('stockAnalyses', db, { userId }, now),
           LIMIT_CATALOGUE.stockAnalyses.windowMs,
           now,
         ),

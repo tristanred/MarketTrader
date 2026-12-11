@@ -1,11 +1,7 @@
 import type { Limits } from '../limits/index.js';
 import { withPrivilegedIp } from '../limits/rate.js';
 import { LIMIT_CATALOGUE } from '../limits/catalogue.js';
-import {
-  countRegistrationsSince,
-  oldestRegistrationSince,
-  windowStart,
-} from '../limits/quota-counts.js';
+import { countOf, oldestCounted } from '../limits/quota-counts.js';
 import { secondsUntilWindowFrees } from '../limits/enforce.js';
 import { KeyedLock } from '../limits/keyed-lock.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
@@ -115,16 +111,15 @@ export function authRoutes(db: Db, loginThrottle: FailedLoginTracker, limits: Li
       // in flight would otherwise count the same rows and all be admitted.
       const user = await registrationLock.run(ip, async () => {
         const now = Date.now();
-        const since = windowStart('registrationsPerIp', now);
         await limits.enforcer.enforceFor(
           { ip },
           'registrationsPerIp',
-          () => countRegistrationsSince(db, ip, since),
+          () => countOf('registrationsPerIp', db, { ip }, now),
           {
             retryAfter: async () =>
               secondsUntilWindowFrees(
-                await oldestRegistrationSince(db, ip, since),
-                LIMIT_CATALOGUE.registrationsPerIp.windowMs!,
+                await oldestCounted('registrationsPerIp', db, { ip }, now),
+                LIMIT_CATALOGUE.registrationsPerIp.windowMs,
                 now,
               ),
           },

@@ -1,12 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, asc, count, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { Watchlist } from '@markettrader/shared';
 import type { Limits } from '../limits/index.js';
 import { withPrivilegedIp } from '../limits/rate.js';
+import { countOf } from '../limits/quota-counts.js';
 
 const nameSchema = z
   .string()
@@ -181,13 +182,7 @@ export function watchlistRoutes(db: Db, limits: Limits) {
 
       // Checked only on the branch that inserts, so a user at the cap can still
       // fetch an existing list by name above.
-      await limits.enforcer.enforce(request, 'watchlists', async () => {
-        const [owned] = await db
-          .select({ total: count() })
-          .from(watchlists)
-          .where(eq(watchlists.userId, userId));
-        return Number(owned?.total ?? 0);
-      });
+      await limits.enforcer.enforce(request, 'watchlists', () => countOf('watchlists', db, { userId }));
 
       const [row] = await db.insert(watchlists).values({ userId, name }).returning();
       if (!row) return reply.status(500).send({ error: 'Failed to create watchlist' });
@@ -279,7 +274,9 @@ export function watchlistRoutes(db: Db, limits: Limits) {
         if (!existing) return reply.status(404).send({ error: 'Watchlist not found' });
 
         if (!existing.symbols.includes(symbol)) {
-          await limits.enforcer.enforce(request, 'watchlistItems', async () => existing.symbols.length);
+          await limits.enforcer.enforce(request, 'watchlistItems', () =>
+            countOf('watchlistItems', db, { watchlistId }),
+          );
           try {
             await db.insert(watchlistItems).values({ watchlistId, symbol });
           } catch {

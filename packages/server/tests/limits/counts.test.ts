@@ -223,8 +223,7 @@ describe('limit counts: the admin figure is the enforced count', () => {
   // Open rows in an ended game are left untouched (settlement and the trigger
   // worker both skip ended games), and no order can be placed there, so they are
   // in no scope enforcement can ever refuse in.
-  // TODO(limit-counts): the admin figure takes the max over every game, ended ones included.
-  it.fails('openOrders: open rows left in an ended game count in neither', async () => {
+  it('openOrders: open rows left in an ended game count in neither', async () => {
     const u = await registerUser(app, fresh('ended-orders'));
     const done = await gameId(createGame(u));
     for (let i = 0; i < 3; i += 1) expect((await restingBuy(u, done)).statusCode).toBe(202);

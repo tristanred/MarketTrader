@@ -56,6 +56,7 @@ import type { LlmClient } from './providers/llm/interface.js';
 import { attachErrorCapture } from './observability/error-capture.js';
 import { registerOtel } from './plugins/otel.js';
 import { EventBus } from './events/bus.js';
+import { OrderAnnouncer } from './services/order-announcer.js';
 import { AchievementEngine } from './achievements/engine.js';
 import { registerAnalytics } from './observability/analytics.js';
 import { getPostHog, type AnalyticsClient } from './observability/posthog.js';
@@ -191,6 +192,15 @@ export async function buildApp(
     achievementEngine.stop();
   });
 
+  const announcer = new OrderAnnouncer({
+    db,
+    provider,
+    registry,
+    bus,
+    logger: app.log,
+    ...(leaderboardThrottleMs !== undefined && { leaderboardThrottleMs }),
+  });
+
   const stopAnalytics = registerAnalytics(bus, db, analytics);
   app.addHook('onClose', async () => {
     stopAnalytics();
@@ -233,7 +243,7 @@ export async function buildApp(
   });
   await app.register(stockAnalysisRoutes(stockAnalysis, runtimeConfig));
   await app.register(
-    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, registry, leaderboardThrottleMs, bus),
+    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, announcer, bus),
   );
   await app.register(marketStatusRoutes(marketStatusProvider, runtimeConfig));
   await app.register(watchlistRoutes(db, limits));
@@ -326,6 +336,11 @@ export async function buildApp(
       clearInterval(tickHandle);
     });
   }
+
+  // A route's leaderboard refresh outlives its response; finish it before the database closes.
+  app.addHook('onClose', async () => {
+    await announcer.close();
+  });
 
   attachErrorCapture(app, analytics);
 

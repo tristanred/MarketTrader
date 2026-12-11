@@ -4,7 +4,8 @@ import { eq } from 'drizzle-orm';
 import { metrics as metricsApi } from '@opentelemetry/api';
 import { metrics as metricsSdk } from '@opentelemetry/sdk-node';
 import type { WsServerEvent } from '@markettrader/shared';
-import { createTestAppWithDb, registerAdmin } from '../helpers/app.js';
+import { createTestAppWithDb, createTestDb, registerAdmin } from '../helpers/app.js';
+import { buildApp } from '../../src/app.js';
 import { registerUser } from '../helpers/users.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
@@ -340,5 +341,50 @@ describe('order outcomes — what each transition announces', () => {
       expect(socketNames(gameId)).toEqual(['order_triggered', 'leaderboard_update']);
       expect(settledOutcomes()).toContain('triggered');
     });
+  });
+});
+
+describe('leaderboard throttle — a burst of fills', () => {
+  it('refreshes once more at the end of the window, so the last fill reaches the board', async () => {
+    const broadcast = vi.spyOn(GameClientRegistry.prototype, 'broadcast');
+    const provider = new MockStockProvider();
+    provider.setQuote('AAPL', { price: 150 });
+    const app = await buildApp({
+      db: await createTestDb(),
+      provider,
+      marketStatusProvider: new MockMarketStatusProvider(),
+      logger: false,
+      disablePoller: true,
+      disableRateLimit: true,
+      limits: { disabled: true },
+      leaderboardThrottleMs: 300,
+      llmClient: null,
+      analytics: null,
+    });
+    try {
+      const player = await registerUser(app, `oo-burst-${Math.random().toString(36).slice(2, 10)}`);
+      const game = await app.inject({
+        method: 'POST',
+        url: '/games',
+        headers: player.headers,
+        payload: { name: 'burst', startDate: '2020-01-01T00:00:00.000Z', endDate: '2099-01-01T00:00:00.000Z', startingBalance: 10000 },
+      });
+      const gameId = game.json<{ id: string }>().id;
+      const boards = () =>
+        broadcast.mock.calls.flatMap(([g, e]) => (g === gameId && e.event === 'leaderboard_update' ? [e.data] : []));
+      for (let i = 0; i < 2; i++) {
+        const res = await app.inject({
+          method: 'POST', url: `/games/${gameId}/trades`, headers: player.headers,
+          payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
+        });
+        expect(res.statusCode).toBe(201);
+      }
+      await vi.waitFor(() => expect(boards()).toHaveLength(2), { timeout: 2_000 });
+      // The board after the second buy, not a repeat of the first.
+      expect(boards().at(-1)![0]).toMatchObject({ cashBalance: 10_000 - 2 * 150 });
+    } finally {
+      await app.close();
+      broadcast.mockRestore();
+    }
   });
 });

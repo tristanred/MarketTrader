@@ -60,14 +60,19 @@ describe('price fields', () => {
     const exits = { takeProfitPrice: '150', stopLossPrice: '50' };
     const zero = evaluate({ orderType: 'bracket', limitPrice: '0', ...exits });
     expect(zero.ready).toBe(false);
-    expect(zero.fields.limitPrice.invalid).toBe(true);
+    expect(zero.fields.limitPrice.error).toBe('Must be greater than 0');
     expect(evaluate({ orderType: 'bracket', limitPrice: '', ...exits }).ready).toBe(true);
   });
 
-  it('flags a non-positive required limit, but not an empty one', () => {
-    expect(evaluate({ orderType: 'limit', limitPrice: '0' }).fields.limitPrice.invalid).toBe(true);
-    expect(evaluate({ orderType: 'limit', limitPrice: '' }).fields.limitPrice.invalid).toBe(false);
-    expect(evaluate({ orderType: 'stop', stopPrice: '-1' }).fields.stopPrice.invalid).toBe(true);
+  it('flags a non-positive price, but not an empty one', () => {
+    expect(evaluate({ orderType: 'limit', limitPrice: '0' }).fields.limitPrice.error).toBe('Must be greater than 0');
+    expect(evaluate({ orderType: 'limit', limitPrice: '' }).fields.limitPrice.error).toBeNull();
+    expect(evaluate({ orderType: 'stop', stopPrice: '-1' }).fields.stopPrice.error).toBe('Must be greater than 0');
+    const exits = evaluate({ orderType: 'bracket', takeProfitPrice: '0', stopLossPrice: '-2' }).fields;
+    expect([exits.takeProfitPrice.error, exits.stopLossPrice.error]).toEqual([
+      'Must be greater than 0',
+      'Must be greater than 0',
+    ]);
   });
 
   it('shows the fields each order type uses', () => {
@@ -84,14 +89,18 @@ describe('price fields', () => {
     expect(shown('bracket')).toEqual(['limitPrice', 'takeProfitPrice', 'stopLossPrice']);
   });
 
+  // validateWorkingOrderShape compares the exits with each other only, never
+  // with the entry, so the ticket refuses nothing more.
   it.each([
-    ['buy', '90', '100', 'Take profit must be greater than stop loss for a long bracket.'],
+    ['buy', '90', '100', 'Must be above the stop loss on a buy bracket'],
+    ['buy', '100', '100', 'Must be above the stop loss on a buy bracket'],
     ['buy', '110', '90', null],
-    ['sell', '110', '90', 'Take profit must be less than stop loss for a short bracket.'],
+    ['sell', '110', '90', 'Must be below the stop loss on a sell bracket'],
     ['sell', '90', '110', null],
   ] as const)('a %s bracket with take profit %s and stop loss %s: %s', (direction, tp, sl, error) => {
     const ticket = evaluate({ orderType: 'bracket', direction, takeProfitPrice: tp, stopLossPrice: sl });
-    expect(ticket.bracketError).toBe(error);
+    expect(ticket.fields.takeProfitPrice.error).toBe(error);
+    expect(ticket.fields.stopLossPrice.error).toBeNull();
     expect(ticket.ready).toBe(error === null);
   });
 });

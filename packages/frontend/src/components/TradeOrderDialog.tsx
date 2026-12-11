@@ -541,7 +541,7 @@ export function TradeOrderDialog({
                         {...(displayPrice !== undefined && fields.limitPrice.price !== null && {
                           deltaVsLast: { last: displayPrice, value: fields.limitPrice.price },
                         })}
-                        invalid={fields.limitPrice.invalid}
+                        error={fields.limitPrice.error}
                       />
                     )}
                     {fields.stopPrice.shown && (
@@ -553,7 +553,7 @@ export function TradeOrderDialog({
                         {...(displayPrice !== undefined && fields.stopPrice.price !== null && {
                           deltaVsLast: { last: displayPrice, value: fields.stopPrice.price },
                         })}
-                        invalid={fields.stopPrice.invalid}
+                        error={fields.stopPrice.error}
                       />
                     )}
                   </div>
@@ -566,16 +566,15 @@ export function TradeOrderDialog({
                       label="Take profit"
                       value={takeProfitPrice}
                       onChange={setTakeProfitPrice}
+                      error={fields.takeProfitPrice.error}
                     />
                     <PriceField
                       id="sl-price"
                       label="Stop loss"
                       value={stopLossPrice}
                       onChange={setStopLossPrice}
+                      error={fields.stopLossPrice.error}
                     />
-                    {ticket.bracketError !== null && (
-                      <p className="col-span-2 text-xs text-loss">{ticket.bracketError}</p>
-                    )}
                   </div>
                 )}
 
@@ -798,14 +797,15 @@ const PriceField = memo(function PriceField({
   value,
   onChange,
   deltaVsLast,
-  invalid,
+  error,
 }: {
   id: string;
   label: string;
   value: string;
   onChange: (v: string) => void;
   deltaVsLast?: { last: number; value: number };
-  invalid?: boolean;
+  /** The rule the typed value breaks, from the ticket; shown in place of the delta. */
+  error: string | null;
 }) {
   return (
     <div className="rounded-md border border-hairline-strong bg-panel px-3 py-2.5">
@@ -823,8 +823,8 @@ const PriceField = memo(function PriceField({
         onChange={(e) => onChange(e.target.value)}
         className="mt-1 h-auto border-0 bg-transparent p-0 font-mono !text-lg font-bold focus-visible:ring-0"
       />
-      {invalid && <p className="mt-1 text-[10px] text-loss">Must be greater than 0</p>}
-      {!invalid && deltaVsLast && (
+      {error !== null && <p className="mt-1 text-[10px] text-loss">{error}</p>}
+      {error === null && deltaVsLast && (
         <DeltaVsLast last={deltaVsLast.last} value={deltaVsLast.value} />
       )}
     </div>

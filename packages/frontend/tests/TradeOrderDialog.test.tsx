@@ -231,13 +231,24 @@ describe('TradeOrderDialog', () => {
     fireEvent.change(tp, { target: { value: '90' } });
     fireEvent.change(sl, { target: { value: '100' } });
     expect(submitBtn()).toBeDisabled();
-    expect(
-      screen.getByText(/take profit must be greater than stop loss/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText('Must be above the stop loss on a buy bracket').closest('div')).toHaveTextContent(
+      /^Take profit/,
+    );
 
     fireEvent.change(tp, { target: { value: '110' } });
     fireEvent.change(sl, { target: { value: '90' } });
     expect(submitBtn()).toBeEnabled();
+  });
+
+  it('BRACKET: says so under a take profit or stop loss that is not positive', async () => {
+    const user = userEvent.setup();
+    render(wrap(<TradeOrderDialog {...baseProps} />));
+    await selectPriceType(user, 'BRACKET');
+
+    fireEvent.change(screen.getByLabelText(/stop loss/i), { target: { value: '0' } });
+
+    expect(submitBtn()).toBeDisabled();
+    expect(screen.getByText(/must be greater than 0/i).closest('div')).toHaveTextContent(/^Stop loss/);
   });
 
   it('BRACKET: an entry limit that is typed must be positive', async () => {

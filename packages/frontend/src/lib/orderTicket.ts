@@ -60,13 +60,16 @@ export interface OrderTicketGameRules {
   allowBracketOrders: boolean;
 }
 
-/** A price input's state: whether it is on the ticket, its parsed value, and whether to flag it. */
+/** A price input's state: whether it is on the ticket, its parsed value, and what to say under it. */
 export interface PriceFieldState {
   shown: boolean;
   /** The typed value when it is a positive number, otherwise `null`. */
   price: number | null;
-  /** True when the field holds text that the server would refuse. An empty field is not flagged. */
-  invalid: boolean;
+  /**
+   * The rule the typed value breaks, as the field shows it; `null` when it
+   * breaks none. An empty field is not flagged, though a required one blocks `ready`.
+   */
+  error: string | null;
 }
 
 /** The price an estimate is made at: the quote, or a price the player set on the order. */
@@ -98,8 +101,6 @@ export interface OrderTicket {
     takeProfitPrice: PriceFieldState;
     stopLossPrice: PriceFieldState;
   };
-  /** Why the bracket's exits cannot stand, in the player's words; `null` when they can. */
-  bracketError: string | null;
   /** True when quantity and every price field pass, so the request may be sent. */
   ready: boolean;
 }
@@ -119,9 +120,11 @@ function positive(text: string): number | null {
   return n > 0 ? n : null;
 }
 
+const NOT_POSITIVE = 'Must be greater than 0';
+
 function field(shown: boolean, text: string): PriceFieldState {
   const price = positive(text);
-  return { shown, price, invalid: shown && text.length > 0 && price === null };
+  return { shown, price, error: shown && text.length > 0 && price === null ? NOT_POSITIVE : null };
 }
 
 /**
@@ -138,22 +141,27 @@ export function evaluateOrderTicket(
   const limitRequired = orderType === 'limit' || orderType === 'stop_limit';
   const stopShown = orderType === 'stop' || orderType === 'stop_limit';
 
+  const stopLossPrice = field(isBracket, draft.stopLossPrice);
+  const takeProfit = field(isBracket, draft.takeProfitPrice);
+  const tp = takeProfit.price;
+  const sl = stopLossPrice.price;
+  // validateWorkingOrderShape: the exits are compared with each other, never
+  // with the entry, so this is the only ordering rule the ticket enforces.
+  const exitsCross = tp !== null && sl !== null && (direction === 'buy' ? tp <= sl : tp >= sl);
   const fields = {
     limitPrice: field(limitRequired || isBracket, draft.limitPrice),
     stopPrice: field(stopShown, draft.stopPrice),
-    takeProfitPrice: field(isBracket, draft.takeProfitPrice),
-    stopLossPrice: field(isBracket, draft.stopLossPrice),
+    takeProfitPrice: exitsCross
+      ? {
+          ...takeProfit,
+          error:
+            direction === 'buy'
+              ? 'Must be above the stop loss on a buy bracket'
+              : 'Must be below the stop loss on a sell bracket',
+        }
+      : takeProfit,
+    stopLossPrice,
   };
-
-  const tp = fields.takeProfitPrice.price;
-  const sl = fields.stopLossPrice.price;
-  const exitsCross = tp !== null && sl !== null && (direction === 'buy' ? tp <= sl : tp >= sl);
-  const bracketError =
-    isBracket && exitsCross
-      ? direction === 'buy'
-        ? 'Take profit must be greater than stop loss for a long bracket.'
-        : 'Take profit must be less than stop loss for a short bracket.'
-      : null;
 
   const pricesValid = (() => {
     switch (orderType) {
@@ -167,7 +175,7 @@ export function evaluateOrderTicket(
         return fields.limitPrice.price !== null && fields.stopPrice.price !== null;
       case 'bracket':
         // The entry limit is optional, but one that is typed must be valid.
-        return tp !== null && sl !== null && !exitsCross && !fields.limitPrice.invalid;
+        return tp !== null && sl !== null && !exitsCross && fields.limitPrice.error === null;
     }
   })();
 
@@ -199,7 +207,6 @@ export function evaluateOrderTicket(
     notional,
     total,
     fields,
-    bracketError,
     ready: maxQuantity >= 1 && pricesValid,
   };
 }

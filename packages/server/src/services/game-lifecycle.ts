@@ -12,6 +12,7 @@ import { recordSnapshot } from './portfolio-snapshot.js';
 import { generateInviteCode } from './invite-code.js';
 import { recordAdminAction } from './admin-audit.js';
 import { deleteHoldingsAlongWithOrders } from './holdings.js';
+import { toIsoUtc } from '../limits/account.js';
 
 type GameRow = typeof schema.games.$inferSelect;
 type GamePlayerRow = typeof schema.gamePlayers.$inferSelect;
@@ -80,12 +81,23 @@ export type ResetResult =
  * stored as `'ended'` it stays ended regardless of dates. Code outside the
  * server process (which has no bus subscribers) uses this rather than
  * {@link GameLifecycle.recomputeStatus}, leaving the transition to the server.
+ * Throws when a date cannot be read.
  */
 export function statusAt(game: GameRecord, now: string): GameStatus {
   if (game.status === 'ended') return 'ended';
-  if (now >= game.endDate) return 'ended';
-  if (now >= game.startDate) return 'active';
+  const at = instantOf(now, 'now', game.id);
+  if (at >= instantOf(game.endDate, 'endDate', game.id)) return 'ended';
+  if (at >= instantOf(game.startDate, 'startDate', game.id)) return 'active';
   return 'pending';
+}
+
+// Compared as instants, never as text: postgres-js returns a `timestamp` as
+// `YYYY-MM-DD HH:MM:SS` with no zone, which sorts before any ISO string of the
+// same day, so a text comparison ends a game at midnight UTC of its end date.
+function instantOf(value: string, field: string, gameId: string): number {
+  const ms = Date.parse(toIsoUtc(value));
+  if (Number.isNaN(ms)) throw new Error(`game ${gameId}: unreadable ${field} ${JSON.stringify(value)}`);
+  return ms;
 }
 
 // pending → active → ended is the longest forward chain, so an observer can
@@ -386,6 +398,10 @@ export class GameLifecycle {
    */
   async sweepStatuses(now = new Date().toISOString()): Promise<number> {
     const { games } = schema;
+    // Safe in SQL on both dialects, unlike a text comparison in JS: Postgres
+    // casts the untyped parameter to the column's `timestamp` (dropping the
+    // `Z`, as it did when the date was written), and on SQLite both sides are
+    // ISO text written by `toISOString` or a Zod `datetime()`.
     const due = await this.db
       .select({ id: games.id, startDate: games.startDate, endDate: games.endDate, status: games.status })
       .from(games)

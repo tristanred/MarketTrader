@@ -6,7 +6,7 @@ import { schema } from '../../src/db/index.js';
 import type { Db } from '../../src/db/index.js';
 import { EventBus } from '../../src/events/bus.js';
 import type { DomainEvent } from '../../src/events/types.js';
-import { GameLifecycle } from '../../src/services/game-lifecycle.js';
+import { GameLifecycle, statusAt } from '../../src/services/game-lifecycle.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 
 const NOW = '2026-06-01T00:00:00.000Z';
@@ -205,5 +205,44 @@ describe('GameLifecycle status transitions', () => {
     const map = await lifecycle.recomputeStatuses([g1, g2], NOW);
     expect(map.get(g1.id)).toBe('active');
     expect(map.get(g2.id)).toBe('pending');
+  });
+});
+
+// Postgres stores the game dates as `timestamp` (no zone) and postgres-js hands
+// them back as raw text, so statusAt sees whatever form the driver produced.
+describe('statusAt compares instants, whatever textual form a driver returns', () => {
+  const game = (startDate: string, endDate: string) => ({ id: 'g', startDate, endDate, status: 'pending' as const });
+  // Noon UTC on the end date: still running until 18:00.
+  const noon = '2026-06-01T12:00:00.000Z';
+
+  it.each([
+    ['ISO with milliseconds', '2026-05-01T00:00:00.000Z', '2026-06-01T18:00:00.000Z'],
+    ['ISO without milliseconds', '2026-05-01T00:00:00Z', '2026-06-01T18:00:00Z'],
+    ['postgres timestamp, no zone', '2026-05-01 00:00:00', '2026-06-01 18:00:00'],
+    ['postgres timestamp with fractional seconds', '2026-05-01 00:00:00.123456', '2026-06-01 18:00:00.5'],
+    ['postgres timestamptz', '2026-05-01 00:00:00+00', '2026-06-01 18:00:00+00'],
+  ])('%s: active before the end instant on the end date', (_form, start, end) => {
+    expect(statusAt(game(start, end), noon)).toBe('active');
+  });
+
+  it.each([
+    ['ISO', '2026-06-01T12:00:00.000Z'],
+    ['postgres timestamp, no zone', '2026-06-01 12:00:00'],
+    ['postgres timestamptz', '2026-06-01 12:00:00+00'],
+  ])('%s: ended exactly at the end instant', (_form, end) => {
+    expect(statusAt(game('2026-05-01 00:00:00', end), noon)).toBe('ended');
+  });
+
+  it('pending before a start later on the same day, in the zone-less form', () => {
+    expect(statusAt(game('2026-06-01 18:00:00', '2026-07-01 00:00:00'), noon)).toBe('pending');
+  });
+
+  it('honours an explicit offset', () => {
+    // 13:00+02 is 11:00 UTC, before noon UTC.
+    expect(statusAt(game('2026-05-01 00:00:00', '2026-06-01 13:00:00+02'), noon)).toBe('ended');
+  });
+
+  it('throws on a date it cannot read rather than guessing a status', () => {
+    expect(() => statusAt(game('2026-05-01 00:00:00', 'not a date'), noon)).toThrow(/endDate/);
   });
 });

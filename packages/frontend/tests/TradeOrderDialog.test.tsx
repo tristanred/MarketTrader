@@ -371,6 +371,19 @@ describe('TradeOrderDialog', () => {
       expect(submitBtn()).toBeDisabled();
     });
 
+    // The server keeps reserved ≤ owned; a row that breaks it must show the
+    // impossible count rather than hide it, without offering a negative size.
+    it('shows a broken reservation as it is but offers no negative size', () => {
+      holdingWith(55);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+
+      expect(screen.getByText('Available -5 · 55 in orders')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
+      expect(screen.getByRole('slider')).toHaveAttribute('max', '1');
+      expect(submitBtn()).toBeDisabled();
+    });
+
     it('reads as before when no order holds any shares', () => {
       holdingWith(0);
       render(wrap(<TradeOrderDialog {...baseProps} />));

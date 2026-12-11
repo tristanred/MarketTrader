@@ -160,7 +160,10 @@ export function TradeOrderDialog({
       if (spendable <= 0) return 0;
       return Math.max(0, Math.floor(spendable / displayPrice));
     }
-    return availableQuantity;
+    // Only the size controls floor at 0. A negative count is a reservation
+    // that broke the server's reserved ≤ owned invariant, and the Size label
+    // above still prints it as is.
+    return Math.max(0, availableQuantity);
   }, [isBuy, displayPrice, cashBalance, availableQuantity]);
 
   const effectiveQuantity = Math.min(Math.max(1, quantity ?? 1), Math.max(1, maxQuantity));

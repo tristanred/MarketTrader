@@ -144,12 +144,19 @@ contract.
 
 **The position view** (`frontend/src/lib/positionView.ts`, hook
 `hooks/usePositionView.ts`) is the one place the frontend joins a holding with
-prices. Precedence: the symbol's live WebSocket tick, then the REST quote, then
-REST details, then the holding's server price — the last only when the server
-quoted it. Each source carries its own staleness, so `delayed` follows whichever
-won. The result is a `MarketPrice | null` and a `Position` that is either
-`valuedAt: 'market'` (with P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller
-cannot trade on a carrying value without a type error or an explicit null check.
+prices. Of the market-price sources — the symbol's live WebSocket tick, the REST
+quote and REST details — the one this browser observed most recently wins: a
+tick's time is when `liveStore` applied the frame (`observedAt`), a query's is
+its `dataUpdatedAt`, and server timestamps are never compared with client ones.
+Ties, and sources passed without a time (which count as oldest), fall back to
+the order tick, quote, details. This matters while the game socket is down: the
+store keeps its last tick through a reconnect, and a quote refetched since then
+must not lose to it. Only when none of the three holds a price does the
+holding's server price count, and only when the server quoted it. Each source
+carries its own staleness, so `delayed` follows whichever won. The result is a
+`MarketPrice | null` and a `Position` that is either `valuedAt: 'market'` (with
+P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller cannot trade on a carrying
+value without a type error or an explicit null check.
 The holdings rail, the arena quote strip and portfolio total, the quote window,
 the trade dialog and the admin portfolio view all read prices through it.
 

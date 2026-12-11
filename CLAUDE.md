@@ -493,7 +493,10 @@ pnpm --filter server db:studio     # open Drizzle Studio
    out of `cashBalance` at placement. Shares in an open sell order never leave the holding
    (`portfolios.reserved_quantity` marks them) — never add open sells back. A holding whose quote
    cannot be fetched is carried at average cost and marked as such in the response
-   (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order
+   (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order.
+   The frontend prices a symbol only through the position view (`lib/positionView.ts`): of the
+   live tick, REST quote and REST details, the one this browser *received* most recently wins
+   (fixed order breaks ties), and the holding's server price counts only when none of them has one
 7. Leaderboard rank = descending portfolio value
 
 **Game lifecycle** (rule 5's `game.status`; `services/game-lifecycle.ts`):

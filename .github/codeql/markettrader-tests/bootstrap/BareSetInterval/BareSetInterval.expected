@@ -1,0 +1,6 @@
+| packages/server/src/app.ts:3:13:3:39 | setInte ... , 1000) | Bare setInterval: register the loop with app.backgroundWork.every(...) so its ticks never overlap and shutdown waits for the one in flight. |
+| packages/server/src/ws/session.ts:9:17:9:45 | setInte ... 30_000) | Bare setInterval: register the loop with app.backgroundWork.every(...) so its ticks never overlap and shutdown waits for the one in flight. |
+| packages/server/src/ws/session.ts:18:10:18:47 | globalT ... , 1000) | Bare setInterval: register the loop with app.backgroundWork.every(...) so its ticks never overlap and shutdown waits for the one in flight. |
+| packages/server/src/ws/session.ts:23:3:23:35 | timersS ... , 1000) | Bare setInterval: register the loop with app.backgroundWork.every(...) so its ticks never overlap and shutdown waits for the one in flight. |
+| packages/server/src/ws/session.ts:24:3:24:36 | timers. ... , 1000) | Bare setInterval: register the loop with app.backgroundWork.every(...) so its ticks never overlap and shutdown waits for the one in flight. |
+| packages/server/src/ws/session.ts:29:25:29:39 | everyTick(1000) | Bare setInterval: register the loop with app.backgroundWork.every(...) so its ticks never overlap and shutdown waits for the one in flight. |

@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useGame } from '@/api/games';
 import { usePortfolio, useTradeHistory } from '@/api/trades';
 import { useGameSocket } from '@/hooks/useGameSocket';
+import { useHoldingsAtCost, useLiveTotalValue, usePositionView } from '@/hooks/usePositionView';
 import { useLiveStore } from '@/stores/liveStore';
 import { useWatchlists } from '@/api/watchlists';
 import { useWatchlistUiStore } from '@/stores/watchlistUiStore';
@@ -31,9 +32,10 @@ import { OpenOrdersList } from '@/components/OpenOrdersList';
 import { GameTradeDialogs } from '@/components/GameTradeDialogs';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
 import { Skeleton } from '@/components/ui/skeleton';
+import { canTradeIn } from '@/lib/positionView';
 import { ApiError } from '@/lib/api';
 import type { ActivityEvent } from '@/components/game/arena';
-import type { TradeDirection } from '@markettrader/shared';
+import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
 import {
   useActivityFeedStore,
   type AchievementActivityEvent,
@@ -177,51 +179,44 @@ function ArenaBody({
     return { symbol, ...(note ? { note } : {}) };
   });
 
-  // Holdings rows: ship the server-side last-known price + P&L as a baseline.
-  // <HoldingsPanel> rows subscribe to their own symbol's live tick to override
-  // marketValue/pnlPct on the fly without re-rendering siblings.
+  // <HoldingsPanel> rows subscribe to their own symbol's live tick, so a tick
+  // re-values one row without re-rendering its siblings or this page.
   const holdingRows =
     portfolioData?.holdings.map((h) => ({
-      symbol: h.symbol,
+      ...h,
       // Server doesn't return company names with holdings yet; HoldingsPanel
       // suppresses the name line while it equals the symbol.
       name: h.symbol,
-      quantity: h.quantity,
-      reservedQuantity: h.reservedQuantity,
-      avgCost: h.avgCostBasis,
-      marketValue: h.currentPrice * h.quantity,
-      pnlPct:
-        h.avgCostBasis > 0 ? ((h.currentPrice - h.avgCostBasis) / h.avgCostBasis) * 100 : 0,
     })) ?? [];
 
   // Selected-symbol quote: subscribe only to the selected symbol's live tick
   // (not the whole prices map) so ticks on other symbols don't re-render
-  // the parent. Fall back to a fresh REST quote when no live tick exists.
+  // the parent. The price follows the position view's precedence; the day's
+  // change and O/H/L/V come from the quote object that won it, so a tick kept
+  // through a reconnect does not pair its old change with a fresher quote's
+  // price. They are absent while only the holding prices it.
   const liveTick = useLiveStore((s) =>
     selectedSymbol ? s.pricesBySymbol[selectedSymbol] : undefined,
   );
   const freshQuote = useStockQuote(selectedSymbol ?? '');
+  const { price, position } = usePositionView(selectedSymbol, {
+    portfolio: portfolioData,
+    quote: freshQuote.data,
+    quoteObservedAt: freshQuote.dataUpdatedAt,
+  });
+  const quoted = price?.source === 'quote' ? freshQuote.data : (liveTick ?? freshQuote.data);
   const quoteData:
-    | { last: number; changeAbs: number; changePct: number }
-    | undefined = liveTick
+    | { last: number; changeAbs?: number; changePct?: number; delayed: boolean }
+    | { noQuote: true }
+    | undefined = price
     ? {
-        last: liveTick.price,
-        changeAbs: liveTick.change ?? 0,
-        changePct: liveTick.changePercent ?? 0,
+        last: price.value,
+        delayed: price.delayed,
+        ...(quoted ? { changeAbs: quoted.change ?? 0, changePct: quoted.changePercent ?? 0 } : {}),
       }
-    : freshQuote.data
-      ? {
-          last: freshQuote.data.price,
-          changeAbs: freshQuote.data.change,
-          changePct: freshQuote.data.changePercent,
-        }
+    : position?.valuedAt === 'cost'
+      ? { noQuote: true }
       : undefined;
-
-  // O/H/L/V for the strip below the chart. Same source preference as quoteData
-  // (live tick, else the REST quote), but passed to <OhlcStrip> directly rather
-  // than widened into quoteData — quoteData is spread into <QuoteHeader>, which
-  // has no use for these fields.
-  const ohlcv = liveTick ?? freshQuote.data;
 
   const achievementsView = useAchievements(gameId);
 
@@ -287,15 +282,6 @@ function ArenaBody({
       .slice(0, 25);
   }, [tradeHistory, achievementUnlocks, usernamesByGamePlayer, user?.username]);
 
-  const myPortfolioValue = portfolioData?.totalValue ?? gameData.startingBalance;
-  const myCash = portfolioData?.cashBalance ?? 0;
-  const myPnlPct =
-    gameData.startingBalance > 0
-      ? ((myPortfolioValue - gameData.startingBalance) / gameData.startingBalance) * 100
-      : 0;
-  // Day P&L not available from server yet.
-  const myDayPnl = 0;
-
   return (
     // `min-w-0` on each column is load-bearing: grid items default to
     // `min-width: auto`, so any panel with a wide intrinsic minimum would
@@ -306,7 +292,7 @@ function ArenaBody({
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
-        <PortfolioPanel value={myPortfolioValue} pnlPct={myPnlPct} cash={myCash} dayPnl={myDayPnl} />
+        <LivePortfolioPanel portfolio={portfolioData} startingBalance={gameData.startingBalance} />
         {/* Totals first, then the positions they're made of. The pair stays in
             this order when the grid collapses to one column, so holdings is
             always directly beneath the portfolio. */}
@@ -330,14 +316,14 @@ function ArenaBody({
           symbol={selectedSymbol}
           {...quoteData}
           {...(selectedSymbol ? { onOpenQuote: () => openQuote(selectedSymbol) } : {})}
-          {...(selectedSymbol && gameData.status !== 'pending'
+          {...(selectedSymbol && canTradeIn(gameData.status)
             ? {
                 onTrade: (direction: TradeDirection) => openTradeOrder(selectedSymbol, direction),
               }
             : {})}
         />
         <ChartPanel symbol={selectedSymbol} gameId={gameId} />
-        <OhlcStrip open={ohlcv?.open} high={ohlcv?.high} low={ohlcv?.low} volume={ohlcv?.volume} />
+        <OhlcStrip open={quoted?.open} high={quoted?.high} low={quoted?.low} volume={quoted?.volume} />
         <OpenOrdersList gameId={gameId} />
       </section>
 
@@ -364,5 +350,31 @@ function ArenaBody({
         onTradeSymbol={setSelectedSymbol}
       />
     </main>
+  );
+}
+
+/**
+ * The player's portfolio totals, re-valued at live ticks. Its own component so
+ * a tick re-renders this panel rather than the whole arena.
+ */
+function LivePortfolioPanel({
+  portfolio,
+  startingBalance,
+}: {
+  portfolio: PlayerPortfolio | undefined;
+  startingBalance: number;
+}) {
+  const value = useLiveTotalValue(portfolio) ?? startingBalance;
+  const atCost = useHoldingsAtCost(portfolio);
+  const pnlPct = startingBalance > 0 ? ((value - startingBalance) / startingBalance) * 100 : 0;
+  return (
+    <PortfolioPanel
+      value={value}
+      pnlPct={pnlPct}
+      cash={portfolio?.cashBalance ?? 0}
+      // Day P&L not available from server yet.
+      dayPnl={0}
+      carriesAtCost={atCost > 0}
+    />
   );
 }

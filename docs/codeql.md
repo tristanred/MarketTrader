@@ -69,7 +69,8 @@ gh codeql database analyze /tmp/mt-db .github/codeql/markettrader-queries --form
 
 ## Catalogue
 
-Status is as of the commit that introduced the pack. "Holds" means zero results.
+Status is as of the commit that introduced the pack; the `ws-auth` rows were re-checked when the
+WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 
 ### secrets
 
@@ -97,7 +98,7 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 
 | Query id | Invariant | Status |
 |---|---|---|
-| `ws-listener-after-await` | WS handlers attach `close`/`error`/`message` before the first `await` | 5, in both WS routes |
+| `ws-listener-after-await` | WS handlers, and server functions with a `ws` `WebSocket` parameter, attach `close`/`error`/`message` to it before their first `await`; a handler hands its socket to such a function before its own first `await` | Holds |
 | `route-missing-auth` | Non-public routes attach `authenticate`/`requireAdmin` | Holds |
 | `admin-route-without-require-admin` | `/admin` routes use `requireAdmin` | Holds |
 | `request-user-without-auth` | `request.user` is read only behind an auth hook | Holds |
@@ -108,18 +109,19 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 | `invalid-frame-code-outside-message-listener` | 4400 is sent only from a `message` listener | Holds |
 | `ws-message-handler-unguarded` | `message` listener bodies are wrapped in try/catch | Holds |
 | `ws-send-outside-try` | Server `socket.send` sits in a try block | Holds |
-| `route-input-without-schema` | Routes reading params/body/query declare the matching schema key | 1: `GET /games/:id/live` params |
+| `route-input-without-schema` | Routes reading params/body/query declare the matching schema key | Holds |
 
 ### business
 
 | Query id | Invariant | Status |
 |---|---|---|
-| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions | 1: `PATCH /admin/trades/:id/price` |
-| `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | 1: creator seat insert in `routes/games.ts` |
+| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions. Allowlisted: the two named absolute writes in `services/cash.ts`, each only for its own parameter written as passed — `setCashBalance` (`value`) and `resetGameCash` (`startingBalance`) — and the one-time reserved-quantity conversion | Holds (re-run with ADR-021; the pack before it reported 3 on the same code paths: the admin price edit, the admin cash route and `GameLifecycle.reset`) |
+| `cash-write-outside-cash-module` | Every update of `gamePlayers.cashBalance` is in `services/cash.ts` (ADR-021); a seat's first balance is an insert and not covered | Holds |
+| `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | Holds (the creator seat is inserted in the game's transaction, in `GameLifecycle.create`) |
 | `open-order-cap-missing` | Working/pending inserts sit behind `assertOpenOrderCapacity` (the resolved `openOrders` limit) | Holds |
 | `direct-pending-cancel` | Pending cancels go through `cancelPendingTrade` (releases cash *and* shares) | Holds |
 | `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
-| `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation |
+| `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | 2: pending settle, trigger evaluation (the pending-orders tick sweeps statuses before both, which leaves a window of under one tick) |
 | `valuation-adds-back-open-sells` | A valuation never adds quantity × price for open orders: an open sell's shares are still in `portfolios` (ADR-020) | Holds |
 | `portfolios-write-outside-holdings` | Every insert/update/delete on `portfolios` is in `services/holdings.ts` (or the one-time conversion) | Holds |
 | `unbounded-quote-fan-out` | No per-item `getQuote` loops or unbounded `Promise.all` maps | 4: pending settle, trigger evaluation, `loadPlayerPortfolio`, indices broadcaster |
@@ -129,8 +131,9 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 | Query id | Invariant | Status |
 |---|---|---|
 | `plugin-order` | `registerWebsocket`/`registerOtel` precede every route mount in `buildApp` | Holds |
-| `unpaired-background-start` | Every start in `buildApp` is stopped from `onClose` | Holds |
+| `unpaired-background-start` | Every start in `buildApp` (worker, poller, heartbeat, `obj.start()`, `setInterval`) is stopped from `onClose`, or returned (or released by the returned handle) from a factory handed to a `BackgroundWork`'s `add` — whose own `start()` must then be stopped from `onClose` | Holds |
 | `uncleared-set-interval` | Other server `setInterval`s are unref'd or cleared | Holds |
+| `bare-set-interval` | No `setInterval` (global, `globalThis`, or from `timers` / `timers/promises`) anywhere in `packages/server/src` outside `workers/interval-worker.ts`: every loop is a `BackgroundWork` job | Holds |
 | `eager-metric-instrument` | Meters and instruments are never created at module load | Holds |
 | `span-not-ended` | Span callbacks end the span in `finally` and record failures in `catch` | Holds |
 | `high-cardinality-span-name` | Span names carry no request input, symbols or ids | Holds |
@@ -157,6 +160,10 @@ Status is as of the commit that introduced the pack. "Holds" means zero results.
 
 ## Known limits
 
+- `ws-listener-after-await` recognises a socket receiver other than a route handler only by a
+  parameter annotated with `ws`'s `WebSocket` type in server code; an unannotated parameter is not
+  checked. A late hand-off (`await` before `sessions.accept(socket, …)`) is caught only when the
+  call resolves to its callee in the call graph.
 - `jwt-verify-without-type-check` checks that a `type` comparison exists in the same function,
   not that it runs before the claims are used.
 - `plugin-order` recognises route-mounting helpers by name (`registerSwagger`,

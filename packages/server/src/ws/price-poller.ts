@@ -192,8 +192,8 @@ export async function pollPrices(
 /**
  * Starts the 5-second polling loop. Returns an {@link IntervalWorker} whose
  * `stop()` awaits any in-flight poll (which writes the quote cache) so it can't
- * race `closeDb()` on shutdown. Per-tick errors are swallowed — a single failed
- * poll must not crash the server. The symbol cap is read from `config` each tick.
+ * race `closeDb()` on shutdown. A poll that rejects is logged and the next one
+ * still runs. The symbol cap is read from `config` each tick.
  */
 export function startPricePoller(
   db: Db,
@@ -207,5 +207,6 @@ export function startPricePoller(
     'price-poller',
     () => pollPrices(db, provider, registry, config, logger, state),
     POLL_INTERVAL_MS,
+    (err) => logger?.error({ err }, 'price poller tick failed'),
   );
 }

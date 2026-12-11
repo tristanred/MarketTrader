@@ -9,6 +9,7 @@ import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import type { GameClientRegistry } from '../ws/registry.js';
 import type { EventBus } from '../events/bus.js';
+import type { GameLifecycle } from '../services/game-lifecycle.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import { isTradingOpen } from '../services/trading-hours.js';
 import { startIntervalWorker, type IntervalWorker } from './interval-worker.js';
@@ -17,6 +18,9 @@ import type { MarketState, TradeDirection } from '@markettrader/shared';
 
 /**
  * One tick of the pending-orders worker. Does, in order:
+ *  0. Sweep game statuses through `lifecycle`, so a game past its end date is
+ *     `ended` (and its end-of-game effects have run) before steps 2–3 trust
+ *     `games.status`, whether or not any request has observed it.
  *  1. Expire day-TIF orders whose `expiresAt` has passed (always; not gated on
  *     market state — a day order that died overnight should be cancelled at
  *     the next tick regardless of whether the market is currently open).
@@ -33,11 +37,19 @@ export async function runPendingOrdersTick(deps: {
   marketStatusProvider: MarketStatusProvider;
   registry?: GameClientRegistry;
   bus?: EventBus;
+  lifecycle: GameLifecycle;
   config: ConfigReader;
   logger?: FastifyBaseLogger;
 }): Promise<void> {
   const { db, provider, marketStatusProvider, registry, bus, logger } = deps;
   const { gamePlayers } = schema;
+
+  // Step 0: a failed sweep must not block settlement; the next tick retries.
+  try {
+    await deps.lifecycle.sweepStatuses();
+  } catch (err) {
+    logger?.error({ err }, 'game status sweep failed');
+  }
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.
   let expired: Awaited<ReturnType<typeof expireDayOrders>> = { cancelledIds: [], failures: [] };
@@ -267,6 +279,7 @@ export function startPendingOrdersWorker(deps: {
   marketStatusProvider: MarketStatusProvider;
   registry?: GameClientRegistry;
   bus?: EventBus;
+  lifecycle: GameLifecycle;
   config: ConfigReader;
   logger?: FastifyBaseLogger;
   intervalMs?: number;

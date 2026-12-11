@@ -6,9 +6,9 @@ import { LimitExceededError } from '../limits/errors.js';
 import type { SlidingWindowCounter } from '../limits/sliding-window.js';
 
 /**
- * What the socket routes need to enforce per-user limits. Optional on both
- * route factories so tests that mount a bare route keep their exact query
- * sequence (see `live-route-connect-window.test.ts`).
+ * What the socket routes need to enforce per-user limits. Required on both
+ * route factories: a bare test app passes `createLimits({ ..., disabled: true })`,
+ * which resolves every key before any database read.
  */
 export interface WsLimitDeps {
   limits: Limits;

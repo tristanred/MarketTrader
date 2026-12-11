@@ -12,6 +12,8 @@ import { reservePendingTrade } from '../../../src/services/pending-trade.js';
 import { executeTrade, fillOpenOrder } from '../../../src/services/trade.js';
 import { runPendingOrdersTick } from '../../../src/workers/pending-orders.js';
 import { expireDayOrders } from '../../../src/services/order-lifecycle.js';
+import { GameLifecycle } from '../../../src/services/game-lifecycle.js';
+import { EventBus } from '../../../src/events/bus.js';
 
 const START = 10_000;
 
@@ -196,6 +198,7 @@ describe('order lifecycle — rules that live in one path only', () => {
       db,
       provider,
       marketStatusProvider: new MockMarketStatusProvider(),
+      lifecycle: new GameLifecycle({ db, bus: new EventBus(), config: RuntimeConfig.fromEnvironment() }),
       config: RuntimeConfig.fromEnvironment(),
     });
 

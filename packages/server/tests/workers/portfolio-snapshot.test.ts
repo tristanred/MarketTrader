@@ -7,6 +7,7 @@ import {
 } from '../../src/workers/portfolio-snapshot.js';
 import { schema } from '../../src/db/index.js';
 import { eq } from 'drizzle-orm';
+import { EventBus } from '../../src/events/bus.js';
 
 let seedCounter = 0;
 
@@ -88,5 +89,35 @@ describe('startPortfolioSnapshotWorker', () => {
     } finally {
       handle.stop();
     }
+  });
+
+  // The tick emits snapshot.recorded without awaiting it, so the worker's stop()
+  // resolves while subscribers (achievements, analytics) still touch the
+  // database; shutdown has to drain the bus as well.
+  it("leaves a tick's event handlers to the bus, which drains them", async () => {
+    const db = await createTestDb();
+    await seedActiveGameWithPlayer(db);
+    const bus = new EventBus();
+    const log: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    bus.on('snapshot.recorded', async () => {
+      log.push('handler start');
+      await held;
+      log.push('handler end');
+    });
+
+    const worker = startPortfolioSnapshotWorker({ db, bus, config: RuntimeConfig.fromEnvironment(), intervalMs: 20 });
+    await vi.waitFor(() => expect(log).toContain('handler start'));
+    await worker.stop();
+    log.push('worker stopped');
+
+    const drained = bus.drain().then(() => log.push('bus drained'));
+    release();
+    await drained;
+    expect(log.slice(-2)).toEqual(['handler end', 'bus drained']);
+    expect(log.indexOf('worker stopped')).toBeLessThan(log.indexOf('handler end'));
   });
 });

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, asc, count, eq, inArray } from 'drizzle-orm';
+import { asc, count, eq, inArray } from 'drizzle-orm';
 import {
   LIMIT_KEYS,
   type AdminLimitOverrideEntry,
@@ -18,16 +18,7 @@ import type { Limits } from '../../limits/index.js';
 import { LIMIT_CATALOGUE, isLimitKey } from '../../limits/catalogue.js';
 import { isMatureUser, isPrivilegedConnection, maturityEndsAt } from '../../limits/policy.js';
 import { loadAccount, toIsoUtc, type RequestAccount } from '../../limits/account.js';
-import {
-  countActiveGamesJoined,
-  countActiveGamesOwned,
-  countGamesCreatedSince,
-  countGamesJoinedSince,
-  countRegistrationsSince,
-  countStockAnalysesSince,
-  windowStart,
-} from '../../limits/quota-counts.js';
-import { orderIsOpen } from '../../services/open-order.js';
+import { usedBy, type LiveCounts } from '../../limits/quota-counts.js';
 import {
   topConsumers,
   userDenials,
@@ -81,6 +72,7 @@ interface TargetUser {
 /**
  * Admin limits endpoints (all `requireAdmin`): `/admin/limits/{policy,top,overrides}`
  * and `/admin/users/:id/limits[/:key]` (read, set, clear; writes audited).
+ * Each row's `used` comes from {@link usedBy}, the count enforcement reads.
  * `wsConnectionCount` reads the live socket registries, injected so this module
  * does not depend on the WS layer.
  */
@@ -90,7 +82,11 @@ export function adminLimitsRoutes(
   wsConnectionCount: (userId: string) => number,
 ) {
   const { config } = limits;
-  const { users, gamePlayers, trades, watchlists, watchlistItems } = schema;
+  const { users } = schema;
+  const live: LiveCounts = {
+    apiRequestsThisMinute: (userId) => limits.tracker.peekMinute(userId),
+    sockets: wsConnectionCount,
+  };
 
   async function loadTarget(id: string): Promise<TargetUser | undefined> {
     const account = await loadAccount(db, id);
@@ -119,82 +115,11 @@ export function adminLimitsRoutes(
     return rows.map((r) => ({ id: r.id, username: r.username, createdAt: toIsoUtc(r.createdAt) }));
   }
 
-  async function maxOpenOrdersInAnyGame(userId: string): Promise<number> {
-    const rows = await db
-      .select({ c: count() })
-      .from(trades)
-      .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-      .where(and(eq(gamePlayers.userId, userId), orderIsOpen()))
-      .groupBy(trades.gamePlayerId);
-    return rows.reduce((m, r) => Math.max(m, Number(r.c)), 0);
-  }
-
-  async function maxItemsInAnyWatchlist(userId: string): Promise<number> {
-    const rows = await db
-      .select({ c: count() })
-      .from(watchlistItems)
-      .innerJoin(watchlists, eq(watchlistItems.watchlistId, watchlists.id))
-      .where(eq(watchlists.userId, userId))
-      .groupBy(watchlistItems.watchlistId);
-    return rows.reduce((m, r) => Math.max(m, Number(r.c)), 0);
-  }
-
-  /**
-   * Current usage against `key`. Rate limits other than `apiRequests` live in
-   * `@fastify/rate-limit`'s store, which exposes no read API, so they report null.
-   * Per-scope limits (open orders per game, items per list) report the fullest scope.
-   */
-  async function usedFor(key: LimitKey, target: TargetUser, now: Date): Promise<number | null> {
-    const userId = target.account.id;
-    switch (key) {
-      case 'apiRequests':
-        // The sliding window weights the previous minute, so the estimate is fractional.
-        return Math.ceil(limits.tracker.peekMinute(userId));
-      case 'trades':
-      case 'orderCancels':
-      case 'codeLookups':
-      case 'wsSubscribes':
-        return null;
-      case 'gamesCreated':
-        // windowStart, not an ISO string: the stored SQLite timestamps compare textually.
-        return countGamesCreatedSince(db, userId, windowStart('gamesCreated', now.getTime()));
-      case 'activeGamesOwned':
-        return countActiveGamesOwned(db, userId);
-      case 'gamesJoined':
-        return countGamesJoinedSince(db, userId, windowStart('gamesJoined', now.getTime()));
-      case 'activeGamesJoined':
-        return countActiveGamesJoined(db, userId);
-      case 'openOrders':
-        return maxOpenOrdersInAnyGame(userId);
-      case 'watchlists': {
-        const [row] = await db
-          .select({ c: count() })
-          .from(watchlists)
-          .where(eq(watchlists.userId, userId));
-        return Number(row?.c ?? 0);
-      }
-      case 'watchlistItems':
-        return maxItemsInAnyWatchlist(userId);
-      case 'wsConnections':
-        return wsConnectionCount(userId);
-      case 'registrationsPerIp': {
-        if (!target.registrationIp) return null;
-        return countRegistrationsSince(
-          db,
-          target.registrationIp,
-          windowStart('registrationsPerIp', now.getTime()),
-        );
-      }
-      case 'stockAnalyses':
-        return countStockAnalysesSince(db, userId, windowStart('stockAnalyses', now.getTime()));
-    }
-  }
-
   async function buildRows(
     target: TargetUser,
     keys: readonly LimitKey[],
   ): Promise<AdminUserLimitRow[]> {
-    const now = new Date();
+    const now = Date.now();
     const overrides = await limits.overrides.listForUser(target.account.id);
     return Promise.all(
       keys.map(async (key): Promise<AdminUserLimitRow> => {
@@ -217,7 +142,13 @@ export function adminLimitsRoutes(
                 updatedAt: override.updatedAt,
               }
             : null,
-          used: await usedFor(key, target, now),
+          used: await usedBy(
+            key,
+            db,
+            live,
+            { userId: target.account.id, registrationIp: target.registrationIp },
+            now,
+          ),
           overridable: descriptor.overridable,
         };
       }),

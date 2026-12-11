@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import {
   reservePendingTrade,
   listPendingTrades,
@@ -12,9 +12,17 @@ import { schema } from '../../src/db/index.js';
 type TestDb = Awaited<ReturnType<typeof createTestDb>>;
 
 let seeded: { db: TestDb; gamePlayerIds: string[] } | null = null;
+/** Players whose balance a test wrote directly, so no trade explains it. */
+let balanceSetByHand: string[] = [];
 afterEach(async () => {
-  if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+  const checked = seeded;
+  const byHand = balanceSetByHand;
   seeded = null;
+  balanceSetByHand = [];
+  if (checked) {
+    await expectReservationInvariant(checked.db, checked.gamePlayerIds);
+    await expectCashInvariant(checked.db, checked.gamePlayerIds, { balanceSetByHand: byHand });
+  }
 });
 
 async function seed() {

@@ -1,13 +1,13 @@
-import { eq, and, gte, sql } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { PendingTrade, TradeDirection } from '@markettrader/shared';
-import { TradeError } from '../providers/index.js';
 import { validateBuy, validateSell } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { availableShares, reserveShares } from './holdings.js';
+import { reserveForOrder } from './order-reservation.js';
+import { availableShares } from './holdings.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
 export interface ReservePendingParams {
@@ -41,7 +41,7 @@ function rowToPending(row: typeof schema.trades.$inferSelect): PendingTrade {
  * Queues a trade for settlement at next market open. For a buy, deducts
  * `quantity × reservedPrice` from the player's cash to prevent double-spending.
  * For a sell, reserves the shares on the holding so they can't be sold twice;
- * they stay in the holding until the order fills. The lock is released by
+ * they stay in the holding until the order fills. The lock is released
  * by {@link cancelOpenOrder} or by the fill in {@link sweepOpenOrders}.
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` /
@@ -74,19 +74,12 @@ export async function reservePendingTrade(
       .limit(1);
     if (!player) throw new Error(`GamePlayer not found: ${gamePlayerId}`);
 
+    // The validators give the precise error; reserveForOrder's guarded write
+    // is what holds under concurrency.
     if (direction === 'buy') {
       validateBuy(Number(player.cashBalance), reservedPrice, quantity);
-      const deducted = await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${cost}` })
-        .where(and(eq(gamePlayers.id, gamePlayerId), gte(gamePlayers.cashBalance, cost)))
-        .returning({ id: gamePlayers.id });
-      if (deducted.length === 0) {
-        throw new TradeError('INSUFFICIENT_FUNDS', 'Insufficient cash balance for this purchase');
-      }
     } else {
       validateSell(await availableShares(tx, { gamePlayerId, symbol }), quantity);
-      await reserveShares(tx, { gamePlayerId, symbol }, quantity);
     }
 
     const [row] = await tx
@@ -102,6 +95,7 @@ export async function reservePendingTrade(
       })
       .returning();
     if (!row) throw new Error('Failed to insert pending trade');
+    await reserveForOrder(tx, row);
     return rowToPending(row);
   });
 }

@@ -89,6 +89,7 @@ beforeEach(() => {
           marketValue: 50 * PRICE,
           unrealizedPnL: 500,
           unrealizedPnLPercent: 11.11,
+          priceStatus: 'live',
         },
       ],
       totalValue: 105_000,
@@ -106,8 +107,6 @@ beforeEach(() => {
   useLiveStore.setState({
     pricesBySymbol: { [SYMBOL]: liveQuote },
     historyBySymbol: {},
-    leaderboard: null,
-    recentTrades: [],
   });
 });
 
@@ -341,6 +340,7 @@ describe('TradeOrderDialog', () => {
               marketValue: 50 * PRICE,
               unrealizedPnL: 500,
               unrealizedPnLPercent: 11.11,
+              priceStatus: 'live',
             },
           ],
           totalValue: 105_000,
@@ -368,6 +368,19 @@ describe('TradeOrderDialog', () => {
 
       expect(screen.getByText('Available 0 · 50 in orders')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /max 0/i })).toBeDisabled();
+      expect(submitBtn()).toBeDisabled();
+    });
+
+    // The server keeps reserved ≤ owned; a row that breaks it must show the
+    // impossible count rather than hide it, without offering a negative size.
+    it('shows a broken reservation as it is but offers no negative size', () => {
+      holdingWith(55);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+
+      expect(screen.getByText('Available -5 · 55 in orders')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
+      expect(screen.getByRole('slider')).toHaveAttribute('max', '1');
       expect(submitBtn()).toBeDisabled();
     });
 
@@ -469,5 +482,179 @@ describe('TradeOrderDialog', () => {
       expect(sharesInput()).toHaveValue(50);
       expect(submitBtn()).toHaveTextContent(`Sell 50 ${SYMBOL}`);
     });
+  });
+
+  // The dialog's wiring into the position view (whose own suite carries the
+  // precedence rule). Live 101, REST quote 102, REST details 103, portfolio row 104.
+  describe('current price', () => {
+    function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }) {
+      useLiveStore.setState({ pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101 } } : {} });
+      vi.mocked(useStockQuote).mockReturnValue({
+        data: quote ? { ...liveQuote, price: 102 } : undefined,
+      } as unknown as ReturnType<typeof useStockQuote>);
+      vi.mocked(useStockDetails).mockReturnValue({
+        data: details ? { symbol: SYMBOL, price: 103, fetchedAt: liveQuote.fetchedAt } : undefined,
+      } as unknown as ReturnType<typeof useStockDetails>);
+      vi.mocked(usePortfolio).mockReturnValue({
+        data: {
+          cashBalance: 100_000,
+          holdings: [
+            {
+              symbol: SYMBOL,
+              quantity: 50,
+              reservedQuantity: 0,
+              avgCostBasis: 90,
+              currentPrice: 104,
+              marketValue: 50 * 104,
+              unrealizedPnL: 50 * 14,
+              unrealizedPnLPercent: 15.56,
+              priceStatus: 'live',
+            },
+          ],
+          totalValue: 105_200,
+          reservedCash: 0,
+        } satisfies PlayerPortfolio,
+      } as unknown as ReturnType<typeof usePortfolio>);
+    }
+
+    function pricePerShare() {
+      return screen.getByText('Price per share').parentElement?.lastElementChild?.textContent;
+    }
+
+    it('prices the order at the REST quote over details when no tick has landed', () => {
+      seed({ live: false, quote: true, details: true });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(pricePerShare()).toBe('$102.00');
+    });
+
+    it("falls back to the holding's server price before any quote loads", () => {
+      seed({ live: false, quote: false, details: false });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(pricePerShare()).toBe('$104.00');
+    });
+
+    it('skips the REST quote fetch while a live tick prices the symbol', () => {
+      seed({ live: true, quote: false, details: false });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: false });
+    });
+
+    it('fetches the REST quote when no live tick has landed', () => {
+      seed({ live: false, quote: false, details: false });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: true });
+    });
+  });
+
+  // A holding carried at cost has no market price. Nothing may size, estimate
+  // or draw an allocation from its cost basis.
+  describe('a symbol with no market price', () => {
+    function unpricedHolding(
+      others: PlayerPortfolio['holdings'] = [],
+      priceStatus: 'live' | 'unavailable' = 'unavailable',
+    ) {
+      useLiveStore.setState({ pricesBySymbol: {} });
+      vi.mocked(useStockQuote).mockReturnValue({ data: undefined } as unknown as ReturnType<typeof useStockQuote>);
+      vi.mocked(useStockDetails).mockReturnValue({
+        data: { symbol: SYMBOL, companyName: 'Apple Inc.' },
+      } as unknown as ReturnType<typeof useStockDetails>);
+      vi.mocked(usePortfolio).mockReturnValue({
+        data: {
+          cashBalance: 100_000,
+          holdings: [
+            {
+              symbol: SYMBOL,
+              quantity: 50,
+              reservedQuantity: 0,
+              avgCostBasis: 90,
+              currentPrice: 90,
+              marketValue: 4_500,
+              unrealizedPnL: 0,
+              unrealizedPnLPercent: 0,
+              priceStatus,
+            },
+            ...others,
+          ],
+          totalValue: 104_500,
+          reservedCash: 0,
+        } satisfies PlayerPortfolio,
+      } as unknown as ReturnType<typeof usePortfolio>);
+    }
+
+    function summary(label: string) {
+      return screen.getByText(label).parentElement?.lastElementChild?.textContent;
+    }
+
+    it('shows no price, only a dash and why', () => {
+      unpricedHolding();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(screen.getByText('No quote')).toBeInTheDocument();
+      // The cost basis appears only under its own name.
+      expect(screen.getByText('$90.00').previousElementSibling?.textContent).toBe('Avg cost');
+      expect(summary('Price per share')).toBe('—');
+      expect(summary('Total')).toBe('—*');
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('—');
+    });
+
+    it('cannot size or submit a buy', () => {
+      unpricedHolding();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
+      expect(submitBtn()).toBeDisabled();
+    });
+
+    it('draws no allocation and no position values', () => {
+      unpricedHolding();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(screen.queryByText('Portfolio after this trade')).toBeNull();
+      expect(screen.getAllByText('Value').map((el) => el.nextElementSibling?.textContent)).toEqual(['—', '—']);
+    });
+
+    // As when the dialog's own quote request fails: shares size a sell, and
+    // the server answers a market sell it cannot price with 502 or 429.
+    it('still sizes a sell from the shares owned', () => {
+      unpricedHolding();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+      expect(screen.getByRole('button', { name: /^max 50$/i })).toBeEnabled();
+      expect(submitBtn()).toBeEnabled();
+      expect(summary('Total')).toBe('—*');
+    });
+
+    it('prices the order again once a quote lands, but not the allocation', () => {
+      unpricedHolding();
+      vi.mocked(useStockQuote).mockReturnValue({ data: liveQuote } as unknown as ReturnType<typeof useStockQuote>);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(summary('Price per share')).toBe('$100.00');
+      expect(screen.queryByText('No quote')).toBeNull();
+      expect(screen.getByRole('button', { name: /^max 1000$/i })).toBeEnabled();
+      // The server's total still carries this holding at cost.
+      expect(screen.queryByText('Portfolio after this trade')).toBeNull();
+    });
+
+    it('draws no allocation while another holding is carried at cost', () => {
+      const nvdaAtCost = {
+        symbol: 'NVDA',
+        quantity: 1,
+        reservedQuantity: 0,
+        avgCostBasis: 900,
+        currentPrice: 900,
+        marketValue: 900,
+        unrealizedPnL: 0,
+        unrealizedPnLPercent: 0,
+        priceStatus: 'unavailable' as const,
+      };
+      unpricedHolding([nvdaAtCost], 'live');
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      // AAPL itself is quoted at $90; only NVDA is carried at cost.
+      expect(summary('Price per share')).toBe('$90.00');
+      expect(screen.queryByText('Portfolio after this trade')).toBeNull();
+    });
+  });
+
+  it('labels a delayed price', () => {
+    useLiveStore.setState({ pricesBySymbol: { [SYMBOL]: { ...liveQuote, stale: true } } });
+    render(wrap(<TradeOrderDialog {...baseProps} />));
+    expect(screen.getByText('Delayed').className).toMatch(/text-loss/);
   });
 });

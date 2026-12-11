@@ -10,6 +10,8 @@ import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
 import { placeWorkingOrder } from '../../src/services/working-order.js';
+import { GameLifecycle } from '../../src/services/game-lifecycle.js';
+import { EventBus } from '../../src/events/bus.js';
 
 /**
  * When the market status cannot be read, the trade route and the pending-orders
@@ -77,7 +79,13 @@ describe('market status unavailable', () => {
     });
     const orderId = order!.id;
 
-    await runPendingOrdersTick({ db, provider, marketStatusProvider: marketStatus, config });
+    await runPendingOrdersTick({
+      db,
+      provider,
+      marketStatusProvider: marketStatus,
+      lifecycle: new GameLifecycle({ db, bus: new EventBus(), config }),
+      config,
+    });
 
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, orderId));
     expect(row?.status).toBe('working');

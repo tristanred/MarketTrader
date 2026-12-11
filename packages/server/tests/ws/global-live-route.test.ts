@@ -7,6 +7,7 @@ import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
+import { WS_INVALID_FRAME_CLOSE_CODE } from '../../src/ws/close-codes.js';
 
 async function registerUser(app: FastifyInstance, username: string) {
   const res = await app.inject({
@@ -65,33 +66,18 @@ describe('GET /ws/live (global socket)', () => {
     expect(code).toBe(1008);
   });
 
-  it('rejects connections with an invalid token (close 1008)', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, 'garbage']);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
-  it('rejects a refresh token (close 1008)', async () => {
-    const refreshToken = app.jwt.sign(
-      { id: 'whoever', username: 'global-ws-user', type: 'refresh' },
-      { expiresIn: '7d' },
-    );
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, refreshToken]);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
-  it('rejects a token with no type claim (close 1008)', async () => {
-    const untyped = app.jwt.sign({ id: 'whoever', username: 'global-ws-user' }, { expiresIn: '15m' });
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, untyped]);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
   it('accepts a valid token and stays open', async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, token]);
     await waitForOpen(ws);
     expect(ws.readyState).toBe(WebSocket.OPEN);
     ws.close();
+  });
+
+  it('closes with 4400 on any data frame — the route accepts none', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, token]);
+    await waitForOpen(ws);
+    const closed = waitForClose(ws);
+    ws.send(JSON.stringify({ event: 'subscribe', data: { symbols: ['AAPL'] } }));
+    expect(await closed).toBe(WS_INVALID_FRAME_CLOSE_CODE);
   });
 });

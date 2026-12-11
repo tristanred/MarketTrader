@@ -4,8 +4,7 @@ import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { TradeError } from '../providers/index.js';
-import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
-import { HoldingInvariantError, releaseShares, type HoldingsTx } from './holdings.js';
+import { releaseOrderHold } from './order-reservation.js';
 import { orderIsOpen, type OpenOrderStatus } from './open-order.js';
 import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 
@@ -64,7 +63,7 @@ export async function cancelOpenOrder(
       .limit(1);
     if (!row) throw new OpenOrderNotFoundError();
 
-    await releaseReservation(tx, row);
+    await releaseOrderHold(tx, row, () => new OpenOrderNotFoundError());
     const now = new Date().toISOString();
     const flipped = await tx
       .update(trades)
@@ -84,38 +83,6 @@ export async function cancelOpenOrder(
     }
     return { cancelledIds };
   });
-}
-
-/**
- * Refunds a buy's reserved cash or releases a sell's reserved shares. A bracket
- * leg reserved nothing at placement ({@link holdsOwnReservation}), so it has
- * nothing to give back — gating on the parent's status instead would release
- * what the row never took.
- */
-async function releaseReservation(tx: HoldingsTx, row: TradeRow): Promise<void> {
-  if (!holdsOwnReservation(row)) return;
-  const { gamePlayers } = schema;
-
-  if (row.direction === 'buy') {
-    if (row.reservedCash == null) return;
-    const refund = Number(row.reservedCash);
-    await tx
-      .update(gamePlayers)
-      .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
-      .where(eq(gamePlayers.id, row.gamePlayerId));
-    return;
-  }
-
-  try {
-    await releaseShares(tx, { gamePlayerId: row.gamePlayerId, symbol: row.symbol }, row.quantity);
-  } catch (err) {
-    // A fill that committed first has already sold these shares; that is the
-    // ordinary lost race, not a broken holding.
-    if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
-      throw new OpenOrderNotFoundError();
-    }
-    throw err;
-  }
 }
 
 /**

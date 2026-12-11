@@ -1,14 +1,17 @@
 import { test, expect } from '../fixtures/base';
 
 test.describe('WebSocket live updates', () => {
-  // The current arena UI's LeaderboardPanel reads from gameData.leaderboard
-  // (REST snapshot from useGame). useGameSocket's `trade_executed` /
-  // `leaderboard_update` handlers write to liveStore and invalidate
-  // tradeKeys.working|pending, but do NOT invalidate gameKeys.detail, and
-  // useGame has no refetchInterval. So another player's trade has no path
-  // to refresh the displayed leaderboard rows in this player's tab.
-  // Test left as fixme until either the panel reads from liveStore or the
-  // socket invalidates gameKeys.detail on trade_executed.
+  // The client path works: `applyGameEvent` writes each `leaderboard_update`
+  // into the game-detail cache LeaderboardPanel reads (covered in
+  // tests/useGameSocket.test.tsx and tests/api/gameEvents.test.ts). This spec
+  // still cannot observe it. A market fill is value-neutral — cash falls by
+  // exactly the shares' worth — and the mock provider's prices never move, so
+  // the row's rank, value and P&L read the same afterwards; the arena row
+  // shows no cash column, and the activity feed lists only the viewer's own
+  // trades. The row's sparkline does gain a point, but the socket refreshed
+  // that before this fix too, so it cannot tell the defect apart. Un-fixme
+  // once the e2e server can move a price between the page load and the
+  // assertion.
   test.fixme(
     'leaderboard reacts when another player trades',
     async ({
@@ -27,13 +30,11 @@ test.describe('WebSocket live updates', () => {
       const other = await joinedPlayer(game.id);
 
       await playerPage.goto(`/games/${game.id}`);
-      const row = playerPage.getByText(other.username).first();
+      // The whole row: the name's parent is only the name cell.
+      const row = playerPage.getByRole('listitem').filter({ hasText: other.username });
       await expect(row).toBeVisible({ timeout: 10_000 });
 
-      const beforeRow = await row
-        .locator('xpath=..')
-        .textContent()
-        .catch(() => '');
+      const beforeRow = await row.textContent().catch(() => '');
 
       const trade = await apiClient.post(`/games/${game.id}/trades`, {
         headers: { Authorization: `Bearer ${other.accessToken}` },
@@ -43,11 +44,7 @@ test.describe('WebSocket live updates', () => {
 
       await expect
         .poll(
-          async () =>
-            row
-              .locator('xpath=..')
-              .textContent()
-              .catch(() => beforeRow),
+          async () => row.textContent().catch(() => beforeRow),
           { timeout: 10_000 },
         )
         .not.toBe(beforeRow);

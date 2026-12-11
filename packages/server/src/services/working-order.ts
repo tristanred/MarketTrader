@@ -1,4 +1,4 @@
-import { eq, and, gte, sql } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type {
@@ -12,7 +12,8 @@ import { TradeError } from '../providers/index.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { availableShares as availableSharesOf, reserveShares } from './holdings.js';
+import { reserveForOrder } from './order-reservation.js';
+import { availableShares as availableSharesOf } from './holdings.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -203,7 +204,7 @@ export async function placeWorkingOrder(
 ): Promise<WorkingOrder[]> {
   validateWorkingOrderShape(input);
 
-  const { gamePlayers, trades } = schema;
+  const { trades } = schema;
   const {
     gamePlayerId,
     symbol,
@@ -262,19 +263,6 @@ export async function placeWorkingOrder(
   return db.transaction(async (tx) => {
     await assertOpenOrderCapacity(tx, gamePlayerId, orderType === 'bracket' ? 3 : 1, openOrderLimit);
 
-    const reservedCash =
-      direction === 'buy' && orderType !== 'bracket' ? computeBuyReservation(input) : null;
-
-    // For non-bracket buys, deduct cash from the player.
-    if (direction === 'buy' && orderType !== 'bracket') {
-      await deductCashReservation(tx, reservedCash ?? 0, 'Insufficient cash to reserve order');
-    }
-
-    // For non-bracket sells, commit the shares on the holding.
-    if (direction === 'sell' && orderType !== 'bracket') {
-      await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares to reserve order');
-    }
-
     if (orderType === 'bracket') {
       // Insert parent (entry) — uses `limit` semantics if limitPrice is set,
       // otherwise `market` (executes at next available quote when triggered).
@@ -309,18 +297,11 @@ export async function placeWorkingOrder(
         })
         .returning();
       if (!parent) throw new Error('Failed to insert bracket parent');
-
-      // Deduct cash for buy-entry / reserve shares for sell-entry
-      // (same operations as the non-bracket branches, on the parent's reservation).
-      if (direction === 'buy') {
-        await deductCashReservation(
-          tx,
-          Number(parent.reservedCash ?? 0),
-          'Insufficient cash for bracket entry',
-        );
-      } else {
-        await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares for bracket entry');
-      }
+      // Only the entry reserves; the legs below take nothing of their own.
+      await reserveForOrder(tx, parent, {
+        funds: 'Insufficient cash for bracket entry',
+        shares: 'Insufficient shares for bracket entry',
+      });
 
       // Children: opposite direction. They become eligible only after parent fills.
       const childDirection: TradeDirection = direction === 'buy' ? 'sell' : 'buy';
@@ -376,37 +357,16 @@ export async function placeWorkingOrder(
         limitPrice: limitPrice ?? null,
         stopPrice: stopPrice ?? null,
         reservedPrice: limitPrice ?? stopPrice ?? input.referencePrice ?? null,
-        reservedCash,
+        reservedCash: direction === 'buy' ? computeBuyReservation(input) : null,
         expiresAt: expiresAt ?? null,
       })
       .returning();
     if (!row) throw new Error('Failed to insert working order');
+    await reserveForOrder(tx, row, {
+      funds: 'Insufficient cash to reserve order',
+      shares: 'Insufficient shares to reserve order',
+    });
     return [rowToWorkingOrder(row)];
-
-    /**
-     * Deducts `amount` from cash inside the txn, throwing `INSUFFICIENT_FUNDS`
-     * (with `errMsg`) if the player can't cover it.
-     *
-     * The write is relative and carries its own affordability predicate, so it
-     * can neither overwrite a concurrently-committed balance nor go negative.
-     * Re-reading and writing an absolute value would still lose updates under
-     * PostgreSQL READ COMMITTED, where a blocked UPDATE resumes against the
-     * newer row.
-     */
-    async function deductCashReservation(
-      txn: typeof tx,
-      amount: number,
-      errMsg: string,
-    ): Promise<void> {
-      const deducted = await txn
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${amount}` })
-        .where(and(eq(gamePlayers.id, gamePlayerId), gte(gamePlayers.cashBalance, amount)))
-        .returning({ id: gamePlayers.id });
-      if (deducted.length === 0) {
-        throw new TradeError('INSUFFICIENT_FUNDS', errMsg);
-      }
-    }
   });
 }
 

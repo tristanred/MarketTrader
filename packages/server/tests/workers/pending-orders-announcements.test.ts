@@ -14,6 +14,7 @@ import { meters } from '../../src/observability/telemetry.js';
 import { placeWorkingOrder } from '../../src/services/working-order.js';
 import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
+import { GameLifecycle } from '../../src/services/game-lifecycle.js';
 
 /**
  * What one tick announces, in order. Pending (market-closed) orders and working
@@ -87,6 +88,7 @@ describe('runPendingOrdersTick — announcements', () => {
       marketStatusProvider: new MockMarketStatusProvider(),
       registry,
       bus,
+      lifecycle: new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment() }),
       config: RuntimeConfig.fromEnvironment(),
     });
 

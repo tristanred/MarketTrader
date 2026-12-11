@@ -8,7 +8,7 @@ import type { StockProvider } from '../providers/index.js';
 import { StockProviderError, TradeError } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import type { MarketState } from '@markettrader/shared';
-import { recomputeGameStatus } from '../services/game-status.js';
+import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { nextSessionClose } from '../services/market-calendar.js';
 import { isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
@@ -27,6 +27,7 @@ import type { Limits } from '../limits/index.js';
 import { subjectOf } from '../limits/resolver.js';
 import { rateLimitFor } from '../limits/rate.js';
 import { setRetryAfter } from './retry-after.js';
+import { errorResponseSchema, playerPortfolioSchema } from './_common-schemas.js';
 import { meters } from '../observability/telemetry.js';
 
 const LEADERBOARD_THROTTLE_MS = 1_000;
@@ -94,7 +95,8 @@ const tradesQuerySchema = z.object({
  * events are broadcast to all connected clients in the game. The leaderboard broadcast
  * is throttled to at most once per second per game (map lives in this closure).
  * `config` supplies the live stale-trade and rate-limit-backoff settings.
- * `limits` supplies the caller's open-order cap.
+ * `limits` supplies the caller's open-order cap. `lifecycle` brings the game's status
+ * up to date before an order is accepted.
  */
 export function tradingRoutes(
   db: Db,
@@ -102,6 +104,7 @@ export function tradingRoutes(
   marketStatusProvider: MarketStatusProvider,
   config: ConfigReader,
   limits: Limits,
+  lifecycle: GameLifecycle,
   registry?: GameClientRegistry,
   leaderboardThrottleMs = LEADERBOARD_THROTTLE_MS,
   bus?: EventBus,
@@ -227,7 +230,7 @@ export function tradingRoutes(
             .send({ code: 'GTC_DISABLED', message: 'Good-Til-Cancelled orders are not allowed in this game' });
         }
 
-        const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
+        const status = await lifecycle.recomputeStatus(game);
         if (status !== 'active') {
           return reply.status(409).send({ error: 'GAME_NOT_ACTIVE', message: `Game is ${status}` });
         }
@@ -690,8 +693,12 @@ export function tradingRoutes(
         schema: {
           tags: ['Trading'],
           summary: 'Current holdings enriched with live prices and unrealized P&L.',
+          description:
+            'Each holding names its priceStatus. An "unavailable" holding had no quote: it is carried at ' +
+            'average cost so totalValue stays whole, but its currentPrice is not a price and its P&L is not real.',
           security: [{ bearerAuth: [] }],
           params: gameIdParamsSchema,
+          response: { 200: playerPortfolioSchema, 404: errorResponseSchema },
         },
       },
       async (request, reply) => {

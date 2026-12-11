@@ -2,7 +2,7 @@ import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../../../packages/server/src/db/index.js';
-import { recomputeGameStatus } from '../../../packages/server/src/services/game-status.js';
+import { statusAt } from '../../../packages/server/src/services/game-lifecycle.js';
 
 /** Shape consumed by the seeder downstream. */
 export interface SelectedGame {
@@ -15,9 +15,10 @@ export interface SelectedGame {
 
 /**
  * Lists active games on stdout and prompts the operator to pick one by number.
- * Filters by stored status, then re-verifies each candidate with
- * `recomputeGameStatus` so a game whose `status` column is stale (e.g. should
- * have flipped to `ended`) is not offered.
+ * Filters by stored status, then re-verifies each candidate with `statusAt`
+ * so a game whose `status` column is stale (e.g. should have flipped to
+ * `ended`) is not offered. Read-only: the transition, and the end-of-game
+ * effects it carries, belong to the server process, whose bus has subscribers.
  *
  * When `preselectedGameId` is supplied (via the `--game-id` CLI flag), the
  * prompt is skipped: the matching active game is returned immediately.
@@ -41,10 +42,10 @@ export async function selectActiveGame(preselectedGameId?: string): Promise<Sele
     .from(schema.games)
     .where(eq(schema.games.status, 'active'));
 
+  const now = new Date().toISOString();
   const verified: SelectedGame[] = [];
   for (const row of rows) {
-    const status = await recomputeGameStatus(db, row);
-    if (status === 'active') {
+    if (statusAt(row, now) === 'active') {
       verified.push({
         id: row.id,
         name: row.name,

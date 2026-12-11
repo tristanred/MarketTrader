@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, API_BASE, ApiError } from '@/lib/api';
 import { useAuthStore } from '@/stores/authStore';
-import { gameKeys } from '@/api/games';
+import { applyGameEvent, type GameEvent } from '@/api/game-events';
 import type {
   PendingTrade,
   PlaceTradeRequest,
@@ -17,14 +17,30 @@ export const tradeKeys = {
   working: (gameId: string) => ['trades', gameId, 'working'] as const,
 };
 
+type OwnOutcome = Extract<GameEvent['event'], 'trade_executed' | 'order_placed' | 'order_cancelled'>;
+
+/**
+ * Feeds a mutation's own outcome through {@link applyGameEvent} as the socket
+ * event it amounts to, so a confirmed change refreshes the same caches whether
+ * or not the socket is up to echo it.
+ */
+function useApplyOwnOutcome(): (gameId: string, outcome: OwnOutcome) => void {
+  const qc = useQueryClient();
+  return (gameId, outcome) => {
+    const viewerUserId = useAuthStore.getState().user?.id;
+    // The session ended while the request was in flight; nothing is "ours" to refresh.
+    if (!viewerUserId) return;
+    applyGameEvent(qc, { gameId, viewerUserId }, { event: outcome, data: { playerId: viewerUserId } });
+  };
+}
+
 export function usePortfolio(gameId: string) {
   return useQuery({
     queryKey: tradeKeys.portfolio(gameId),
     queryFn: () => apiFetch<PlayerPortfolio>(`/games/${gameId}/portfolio`),
     enabled: !!gameId,
-    // Live updates arrive via the per-game WebSocket invalidating this query
-    // on trade_executed / order_cancelled. The 5-min interval is a stale-tab
-    // safety net, not the primary refresh path.
+    // Game events refresh this (applyGameEvent in api/game-events.ts). The
+    // 5-min interval is a stale-tab safety net, not the primary refresh path.
     refetchInterval: 300_000,
   });
 }
@@ -104,17 +120,16 @@ async function placeTradeRaw(gameId: string, body: PlaceTradeRequest): Promise<P
   throw new ApiError(res.status, parsed, `${res.status} ${res.statusText}`);
 }
 
+/** Places an order; a fill counts as `trade_executed`, a resting or queued order as `order_placed`. */
 export function usePlaceTrade(gameId: string) {
-  const qc = useQueryClient();
+  const applyOwnOutcome = useApplyOwnOutcome();
   return useMutation({
     mutationFn: (body: PlaceTradeRequest) => placeTradeRaw(gameId, body),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-      void qc.invalidateQueries({ queryKey: tradeKeys.history(gameId) });
-      void qc.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-      void qc.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-      void qc.invalidateQueries({ queryKey: gameKeys.detail(gameId) });
-    },
+    // A pending mutation takes each new render's options, onSuccess included,
+    // so the game is pinned when the request starts (see sentFor).
+    onMutate: () => gameId,
+    onSuccess: (res, _body, sentFor) =>
+      applyOwnOutcome(sentFor, res.kind === 'executed' ? 'trade_executed' : 'order_placed'),
   });
 }
 
@@ -123,23 +138,20 @@ export function useWorkingOrders(gameId: string) {
     queryKey: tradeKeys.working(gameId),
     queryFn: () => apiFetch<WorkingOrder[]>(`/games/${gameId}/trades?status=working`),
     enabled: !!gameId,
-    // WS invalidates this on order_placed / order_cancelled / order_triggered /
-    // trade_executed. Polling here is a stale-tab safety net.
+    // Game events refresh this (applyGameEvent in api/game-events.ts).
+    // Polling here is a stale-tab safety net.
     refetchInterval: 300_000,
   });
 }
 
+/** Cancels a resting order; on success it counts as the viewer's own `order_cancelled`. */
 export function useCancelWorkingOrder(gameId: string) {
-  const qc = useQueryClient();
+  const applyOwnOutcome = useApplyOwnOutcome();
   return useMutation({
     mutationFn: (tradeId: string) =>
       apiFetch<void>(`/games/${gameId}/trades/${tradeId}`, { method: 'DELETE' }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-      void qc.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-      void qc.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-      void qc.invalidateQueries({ queryKey: gameKeys.detail(gameId) });
-    },
+    onMutate: () => gameId,
+    onSuccess: (_res, _tradeId, sentFor) => applyOwnOutcome(sentFor, 'order_cancelled'),
   });
 }
 
@@ -148,21 +160,19 @@ export function usePendingTrades(gameId: string) {
     queryKey: tradeKeys.pending(gameId),
     queryFn: () => apiFetch<PendingTrade[]>(`/games/${gameId}/trades/pending`),
     enabled: !!gameId,
-    // WS invalidates this on trade_executed / order_cancelled. Polling here
-    // is a stale-tab safety net.
+    // Game events refresh this (applyGameEvent in api/game-events.ts).
+    // Polling here is a stale-tab safety net.
     refetchInterval: 300_000,
   });
 }
 
+/** Cancels an order queued for the open; on success it counts as the viewer's own `order_cancelled`. */
 export function useCancelPendingTrade(gameId: string) {
-  const qc = useQueryClient();
+  const applyOwnOutcome = useApplyOwnOutcome();
   return useMutation({
     mutationFn: (pendingId: string) =>
       apiFetch<void>(`/games/${gameId}/trades/pending/${pendingId}`, { method: 'DELETE' }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-      void qc.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-      void qc.invalidateQueries({ queryKey: gameKeys.detail(gameId) });
-    },
+    onMutate: () => gameId,
+    onSuccess: (_res, _pendingId, sentFor) => applyOwnOutcome(sentFor, 'order_cancelled'),
   });
 }

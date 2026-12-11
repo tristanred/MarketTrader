@@ -74,8 +74,9 @@ export async function createTestAppWithDb(
 }> {
   const db = await createTestDb();
   const config = options.runtimeConfig ?? RuntimeConfig.fromEnvironment();
-  // Always disable the price poller in tests to prevent setInterval from
-  // keeping the Vitest process alive after app.close().
+  // No background loops (app.backgroundWork starts nothing): their ticks would
+  // write the shared database between a test's steps. Worker suites drive
+  // their ticks directly.
   const app = await buildApp({
     logger: false,
     db,

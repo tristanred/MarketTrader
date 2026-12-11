@@ -1,15 +1,13 @@
 import { eq, and, gte, sql } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
-import type { PendingTrade, TradeDirection, Trade } from '@markettrader/shared';
-import type { StockProvider } from '../providers/index.js';
+import type { PendingTrade, TradeDirection } from '@markettrader/shared';
 import { TradeError } from '../providers/index.js';
-import { fillOpenOrder, validateBuy, validateSell, type ExecuteTradeResult } from './trade.js';
+import { validateBuy, validateSell } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
 import { availableShares, reserveShares } from './holdings.js';
-import { cancelOpenOrder, OpenOrderNotFoundError } from './order-lifecycle.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
 export interface ReservePendingParams {
@@ -44,7 +42,7 @@ function rowToPending(row: typeof schema.trades.$inferSelect): PendingTrade {
  * `quantity × reservedPrice` from the player's cash to prevent double-spending.
  * For a sell, reserves the shares on the holding so they can't be sold twice;
  * they stay in the holding until the order fills. The lock is released by
- * either {@link cancelOpenOrder} or {@link settlePendingTrades}.
+ * by {@link cancelOpenOrder} or by the fill in {@link sweepOpenOrders}.
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` /
  *   `INVALID_QUANTITY` / `INVALID_SYMBOL` on validation failure, and
@@ -123,78 +121,4 @@ export async function listPendingTrades(
   return rows
     .sort((a, b) => a.placedAt.localeCompare(b.placedAt))
     .map(rowToPending);
-}
-
-/** Outcome of a single pending-trade settlement attempt. */
-export type SettleOutcome =
-  | { kind: 'executed'; trade: Trade; result: ExecuteTradeResult }
-  | { kind: 'cancelled'; pendingId: string; reason: string }
-  /** The fill threw something unexpected; the order is still pending and will be retried. */
-  | { kind: 'failed'; pendingId: string; error: unknown };
-
-/**
- * Settles every pending trade whose game is still active: fetches a fresh quote
- * per row and fills it through {@link fillOpenOrder}, the same path a triggered
- * limit or stop takes. A buy whose live cost has risen past what the player's
- * cash plus its reservation can cover is cancelled and the reservation refunded.
- *
- * Rows in games that have ended are left untouched — filling them would let a
- * player trade past the competition deadline, which the request path already
- * refuses with `GAME_NOT_ACTIVE`.
- *
- * One row never blocks another: a quote failure leaves that row pending for the
- * next tick, and an unexpected error is returned as a `failed` outcome for the
- * caller to report.
- */
-export async function settlePendingTrades(
-  db: Db,
-  provider: StockProvider,
-): Promise<SettleOutcome[]> {
-  const { games, gamePlayers, trades } = schema;
-
-  const pendings = await db
-    .select({ row: trades })
-    .from(trades)
-    .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-    .innerJoin(games, eq(gamePlayers.gameId, games.id))
-    .where(and(eq(trades.status, 'pending'), eq(games.status, 'active')));
-
-  const outcomes: SettleOutcome[] = [];
-
-  for (const { row } of pendings) {
-    let price: number;
-    try {
-      price = (await provider.getQuote(row.symbol)).price;
-    } catch {
-      // Skip — leave pending; next tick will retry.
-      continue;
-    }
-
-    try {
-      // The quote above is a network round-trip, so the order may have been
-      // cancelled since `row` was read. The fill flips the row under a
-      // "still open" predicate inside its transaction and rolls everything
-      // back when that fails, so a cancelled order is never settled.
-      const result = await fillOpenOrder(db, row, price);
-      outcomes.push({ kind: 'executed', trade: result.trade, result });
-    } catch (err) {
-      if (err instanceof TradeError && err.code === 'ORDER_NOT_WORKING') continue;
-      if (err instanceof TradeError && err.code === 'INSUFFICIENT_FUNDS') {
-        const reason = 'INSUFFICIENT_FUNDS_AT_SETTLE';
-        try {
-          await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason });
-          outcomes.push({ kind: 'cancelled', pendingId: row.id, reason });
-        } catch (cancelErr) {
-          // Gone already: a cancel or another settle got there first.
-          if (!(cancelErr instanceof OpenOrderNotFoundError)) {
-            outcomes.push({ kind: 'failed', pendingId: row.id, error: cancelErr });
-          }
-        }
-        continue;
-      }
-      outcomes.push({ kind: 'failed', pendingId: row.id, error: err });
-    }
-  }
-
-  return outcomes;
 }

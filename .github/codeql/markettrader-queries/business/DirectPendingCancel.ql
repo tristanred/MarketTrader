@@ -14,13 +14,14 @@ import lib.MarketTrader
 import business.BusinessLib
 
 /**
- * The order-lifecycle module owns every reservation release: the one cancel
- * and the OCO sibling cancel (bracket legs hold no reservation). Its status
+ * The order-lifecycle modules own every reservation release: the one cancel
+ * (services/order-lifecycle.ts) and the OCO sibling cancel the fill runs
+ * (services/open-order.ts; bracket legs hold no reservation). Their status
  * writes are deliberate.
  */
 predicate inLifecycleService(File f) {
   MarketTrader::serverFile(f, "services/order-lifecycle.ts") or
-  MarketTrader::serverFile(f, "services/working-order.ts")
+  MarketTrader::serverFile(f, "services/open-order.ts")
 }
 
 /**

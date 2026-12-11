@@ -4,10 +4,9 @@ import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   placeWorkingOrder,
-  evaluateTriggers,
 } from '../../src/services/working-order.js';
 import { schema } from '../../src/db/index.js';
-import { cancelOpenOrder } from '../../src/services/order-lifecycle.js';
+import { cancelOpenOrder, sweepOpenOrders } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -76,7 +75,7 @@ describe('cancelling a filled bracket’s children', () => {
 
     const provider = new MockStockProvider();
     provider.setQuote('BRKT', { price: 95 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     expect(await qtyOf(db, gamePlayerId, 'BRKT')).toBe(10);
 
     const cashAfterEntry = await cashOf(db, gamePlayerId);
@@ -112,7 +111,7 @@ describe('cancelling a filled bracket’s children', () => {
 
     const provider = new MockStockProvider();
     provider.setQuote('SHRT', { price: 100 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const cashAfterEntry = await cashOf(db, gamePlayerId);
     const qtyAfterEntry = await qtyOf(db, gamePlayerId, 'SHRT');

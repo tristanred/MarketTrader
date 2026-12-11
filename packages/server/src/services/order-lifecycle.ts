@@ -1,9 +1,16 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import type { OrderType, Trade, TradeDirection } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
+import type { StockProvider } from '../providers/index.js';
+import { TradeError } from '../providers/index.js';
 import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
 import { HoldingInvariantError, releaseShares, type HoldingsTx } from './holdings.js';
 import { orderIsOpen, type OpenOrderStatus } from './open-order.js';
+import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
+
+/** Most single-symbol quote requests in flight when the provider has no batch path. */
+const MAX_CONCURRENT_QUOTES = 8;
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -178,4 +185,184 @@ export async function expireDayOrders(
     }
   }
   return { cancelledIds, failures };
+}
+
+/**
+ * What the sweep did to one order. `stage` is the order's status when the
+ * sweep read it, so callers can announce pending settles and working fills
+ * differently.
+ */
+export type SweepOutcome =
+  | { kind: 'filled'; stage: OpenOrderStatus; row: TradeRow; trade: Trade; result: ExecuteTradeResult }
+  | { kind: 'cancelled'; stage: OpenOrderStatus; tradeId: string; gamePlayerId: string; reason: string }
+  /** A stop-limit crossed its stop; it now rests as a limit and fills on a later sweep. */
+  | { kind: 'triggered'; stage: 'working'; tradeId: string; gamePlayerId: string; triggerPrice: number }
+  /** The fill threw something unexpected; the order is still open and will be retried. */
+  | { kind: 'failed'; stage: OpenOrderStatus; tradeId: string; gamePlayerId: string; error: unknown };
+
+/**
+ * One pass over every open order in an active game, while the market is open
+ * (the caller decides that). Pending orders are filled first, at the current
+ * quote; working orders fill when {@link isTriggered} holds and, for a bracket
+ * leg, once its entry has filled. One quote per symbol, through the provider's
+ * batch path. Every fill goes through {@link fillOpenOrder}, so a bracket leg's
+ * fill cancels its sibling. An order whose fill can no longer be funded is
+ * cancelled through {@link cancelOpenOrder}.
+ *
+ * Outcomes are in processing order: every pending order before every working one.
+ * One order never blocks another: an unexpected error becomes a `failed` outcome.
+ */
+export async function sweepOpenOrders(db: Db, provider: StockProvider): Promise<SweepOutcome[]> {
+  const { games, gamePlayers, trades } = schema;
+  const open = await db
+    .select({ row: trades })
+    .from(trades)
+    .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
+    .innerJoin(games, eq(gamePlayers.gameId, games.id))
+    .where(and(orderIsOpen(), eq(games.status, 'active')));
+  if (open.length === 0) return [];
+
+  const rows = [
+    ...open.filter(({ row }) => row.status === 'pending'),
+    ...open.filter(({ row }) => row.status === 'working'),
+  ].map(({ row }) => row);
+
+  // Read once, before any fill: a bracket entry filled by this sweep arms its
+  // legs for the next one, not this one.
+  const armed = await filledParents(db, rows);
+  const eligible = rows.filter((row) => row.parentTradeId == null || armed.has(row.parentTradeId));
+
+  const quotes = await quoteSymbols(provider, [...new Set(eligible.map((row) => row.symbol))]);
+  const outcomes: SweepOutcome[] = [];
+
+  for (const row of eligible) {
+    const stage = row.status as OpenOrderStatus;
+    const quote = quotes.get(row.symbol);
+    if (quote == null) continue;
+
+    if (stage === 'working') {
+      if (!isTriggered(row, quote)) continue;
+      if (row.orderType === 'stop_limit' && row.stopTriggeredAt == null) {
+        const flipped = await db
+          .update(trades)
+          .set({ stopTriggeredAt: new Date().toISOString() })
+          .where(and(eq(trades.id, row.id), eq(trades.status, 'working'), isNull(trades.stopTriggeredAt)))
+          .returning({ id: trades.id });
+        if (flipped.length > 0) {
+          outcomes.push({ kind: 'triggered', stage, tradeId: row.id, gamePlayerId: row.gamePlayerId, triggerPrice: quote });
+        }
+        continue;
+      }
+    }
+
+    const ids = { stage, tradeId: row.id, gamePlayerId: row.gamePlayerId };
+    try {
+      // The quote is a network round-trip old, so the order may have been
+      // cancelled since `row` was read: the fill's flip is guarded on the row
+      // still being open and rolls everything back when it is not.
+      const result = await fillOpenOrder(db, row, quote);
+      outcomes.push({ kind: 'filled', stage, row, trade: result.trade, result });
+      for (const tradeId of result.cancelledSiblingIds) {
+        outcomes.push({ kind: 'cancelled', ...ids, tradeId, reason: 'OCO_SIBLING_FILLED' });
+      }
+    } catch (err) {
+      if (err instanceof TradeError && err.code === 'ORDER_NOT_WORKING') continue;
+      const reason = err instanceof TradeError ? unfillableReason(err, stage) : null;
+      if (reason == null) {
+        outcomes.push({ kind: 'failed', ...ids, error: err });
+        continue;
+      }
+      try {
+        await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason });
+        outcomes.push({ kind: 'cancelled', ...ids, reason });
+      } catch (cancelErr) {
+        // Gone already: a cancel or another fill got there first.
+        if (!(cancelErr instanceof OpenOrderNotFoundError)) {
+          outcomes.push({ kind: 'failed', ...ids, error: cancelErr });
+        }
+      }
+    }
+  }
+  return outcomes;
+}
+
+/**
+ * The cancel reason for an order the sweep can no longer fill — the player's
+ * cash or shares no longer cover it — or null when the error means something
+ * else. Pending orders keep their historical `_AT_SETTLE` suffix.
+ */
+function unfillableReason(err: TradeError, stage: OpenOrderStatus): string | null {
+  const at = stage === 'pending' ? 'SETTLE' : 'FILL';
+  switch (err.code) {
+    case 'INSUFFICIENT_FUNDS':
+    case 'INSUFFICIENT_FUNDS_AT_FILL':
+      return `INSUFFICIENT_FUNDS_AT_${at}`;
+    case 'INSUFFICIENT_SHARES':
+      return `INSUFFICIENT_SHARES_AT_${at}`;
+    default:
+      return null;
+  }
+}
+
+/** Ids of the bracket entries, among `rows`' parents, that have filled. */
+async function filledParents(db: Db, rows: TradeRow[]): Promise<Set<string>> {
+  const parentIds = [...new Set(rows.map((r) => r.parentTradeId).filter((id): id is string => id != null))];
+  if (parentIds.length === 0) return new Set();
+  const { trades } = schema;
+  const parents = await db
+    .select({ id: trades.id })
+    .from(trades)
+    .where(and(inArray(trades.id, parentIds), eq(trades.status, 'executed')));
+  return new Set(parents.map((p) => p.id));
+}
+
+/**
+ * Current price per symbol, at most {@link MAX_CONCURRENT_QUOTES} requests in
+ * flight. A symbol with no usable quote is left out, and its orders wait for
+ * the next sweep.
+ *
+ * Per symbol rather than through `getQuotes`: `CachedProvider.getQuotes` keys
+ * a fetched quote by the `symbol` the upstream returns, which need not be the
+ * ticker stored on the order, and an order whose quote is filed under another
+ * key would never fill. No upstream has a batch endpoint today, so the batch
+ * path would make the same single requests.
+ */
+async function quoteSymbols(provider: StockProvider, symbols: string[]): Promise<Map<string, number>> {
+  const prices = new Map<string, number>();
+  for (let start = 0; start < symbols.length; start += MAX_CONCURRENT_QUOTES) {
+    const chunk = symbols.slice(start, start + MAX_CONCURRENT_QUOTES);
+    const settled = await Promise.all(
+      chunk.map(async (symbol) => {
+        try {
+          return [symbol, (await provider.getQuote(symbol)).price] as const;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const entry of settled) if (entry) prices.set(entry[0], entry[1]);
+  }
+  return prices;
+}
+
+/** True when `quote` meets a working order's trigger. Bracket-leg arming is the caller's. */
+function isTriggered(row: TradeRow, quote: number): boolean {
+  const direction = row.direction as TradeDirection;
+  const crosses = (price: string | number | null, above: boolean): boolean =>
+    above ? quote >= Number(price) : quote <= Number(price);
+  switch (row.orderType as OrderType) {
+    case 'market':
+      // A bracket entry with no limit price fills on the next sweep.
+      return true;
+    case 'limit':
+      return crosses(row.limitPrice, direction === 'sell');
+    case 'stop':
+      return crosses(row.stopPrice, direction === 'buy');
+    case 'stop_limit':
+      return row.stopTriggeredAt == null
+        ? crosses(row.stopPrice, direction === 'buy')
+        : crosses(row.limitPrice, direction === 'sell');
+    case 'bracket':
+      return false;
+  }
 }

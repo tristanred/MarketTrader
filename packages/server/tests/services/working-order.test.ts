@@ -5,7 +5,6 @@ import { expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   placeWorkingOrder,
-  evaluateTriggers,
   availableCash,
   availableShares,
   listWorkingOrders,
@@ -13,7 +12,7 @@ import {
 import { TradeError } from '../../src/providers/index.js';
 import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { schema } from '../../src/db/index.js';
-import { OpenOrderNotFoundError, cancelOpenOrder, expireDayOrders } from '../../src/services/order-lifecycle.js';
+import { OpenOrderNotFoundError, cancelOpenOrder, expireDayOrders, sweepOpenOrders, type SweepOutcome } from '../../src/services/order-lifecycle.js';
 import { getOpenOrderSymbols } from '../../src/services/open-order.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
@@ -113,7 +112,7 @@ async function getSymbolQty(db: Db, gamePlayerId: string, symbol: string): Promi
  * avoid counting cross-test fills.
  */
 function ownedBy(
-  outcomes: Awaited<ReturnType<typeof import('../../src/services/working-order.js').evaluateTriggers>>,
+  outcomes: SweepOutcome[],
   gamePlayerId: string,
 ) {
   return outcomes.filter((o) =>
@@ -446,7 +445,7 @@ describe('cancelWorkingOrder', () => {
   });
 });
 
-describe('evaluateTriggers — limit', () => {
+describe('sweepOpenOrders — limit', () => {
   it('fills a limit buy when quote <= limit and credits the position', async () => {
     const { db, gamePlayerId } = await seed();
     const [order] = await placeWorkingOrder(db, {
@@ -461,7 +460,7 @@ describe('evaluateTriggers — limit', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 95 });
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
 
     expect(ownedBy(outcomes, gamePlayerId).filter((o) => o.kind === 'filled')).toHaveLength(1);
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
@@ -486,7 +485,7 @@ describe('evaluateTriggers — limit', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 105 });
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
     expect(ownedBy(outcomes, gamePlayerId)).toHaveLength(0);
   });
 
@@ -505,13 +504,13 @@ describe('evaluateTriggers — limit', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 115 });
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
     expect(ownedBy(outcomes, gamePlayerId).filter((o) => o.kind === 'filled')).toHaveLength(1);
     expect(await getCash(db, gamePlayerId)).toBe(10000 + 4 * 115);
   });
 });
 
-describe('evaluateTriggers — stop', () => {
+describe('sweepOpenOrders — stop', () => {
   it('stop sell on gap-down fills at the (lower) quote, not the stop price', async () => {
     const { db, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'AAPL', 10);
@@ -527,7 +526,7 @@ describe('evaluateTriggers — stop', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 92 });
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
     const filled = ownedBy(outcomes, gamePlayerId).filter(
       (o): o is Extract<typeof o, { kind: 'filled' }> => o.kind === 'filled',
     );
@@ -552,7 +551,7 @@ describe('evaluateTriggers — stop', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 200 }); // gap-up: needs 1000, only have 100+500=600
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
     expect(ownedBy(outcomes, gamePlayerId).some((o) => o.kind === 'cancelled')).toBe(true);
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
     expect(row?.status).toBe('cancelled');
@@ -562,7 +561,7 @@ describe('evaluateTriggers — stop', () => {
   });
 });
 
-describe('evaluateTriggers — stop_limit', () => {
+describe('sweepOpenOrders — stop_limit', () => {
   it('first cross flips stopTriggeredAt without filling', async () => {
     const { db, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'AAPL', 10);
@@ -579,7 +578,7 @@ describe('evaluateTriggers — stop_limit', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 99 }); // stop crossed but no fill since 99 < 95-limit-for-sell
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
     expect(ownedBy(outcomes, gamePlayerId).some((o) => o.kind === 'triggered')).toBe(true);
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, order!.id));
     expect(row?.status).toBe('working');
@@ -587,12 +586,12 @@ describe('evaluateTriggers — stop_limit', () => {
 
     // Next tick: price recovers above limit → fills
     provider.setQuote('AAPL', { price: 96 });
-    const o2 = await evaluateTriggers(db, provider);
+    const o2 = await sweepOpenOrders(db, provider);
     expect(ownedBy(o2, gamePlayerId).filter((o) => o.kind === 'filled')).toHaveLength(1);
   });
 });
 
-describe('evaluateTriggers — bracket', () => {
+describe('sweepOpenOrders — bracket', () => {
   let env: { db: Db; gamePlayerId: string };
   beforeEach(async () => {
     env = await seed({ cash: 100000 });
@@ -619,7 +618,7 @@ describe('evaluateTriggers — bracket', () => {
     const provider = new MockStockProvider();
     // Tick 1: only parent eligible to fill at 95
     provider.setQuote('AAPL', { price: 95 });
-    let outcomes = await evaluateTriggers(db, provider);
+    let outcomes = await sweepOpenOrders(db, provider);
     expect(ownedBy(outcomes, gamePlayerId).filter((o) => o.kind === 'filled')).toHaveLength(1);
     const [parentRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, parent.id));
     expect(parentRow?.status).toBe('executed');
@@ -628,7 +627,7 @@ describe('evaluateTriggers — bracket', () => {
 
     // Tick 2: price spikes to 121 → TP fills, SL cancels via OCO
     provider.setQuote('AAPL', { price: 121 });
-    outcomes = await evaluateTriggers(db, provider);
+    outcomes = await sweepOpenOrders(db, provider);
     const filled = ownedBy(outcomes, gamePlayerId).filter((o) => o.kind === 'filled');
     expect(filled).toHaveLength(1);
     [tpRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, tp.id));
@@ -657,14 +656,14 @@ describe('evaluateTriggers — bracket', () => {
     const provider = new MockStockProvider();
     // Entry buy fills at 95 → player now holds 10 shares.
     provider.setQuote('BRKT', { price: 95 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     const [parentRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, parent.id));
     expect(parentRow?.status).toBe('executed');
     expect(await getSymbolQty(db, gamePlayerId, 'BRKT')).toBe(10);
 
     // TP sell fills at 121 → position must return to flat (0 shares).
     provider.setQuote('BRKT', { price: 121 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     const [tpRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, tp.id));
     expect(tpRow?.status).toBe('executed');
 
@@ -698,14 +697,14 @@ describe('evaluateTriggers — bracket', () => {
     const provider = new MockStockProvider();
     // Entry sell fills at 100 and closes the position.
     provider.setQuote('SHRT', { price: 100 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     const [parentRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, parent.id));
     expect(parentRow?.status).toBe('executed');
     expect(await getHolding(db, gamePlayerId, 'SHRT')).toBeUndefined();
 
     // TP buy-to-cover fills at 79 → buys back the 10 shares.
     provider.setQuote('SHRT', { price: 79 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     const [tpRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, tp.id));
     expect(tpRow?.status).toBe('executed');
     expect(await getSymbolQty(db, gamePlayerId, 'SHRT')).toBe(10);
@@ -735,7 +734,7 @@ describe('evaluateTriggers — bracket', () => {
   });
 });
 
-describe('evaluateTriggers — sells of reserved shares', () => {
+describe('sweepOpenOrders — sells of reserved shares', () => {
   const stopSell = (db: Db, gamePlayerId: string, symbol: string, quantity: number) =>
     placeWorkingOrder(db, {
       gamePlayerId,
@@ -754,7 +753,7 @@ describe('evaluateTriggers — sells of reserved shares', () => {
     const provider = new MockStockProvider();
     provider.setQuote('PRTL', { price: 39 });
 
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
 
     expect(await getHolding(db, gamePlayerId, 'PRTL')).toMatchObject({
       quantity: 6,
@@ -771,7 +770,7 @@ describe('evaluateTriggers — sells of reserved shares', () => {
     const provider = new MockStockProvider();
     provider.setQuote('FULL', { price: 39 });
 
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
 
     expect(await getHolding(db, gamePlayerId, 'FULL')).toBeUndefined();
     expect(await getCash(db, gamePlayerId)).toBe(10000 + 10 * 39);
@@ -793,7 +792,7 @@ describe('evaluateTriggers — sells of reserved shares', () => {
     const provider = new MockStockProvider();
     provider.setQuote('TWOS', { price: 39 });
 
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
 
     expect(await getHolding(db, gamePlayerId, 'TWOS')).toMatchObject({ quantity: 6, reservedQuantity: 5 });
     expect(await availableShares(db, gamePlayerId, 'TWOS')).toBe(1);
@@ -815,7 +814,7 @@ describe('evaluateTriggers — sells of reserved shares', () => {
     const tp = orders.find((o) => o.bracketRole === 'take_profit')!;
     const provider = new MockStockProvider();
     provider.setQuote('LEGS', { price: 100 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     // The player commits the bracket's shares to a separate limit sell.
     await placeWorkingOrder(db, {
       gamePlayerId,
@@ -828,10 +827,11 @@ describe('evaluateTriggers — sells of reserved shares', () => {
     });
 
     provider.setQuote('LEGS', { price: 121 });
-    const outcomes = ownedBy(await evaluateTriggers(db, provider), gamePlayerId);
+    const outcomes = ownedBy(await sweepOpenOrders(db, provider), gamePlayerId);
 
     expect(outcomes).toContainEqual({
       kind: 'cancelled',
+      stage: 'working',
       tradeId: tp.id,
       reason: 'INSUFFICIENT_SHARES_AT_FILL',
       gamePlayerId,
@@ -854,7 +854,7 @@ describe('evaluateTriggers — sells of reserved shares', () => {
     const provider = new MockStockProvider();
     provider.setQuote('BRKF', { price: 39 });
 
-    const outcomes = await evaluateTriggers(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
 
     const failed = ownedBy(outcomes, broken.gamePlayerId);
     expect(failed).toHaveLength(1);

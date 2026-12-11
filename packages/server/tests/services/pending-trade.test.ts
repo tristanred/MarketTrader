@@ -5,13 +5,12 @@ import { expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   reservePendingTrade,
-  settlePendingTrades,
   listPendingTrades,
 } from '../../src/services/pending-trade.js';
 import { TradeError } from '../../src/providers/index.js';
 import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { schema } from '../../src/db/index.js';
-import { OpenOrderNotFoundError, cancelOpenOrder } from '../../src/services/order-lifecycle.js';
+import { OpenOrderNotFoundError, cancelOpenOrder, sweepOpenOrders } from '../../src/services/order-lifecycle.js';
 
 type TestDb = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -218,7 +217,7 @@ describe('cancelPendingTrade', () => {
   });
 });
 
-describe('settlePendingTrades', () => {
+describe('sweepOpenOrders — pending orders', () => {
   let env: { db: Awaited<ReturnType<typeof seed>>['db']; gamePlayerId: string };
   beforeEach(async () => {
     env = await seed();
@@ -236,7 +235,7 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 90 }); // cheaper at open → refund
 
-    await settlePendingTrades(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const [player] = await db
       .select({ cash: schema.gamePlayers.cashBalance })
@@ -266,7 +265,7 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 200 }); // 5*200 = 1000 > 0 + 500
 
-    await settlePendingTrades(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const [player] = await db
       .select({ cash: schema.gamePlayers.cashBalance })
@@ -294,11 +293,13 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('SETA', { price: 200 });
 
-    const outcomes = await settlePendingTrades(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
 
     expect(outcomes).toContainEqual({
       kind: 'cancelled',
-      pendingId: pending.id,
+      stage: 'pending',
+      tradeId: pending.id,
+      gamePlayerId,
       reason: 'INSUFFICIENT_FUNDS_AT_SETTLE',
     });
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
@@ -317,11 +318,11 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('SETB', { price: 90 });
 
-    const outcomes = await settlePendingTrades(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
 
-    const mine = outcomes.find((o) => o.kind === 'executed' && o.trade.id === pending.id);
-    expect(mine?.kind).toBe('executed');
-    if (mine?.kind !== 'executed') throw new Error('expected an executed outcome');
+    const mine = outcomes.find((o) => o.kind === 'filled' && o.trade.id === pending.id);
+    expect(mine?.kind).toBe('filled');
+    if (mine?.kind !== 'filled') throw new Error('expected an executed outcome');
     expect(mine.trade).toMatchObject({ symbol: 'SETB', direction: 'buy', quantity: 5, price: 90 });
     expect(mine.result.distinctSymbols).toBe(1);
 
@@ -359,7 +360,7 @@ describe('settlePendingTrades', () => {
     provider.setError('SETC', 'PROVIDER_ERROR');
     provider.setQuote('SETD', { price: 10 });
 
-    await settlePendingTrades(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const [stuckRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, stuck.id));
     const [fineRow] = await db.select().from(schema.trades).where(eq(schema.trades.id, fine.id));
@@ -385,7 +386,7 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 120 });
 
-    await settlePendingTrades(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const [player] = await db
       .select({ cash: schema.gamePlayers.cashBalance })
@@ -408,7 +409,7 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('SETE', { price: 120 });
 
-    await settlePendingTrades(db, provider);
+    await sweepOpenOrders(db, provider);
 
     expect(await holdingOf(db, gamePlayerId)).toBeUndefined();
   });
@@ -432,11 +433,11 @@ describe('settlePendingTrades', () => {
     const provider = new MockStockProvider();
     provider.setQuote('SETF', { price: 120 });
 
-    const outcomes = await settlePendingTrades(db, provider);
+    const outcomes = await sweepOpenOrders(db, provider);
 
-    const failed = outcomes.find((o) => o.kind === 'failed' && o.pendingId === brokenOrder.id);
+    const failed = outcomes.find((o) => o.kind === 'failed' && o.tradeId === brokenOrder.id);
     expect(failed?.kind === 'failed' && failed.error).toBeInstanceOf(HoldingInvariantError);
-    expect(outcomes.some((o) => o.kind === 'executed' && o.trade.id === fineOrder.id)).toBe(true);
+    expect(outcomes.some((o) => o.kind === 'filled' && o.trade.id === fineOrder.id)).toBe(true);
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, brokenOrder.id));
     expect(row?.status).toBe('pending');
     // Clean up: the shared database must not keep an order that can never settle.

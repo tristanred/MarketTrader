@@ -1,6 +1,7 @@
-import { and, eq, inArray, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, ne, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
+import type { HoldingsTx } from './holdings.js';
 
 /**
  * `trades.status` values of an order that is still open: `working` (resting
@@ -35,4 +36,26 @@ export async function getOpenOrderSymbols(db: Pick<Db, 'selectDistinct'>): Promi
     .innerJoin(games, eq(gamePlayers.gameId, games.id))
     .where(and(eq(games.status, 'active'), orderIsOpen()));
   return rows.map((r) => r.symbol);
+}
+
+/**
+ * One-cancels-other: cancels the open legs of bracket `parentTradeId` other
+ * than `filledLegId` (`OCO_SIBLING_FILLED`). Legs reserve nothing at
+ * placement, so there is nothing to release. Call it inside the fill's
+ * transaction, after the filled leg's own flip.
+ *
+ * @returns the cancelled ids.
+ */
+export async function cancelOcoSiblings(
+  tx: HoldingsTx,
+  parentTradeId: string,
+  filledLegId: string,
+): Promise<string[]> {
+  const { trades } = schema;
+  const cancelled = await tx
+    .update(trades)
+    .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'OCO_SIBLING_FILLED' })
+    .where(and(eq(trades.parentTradeId, parentTradeId), ne(trades.id, filledLegId), orderIsOpen()))
+    .returning({ id: trades.id });
+  return cancelled.map((c) => c.id);
 }

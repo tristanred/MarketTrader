@@ -6,10 +6,9 @@ import { MockStockProvider } from '../helpers/mock-provider.js';
 import { nextSessionClose } from '../../src/services/market-calendar.js';
 import {
   placeWorkingOrder,
-  evaluateTriggers,
 } from '../../src/services/working-order.js';
 import { schema } from '../../src/db/index.js';
-import { expireDayOrders } from '../../src/services/order-lifecycle.js';
+import { expireDayOrders, sweepOpenOrders } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -157,7 +156,7 @@ describe('expiring a day bracket whose entry already filled', () => {
 
     const provider = new MockStockProvider();
     provider.setQuote('BRKX', { price: 95 });
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const qtyAfterEntry = await qtyOf(db, gamePlayerId, 'BRKX');
     const cashAfterEntry = await cashOf(db, gamePlayerId);

@@ -111,9 +111,9 @@ describe('order lifecycle — rules that live in one path only', () => {
     return { entry: entry!, tp: tp!, sl: sl! };
   }
 
-  // Defect A: one-cancels-other is an invariant of a bracket, but only the
-  // trigger worker applies it.
-  it.fails('force-executing an armed bracket leg cancels its sibling', async () => {
+  // One-cancels-other is an invariant of a bracket. It used to be applied by
+  // the trigger worker only, after the fill had committed.
+  it('force-executing an armed bracket leg cancels its sibling', async () => {
     const { gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     const { entry, tp, sl } = await placeBracket(gamePlayerId, symbol);

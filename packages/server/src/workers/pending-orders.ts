@@ -4,9 +4,7 @@ import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
-import { settlePendingTrades } from '../services/pending-trade.js';
-import { evaluateTriggers } from '../services/working-order.js';
-import { expireDayOrders } from '../services/order-lifecycle.js';
+import { expireDayOrders, sweepOpenOrders } from '../services/order-lifecycle.js';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import type { GameClientRegistry } from '../ws/registry.js';
@@ -22,10 +20,10 @@ import type { MarketState, TradeDirection } from '@markettrader/shared';
  *  1. Expire day-TIF orders whose `expiresAt` has passed (always; not gated on
  *     market state — a day order that died overnight should be cancelled at
  *     the next tick regardless of whether the market is currently open).
- *  2. Settle market-hours pending orders (existing behaviour; gated on market open).
- *  3. Evaluate triggers for resting limit/stop/bracket orders (gated on market
- *     open — we don't fire stops on stale data when the market is closed).
- *  4. Broadcast `trade_executed`, `order_cancelled`, `order_triggered` events
+ *  2. Sweep open orders ({@link sweepOpenOrders}): settle pending orders, then
+ *     fill triggered working ones (gated on market open — we don't fire stops
+ *     on stale data when the market is closed).
+ *  3. Broadcast `trade_executed`, `order_cancelled`, `order_triggered` events
  *     and a per-game `leaderboard_update`.
  * `config` is read every tick, so the live extended-hours policy applies at once.
  */
@@ -63,20 +61,22 @@ export async function runPendingOrdersTick(deps: {
   const marketOpen =
     state != null && isTradingOpen(state, deps.config.get('MARKET_HOURS_INCLUDE_EXTENDED'));
 
-  const settleOutcomes = marketOpen ? await settlePendingTrades(db, provider) : [];
-  const triggerOutcomes = marketOpen ? await evaluateTriggers(db, provider) : [];
+  const outcomes = marketOpen ? await sweepOpenOrders(db, provider) : [];
+  // The sweep reports every pending order before every working one, and the
+  // two are announced differently: a settle is neither metered nor announced
+  // when it cancels.
+  const settleOutcomes = outcomes.filter((o) => o.stage === 'pending');
+  const triggerOutcomes = outcomes.filter((o) => o.stage === 'working');
 
   // Before the early return below: an order that cannot settle or fill must
   // be reported even when nothing is listening for broadcasts.
-  for (const o of settleOutcomes) {
-    if (o.kind === 'failed') {
-      logger?.error({ err: o.error, tradeId: o.pendingId }, 'pending order failed to settle; left pending');
-    }
-  }
-  for (const o of triggerOutcomes) {
-    if (o.kind === 'failed') {
-      logger?.error({ err: o.error, tradeId: o.tradeId }, 'working order failed to fill; left working');
-    }
+  for (const o of outcomes) {
+    if (o.kind !== 'failed') continue;
+    const message =
+      o.stage === 'pending'
+        ? 'pending order failed to settle; left pending'
+        : 'working order failed to fill; left working';
+    logger?.error({ err: o.error, tradeId: o.tradeId }, message);
   }
 
   if (!registry && !bus) return;
@@ -98,7 +98,7 @@ export async function runPendingOrdersTick(deps: {
 
   // Broadcasts: settled market-pending fills.
   for (const o of settleOutcomes) {
-    if (o.kind !== 'executed') continue;
+    if (o.kind !== 'filled') continue;
     const player = await resolvePlayer(o.trade.gamePlayerId);
     if (!player) continue;
     gameIdsTouched.add(player.gameId);
@@ -156,8 +156,7 @@ export async function runPendingOrdersTick(deps: {
     // triggered), so the metric tracks it directly rather than inventing one.
     meters.pendingOrdersSettled.add(1, { outcome: o.kind });
 
-    const gamePlayerId =
-      o.kind === 'filled' ? o.row.gamePlayerId : o.gamePlayerId;
+    const gamePlayerId = o.kind === 'filled' ? o.row.gamePlayerId : o.gamePlayerId;
     const player = await resolvePlayer(gamePlayerId);
     if (!player) continue;
     gameIdsTouched.add(player.gameId);

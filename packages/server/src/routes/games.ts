@@ -12,10 +12,7 @@ import { getLeaderboardHistory } from '../services/leaderboard-history.js';
 import type { EventBus } from '../events/bus.js';
 import { checkGameBounds } from '../services/game-bounds.js';
 import type { Limits } from '../limits/index.js';
-import { LIMIT_CATALOGUE } from '../limits/catalogue.js';
 import { rateLimitFor } from '../limits/rate.js';
-import { countOf, oldestCounted } from '../limits/quota-counts.js';
-import { secondsUntilWindowFrees } from '../limits/enforce.js';
 
 const browseQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).optional().default(20),
@@ -61,12 +58,8 @@ const createGameSchema = z
  * so `POST /games` runs these too.
  */
 async function enforceSeatLimits(db: Db, limits: Limits, request: FastifyRequest, userId: string): Promise<void> {
-  const now = Date.now();
-  await limits.enforcer.enforce(request, 'activeGamesJoined', () => countOf('activeGamesJoined', db, { userId }, now));
-  await limits.enforcer.enforce(request, 'gamesJoined', () => countOf('gamesJoined', db, { userId }, now), {
-    retryAfter: async () =>
-      secondsUntilWindowFrees(await oldestCounted('gamesJoined', db, { userId }, now), LIMIT_CATALOGUE.gamesJoined.windowMs, now),
-  });
+  await limits.enforcer.enforceCount(request, 'activeGamesJoined', db, { userId });
+  await limits.enforcer.enforceCount(request, 'gamesJoined', db, { userId });
 }
 
 /**
@@ -156,21 +149,8 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
       // retries on a unique-constraint error, which would abort a Postgres
       // transaction. The only overshoot this allows is one user racing
       // their own concurrent creates.
-      const now = Date.now();
-      await limits.enforcer.enforce(request, 'activeGamesOwned', () => countOf('activeGamesOwned', db, { userId }, now));
-      await limits.enforcer.enforce(
-        request,
-        'gamesCreated',
-        () => countOf('gamesCreated', db, { userId }, now),
-        {
-          retryAfter: async () =>
-            secondsUntilWindowFrees(
-              await oldestCounted('gamesCreated', db, { userId }, now),
-              LIMIT_CATALOGUE.gamesCreated.windowMs,
-              now,
-            ),
-        },
-      );
+      await limits.enforcer.enforceCount(request, 'activeGamesOwned', db, { userId });
+      await limits.enforcer.enforceCount(request, 'gamesCreated', db, { userId });
       await enforceSeatLimits(db, limits, request, userId);
 
       // The unique index on invite_code makes a collision a hard failure

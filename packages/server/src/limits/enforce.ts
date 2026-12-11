@@ -1,7 +1,16 @@
 import type { FastifyRequest } from 'fastify';
 import type { LimitKey } from '@markettrader/shared';
+import { LIMIT_CATALOGUE } from './catalogue.js';
 import { LimitExceededError } from './errors.js';
+import { countOf, oldestCounted, type Reader, type RowKey, type ScopeIds } from './quota-counts.js';
 import { subjectOf, type LimitResolver, type LimitSubject } from './resolver.js';
+
+/**
+ * Keys whose count lives outside the database — a process-memory counter or a
+ * rate-limit store — so the caller supplies it. Keys counted from rows go
+ * through {@link LimitEnforcer.enforceCount}, which owns their count.
+ */
+export type CallerCountedKey = Exclude<LimitKey, RowKey>;
 
 /** Called once per denial. The usage tracker is the real recorder. */
 export type DenialRecorder = (subject: LimitSubject, key: LimitKey | string) => void;
@@ -30,7 +39,9 @@ export function secondsUntilWindowFrees(
 
 /**
  * Applies quota and concurrent limits at their call sites. Resolves first, so an
- * unlimited subject (admin, limits off) never pays for the count query.
+ * unlimited subject (admin, limits off) never pays for the count query. A key
+ * counted from rows is enforced by naming it and its scope ({@link enforceCount});
+ * its count and `Retry-After` come from `LIMIT_COUNTS`, never from the caller.
  */
 export class LimitEnforcer {
   constructor(
@@ -38,10 +49,46 @@ export class LimitEnforcer {
     private readonly recordDenial: DenialRecorder = () => {},
   ) {}
 
+  /**
+   * Throws {@link LimitExceededError} when the rows `key` counts for `ids` have
+   * already reached the request's limit, with `Retry-After` for a windowed key.
+   * `reader` is the app `db`, or the insert's transaction where there is one.
+   */
+  enforceCount<K extends RowKey>(
+    request: FastifyRequest,
+    key: K,
+    reader: Reader,
+    ids: ScopeIds<K>,
+  ): Promise<void> {
+    return this.enforceCountFor(subjectOf(request), key, reader, ids);
+  }
+
+  /** Same as {@link LimitEnforcer.enforceCount} for a subject not tied to a request. */
+  enforceCountFor<K extends RowKey>(
+    subject: LimitSubject,
+    key: K,
+    reader: Reader,
+    ids: ScopeIds<K>,
+  ): Promise<void> {
+    const now = Date.now();
+    const windowMs = LIMIT_CATALOGUE[key].windowMs;
+    return this.check(
+      subject,
+      key,
+      () => countOf(key, reader, ids, now),
+      windowMs === null
+        ? {}
+        : {
+            retryAfter: async () =>
+              secondsUntilWindowFrees(await oldestCounted(key, reader, ids, now), windowMs, now),
+          },
+    );
+  }
+
   /** Throws {@link LimitExceededError} when `count()` has already reached the request's limit. */
   enforce(
     request: FastifyRequest,
-    key: LimitKey,
+    key: CallerCountedKey,
     count: () => Promise<number>,
     opts?: EnforceOptions,
   ): Promise<void> {
@@ -49,11 +96,20 @@ export class LimitEnforcer {
   }
 
   /** Same as {@link LimitEnforcer.enforce} for a subject not tied to a request. */
-  async enforceFor(
+  enforceFor(
+    subject: LimitSubject,
+    key: CallerCountedKey,
+    count: () => Promise<number>,
+    opts: EnforceOptions = {},
+  ): Promise<void> {
+    return this.check(subject, key, count, opts);
+  }
+
+  private async check(
     subject: LimitSubject,
     key: LimitKey,
     count: () => Promise<number>,
-    opts: EnforceOptions = {},
+    opts: EnforceOptions,
   ): Promise<void> {
     const resolved = await this.resolver.resolve(subject, key);
     if (resolved.max === null) return;

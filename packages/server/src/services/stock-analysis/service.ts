@@ -19,7 +19,6 @@ import type { Limits } from '../../limits/index.js';
 import type { LimitSubject } from '../../limits/resolver.js';
 import type { RequestAccount } from '../../limits/account.js';
 import { LIMIT_CATALOGUE } from '../../limits/catalogue.js';
-import { secondsUntilWindowFrees } from '../../limits/enforce.js';
 import { LimitExceededError } from '../../limits/errors.js';
 import { countOf, oldestCounted, toSqlTimestamp } from '../../limits/quota-counts.js';
 import type { StockProvider } from '../../providers/interface.js';
@@ -248,14 +247,7 @@ export class StockAnalysisService {
     const { db, limits } = this.deps;
     const userId = caller.account.id;
     const now = Date.now();
-    await limits.enforcer.enforceFor(caller, 'stockAnalyses', () => countOf('stockAnalyses', db, { userId }, now), {
-      retryAfter: async () =>
-        secondsUntilWindowFrees(
-          await oldestCounted('stockAnalyses', db, { userId }, now),
-          LIMIT_CATALOGUE.stockAnalyses.windowMs,
-          now,
-        ),
-    });
+    await limits.enforcer.enforceCountFor(caller, 'stockAnalyses', db, { userId });
 
     // The caller holds a busy mark; every other one is a leader mid-check or generating.
     const ceiling = await this.ceiling(now, this.busyUsers.size - 1);

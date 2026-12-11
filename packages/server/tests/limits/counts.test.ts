@@ -9,6 +9,7 @@ import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { FakeLlmClient } from '../helpers/fake-llm.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { UsageTracker } from '../../src/limits/usage-tracker.js';
+import { LIMIT_CATALOGUE } from '../../src/limits/catalogue.js';
 import { schema } from '../../src/db/index.js';
 
 type Db = Awaited<ReturnType<typeof createTestAppWithDb>>['db'];
@@ -88,9 +89,22 @@ describe('limit counts: the admin figure is the enforced count', () => {
     expect(res.statusCode).toBe(200);
   }
 
+  /**
+   * A windowed refusal waits for the oldest counted row to leave the window. Every
+   * counted row in these cases is minutes old, so that is nearly the whole window.
+   */
   function expectRefused(res: LightMyRequestResponse, key: LimitKey): void {
     expect(res.statusCode, res.body).toBeOneOf([409, 429]);
-    expect(res.json<LimitExceededBody>()).toMatchObject({ code: 'LIMIT_EXCEEDED', limit: key });
+    const body = res.json<LimitExceededBody>();
+    expect(body).toMatchObject({ code: 'LIMIT_EXCEEDED', limit: key });
+    const windowMs = LIMIT_CATALOGUE[key].windowMs;
+    if (windowMs === null) {
+      expect(res.headers['retry-after']).toBeUndefined();
+      return;
+    }
+    expect(Number(res.headers['retry-after'])).toBe(body.retryAfterSeconds);
+    expect(body.retryAfterSeconds).toBeLessThanOrEqual(windowMs / 1000);
+    expect(body.retryAfterSeconds).toBeGreaterThan(windowMs / 1000 - 600);
   }
 
   /** Refused at an override of exactly `n`, admitted at `n + 1`. */

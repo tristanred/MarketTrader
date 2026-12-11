@@ -7,7 +7,6 @@ import { schema } from '../db/index.js';
 import type { Watchlist } from '@markettrader/shared';
 import type { Limits } from '../limits/index.js';
 import { withPrivilegedIp } from '../limits/rate.js';
-import { countOf } from '../limits/quota-counts.js';
 
 const nameSchema = z
   .string()
@@ -182,7 +181,7 @@ export function watchlistRoutes(db: Db, limits: Limits) {
 
       // Checked only on the branch that inserts, so a user at the cap can still
       // fetch an existing list by name above.
-      await limits.enforcer.enforce(request, 'watchlists', () => countOf('watchlists', db, { userId }));
+      await limits.enforcer.enforceCount(request, 'watchlists', db, { userId });
 
       const [row] = await db.insert(watchlists).values({ userId, name }).returning();
       if (!row) return reply.status(500).send({ error: 'Failed to create watchlist' });
@@ -274,9 +273,7 @@ export function watchlistRoutes(db: Db, limits: Limits) {
         if (!existing) return reply.status(404).send({ error: 'Watchlist not found' });
 
         if (!existing.symbols.includes(symbol)) {
-          await limits.enforcer.enforce(request, 'watchlistItems', () =>
-            countOf('watchlistItems', db, { watchlistId }),
-          );
+          await limits.enforcer.enforceCount(request, 'watchlistItems', db, { watchlistId });
           try {
             await db.insert(watchlistItems).values({ watchlistId, symbol });
           } catch {

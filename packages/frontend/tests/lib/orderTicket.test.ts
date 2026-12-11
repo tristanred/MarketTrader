@@ -1,0 +1,253 @@
+import { describe, it, expect } from 'vitest';
+import {
+  allowedOrderTypes,
+  describeOutcome,
+  evaluateOrderTicket,
+  nextQuantity,
+  prefillPrices,
+  toPlaceTradeRequest,
+  type OrderTicketDraft,
+  type OrderTicketPosition,
+} from '../../src/lib/orderTicket';
+
+const draft = (over: Partial<OrderTicketDraft> = {}): OrderTicketDraft => ({
+  direction: 'buy',
+  orderType: 'market',
+  timeInForce: 'day',
+  quantity: null,
+  limitPrice: '',
+  stopPrice: '',
+  takeProfitPrice: '',
+  stopLossPrice: '',
+  ...over,
+});
+
+const position = (over: Partial<OrderTicketPosition> = {}): OrderTicketPosition => ({
+  cashBalance: 100_000,
+  availableShares: 50,
+  quotePrice: 100,
+  ...over,
+});
+
+const evaluate = (over: Partial<OrderTicketDraft> = {}, pos: Partial<OrderTicketPosition> = {}) =>
+  evaluateOrderTicket(draft(over), position(pos), 0);
+
+describe('price fields', () => {
+  it.each([
+    ['market', {}, true],
+    ['limit', { limitPrice: '100.00' }, true],
+    ['limit', { limitPrice: '' }, false],
+    ['limit', { limitPrice: '0' }, false],
+    ['stop', { stopPrice: '120' }, true],
+    ['stop', { stopPrice: '0' }, false],
+    ['stop_limit', { stopPrice: '0', limitPrice: '0' }, false],
+    ['stop_limit', { stopPrice: '100', limitPrice: '0' }, false],
+    ['stop_limit', { stopPrice: '100', limitPrice: '101' }, true],
+    ['bracket', { takeProfitPrice: '110', stopLossPrice: '90' }, true],
+    ['bracket', { takeProfitPrice: '110', stopLossPrice: '' }, false],
+    ['bracket', { takeProfitPrice: '90', stopLossPrice: '100' }, false],
+    ['bracket', { takeProfitPrice: '100', stopLossPrice: '100' }, false],
+  ] as const)('a %s buy with %j is ready: %s', (orderType, prices, ready) => {
+    expect(evaluate({ orderType, ...prices }).ready).toBe(ready);
+  });
+
+  it('flags a non-positive required limit, but not an empty one', () => {
+    expect(evaluate({ orderType: 'limit', limitPrice: '0' }).fields.limitPrice.invalid).toBe(true);
+    expect(evaluate({ orderType: 'limit', limitPrice: '' }).fields.limitPrice.invalid).toBe(false);
+    expect(evaluate({ orderType: 'stop', stopPrice: '-1' }).fields.stopPrice.invalid).toBe(true);
+  });
+
+  it('shows the fields each order type uses', () => {
+    const shown = (orderType: OrderTicketDraft['orderType']) => {
+      const { fields } = evaluate({ orderType });
+      return Object.entries(fields)
+        .filter(([, f]) => f.shown)
+        .map(([name]) => name);
+    };
+    expect(shown('market')).toEqual([]);
+    expect(shown('limit')).toEqual(['limitPrice']);
+    expect(shown('stop')).toEqual(['stopPrice']);
+    expect(shown('stop_limit')).toEqual(['limitPrice', 'stopPrice']);
+    expect(shown('bracket')).toEqual(['limitPrice', 'takeProfitPrice', 'stopLossPrice']);
+  });
+
+  it.each([
+    ['buy', '90', '100', 'Take profit must be greater than stop loss for a long bracket.'],
+    ['buy', '110', '90', null],
+    ['sell', '110', '90', 'Take profit must be less than stop loss for a short bracket.'],
+    ['sell', '90', '110', null],
+  ] as const)('a %s bracket with take profit %s and stop loss %s: %s', (direction, tp, sl, error) => {
+    const ticket = evaluate({ orderType: 'bracket', direction, takeProfitPrice: tp, stopLossPrice: sl });
+    expect(ticket.bracketError).toBe(error);
+    expect(ticket.ready).toBe(error === null);
+  });
+});
+
+describe('sizing', () => {
+  it('caps a sell at the shares no order holds', () => {
+    expect(evaluate({ direction: 'sell' }, { availableShares: 20 }).maxQuantity).toBe(20);
+  });
+
+  it('cannot sell with no free shares, and says so through ready', () => {
+    const ticket = evaluate({ direction: 'sell' }, { availableShares: 0 });
+    expect(ticket.maxQuantity).toBe(0);
+    expect(ticket.quantity).toBe(1);
+    expect(ticket.ready).toBe(false);
+  });
+
+  it('cannot size a buy before the first quote', () => {
+    const ticket = evaluate({}, { quotePrice: undefined });
+    expect(ticket.maxQuantity).toBe(0);
+    expect(ticket.total).toBeUndefined();
+  });
+
+  it('holds the commission back from the cash a buy may spend', () => {
+    const ticket = evaluateOrderTicket(draft({ quantity: 2 }), position({ cashBalance: 1_005 }), 10);
+    expect(ticket.maxQuantity).toBe(9);
+    expect(ticket.total).toBe(210);
+  });
+
+  it('clamps the draft quantity into [1, max]', () => {
+    expect(evaluate({ direction: 'sell', quantity: 80 }).quantity).toBe(50);
+    expect(evaluate({ quantity: 0 }).quantity).toBe(1);
+    expect(evaluate({ quantity: null }).quantity).toBe(1);
+  });
+});
+
+describe('sizing buttons', () => {
+  const at = (quantity: number | null, maxQuantity = 1_000) => ({
+    draftQuantity: quantity,
+    ticket: { quantity: Math.min(Math.max(1, quantity ?? 1), Math.max(1, maxQuantity)), maxQuantity },
+  });
+
+  it.each([
+    ['the first add jumps to its amount', at(null), { kind: 'add', shares: 25 }, 25],
+    ['later adds add', at(25), { kind: 'add', shares: 25 }, 50],
+    ['a different increment adds too', at(25), { kind: 'add', shares: 10 }, 35],
+    ['a typed quantity counts as sized', at(3), { kind: 'add', shares: 25 }, 28],
+    ['the first add is still capped', at(null, 50), { kind: 'add', shares: 100 }, 50],
+    ['25% of the max', at(null, 50), { kind: 'fraction', of: 0.25 }, 12],
+    ['a fraction never goes below 1', at(null, 3), { kind: 'fraction', of: 0.25 }, 1],
+    ['max', at(null, 50), { kind: 'max' }, 50],
+    ['max with nothing affordable', at(null, 0), { kind: 'max' }, 1],
+  ] as const)('%s', (_name, { draftQuantity, ticket }, action, expected) => {
+    expect(nextQuantity(draftQuantity, ticket, action)).toBe(expected);
+  });
+});
+
+describe('allowedOrderTypes', () => {
+  it('always offers market, and stop-limit only with both gates', () => {
+    expect(allowedOrderTypes({ allowLimitOrders: false, allowStopOrders: false, allowBracketOrders: false })).toEqual([
+      'market',
+    ]);
+    expect(allowedOrderTypes({ allowLimitOrders: true, allowStopOrders: false, allowBracketOrders: true })).toEqual([
+      'market',
+      'limit',
+      'bracket',
+    ]);
+    expect(allowedOrderTypes({ allowLimitOrders: true, allowStopOrders: true, allowBracketOrders: true })).toEqual([
+      'market',
+      'limit',
+      'stop',
+      'stop_limit',
+      'bracket',
+    ]);
+  });
+});
+
+describe('prefillPrices', () => {
+  const empty = { limitPrice: '', stopPrice: '', takeProfitPrice: '', stopLossPrice: '' };
+
+  it('fills a new type’s empty fields from the quote', () => {
+    expect(prefillPrices('limit', 'buy', 100, empty)).toEqual({ limitPrice: '100.00' });
+    expect(prefillPrices('stop_limit', 'buy', 100, empty)).toEqual({ limitPrice: '100.00', stopPrice: '100.00' });
+    expect(prefillPrices('bracket', 'buy', 100, empty)).toEqual({ takeProfitPrice: '105.00', stopLossPrice: '95.00' });
+    expect(prefillPrices('bracket', 'sell', 100, empty)).toEqual({ takeProfitPrice: '95.00', stopLossPrice: '105.00' });
+  });
+
+  it('leaves what the player typed, and fills nothing without a quote', () => {
+    expect(prefillPrices('limit', 'buy', 100, { ...empty, limitPrice: '90' })).toEqual({});
+    expect(prefillPrices('limit', 'buy', undefined, empty)).toEqual({});
+    expect(prefillPrices('market', 'buy', 100, empty)).toEqual({});
+  });
+});
+
+describe('toPlaceTradeRequest', () => {
+  const request = (over: Partial<OrderTicketDraft>) => {
+    const d = draft(over);
+    return toPlaceTradeRequest('AAPL', d, evaluateOrderTicket(d, position(), 0));
+  };
+
+  it('sends a limit buy with its limit and term', () => {
+    expect(request({ orderType: 'limit', limitPrice: '95', timeInForce: 'gtc' })).toEqual({
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 95,
+    });
+  });
+
+  it('sends only the prices the order type uses', () => {
+    expect(request({ orderType: 'market', limitPrice: '95', stopPrice: '90' })).not.toHaveProperty('limitPrice');
+    expect(request({ orderType: 'stop', limitPrice: '95', stopPrice: '120' })).toMatchObject({ stopPrice: 120 });
+    expect(request({ orderType: 'stop', limitPrice: '95', stopPrice: '120' })).not.toHaveProperty('limitPrice');
+    expect(
+      request({ orderType: 'bracket', takeProfitPrice: '110', stopLossPrice: '90' }),
+    ).toEqual(expect.objectContaining({ takeProfitPrice: 110, stopLossPrice: 90 }));
+    expect(request({ orderType: 'bracket', takeProfitPrice: '110', stopLossPrice: '90' })).not.toHaveProperty(
+      'limitPrice',
+    );
+  });
+});
+
+describe('describeOutcome', () => {
+  const order = { symbol: 'AAPL', direction: 'buy', quantity: 3, orderType: 'limit', timeInForce: 'gtc' } as const;
+
+  it('describes a resting order by its type and term', () => {
+    expect(describeOutcome({ kind: 'working', orders: [] }, order, 100)).toEqual({
+      title: 'Buy 3 AAPL placed',
+      description: 'limit GTC order resting — will fill when the price condition is met.',
+    });
+    expect(
+      describeOutcome({ kind: 'working', orders: [] }, { ...order, orderType: 'stop_limit', timeInForce: 'day' }, 100)
+        .description,
+    ).toBe('stop-limit DAY order resting — will fill when the price condition is met.');
+  });
+
+  it('describes a queued order at the price the server held', () => {
+    const pending = {
+      id: 'p',
+      gamePlayerId: 'gp',
+      symbol: 'AAPL',
+      direction: 'sell',
+      quantity: 3,
+      reservedPrice: 101,
+      reservedCash: null,
+      placedAt: '2026-05-14T00:00:00Z',
+    } as const;
+    expect(describeOutcome({ kind: 'pending', pending }, { ...order, direction: 'sell' }, 100)).toEqual({
+      title: 'Sell 3 AAPL queued',
+      description: 'Order will execute at next market open (~ $303.00).',
+    });
+  });
+
+  it('describes a fill at the quote, or says the price was stale', () => {
+    const fill = {
+      id: 't',
+      gamePlayerId: 'gp',
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 3,
+      price: 100.2,
+      executedAt: '2026-05-14T00:00:00Z',
+    } as const;
+    const trade = { kind: 'executed', trade: fill, cashBalance: 0 } as const;
+    expect(describeOutcome(trade, order, 100)).toEqual({ title: 'Bought 3 AAPL', description: '~ $300.00' });
+    expect(describeOutcome(trade, order, undefined)).toEqual({ title: 'Bought 3 AAPL' });
+    expect(describeOutcome({ ...trade, priceWasStale: true, priceAgeMs: 42_400 }, order, 100).description).toBe(
+      'Filled at last known price (42s old) — live data was rate-limited.',
+    );
+  });
+});

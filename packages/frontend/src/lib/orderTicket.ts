@@ -1,0 +1,290 @@
+/**
+ * The trade ticket's rules, as plain data in and out: how many shares an order
+ * may ask for, what it is estimated to cost, which price fields are valid, the
+ * request it sends, and the copy for each outcome. No React: the dialog
+ * ({@link TradeOrderDialog}) holds the draft and renders what this returns.
+ *
+ * The price-field rules mirror the Zod refinements on `POST /games/:id/trades`
+ * (`packages/server/src/routes/trading.ts`) and `validateWorkingOrderShape`
+ * (`services/working-order.ts`). Nothing but the tests keeps them in step.
+ */
+import type {
+  OrderType,
+  PlaceTradeRequest,
+  TimeInForce,
+  TradeDirection,
+} from '@markettrader/shared';
+import type { PlaceTradeResponse } from '@/api/trades';
+import { formatUSD } from '@/lib/utils';
+
+/** An order as the player is filling it in. Price fields hold the text as typed. */
+export interface OrderTicketDraft {
+  direction: TradeDirection;
+  orderType: OrderType;
+  timeInForce: TimeInForce;
+  /** `null` until the player sizes the order: it shows as 1, and the first quick-fill replaces it. */
+  quantity: number | null;
+  limitPrice: string;
+  stopPrice: string;
+  takeProfitPrice: string;
+  stopLossPrice: string;
+}
+
+/** What the player has to trade with, for the symbol on the ticket. */
+export interface OrderTicketPosition {
+  /** Cash not already held by open buy orders (the portfolio's `cashBalance`). */
+  cashBalance: number;
+  /** Shares owned and not held by an open sell order. */
+  availableShares: number;
+  /** Last known price; `undefined` until the first quote lands. */
+  quotePrice: number | undefined;
+}
+
+/** The game's settings that decide which order types and terms the ticket offers. */
+export interface OrderTicketGameRules {
+  allowLimitOrders: boolean;
+  allowStopOrders: boolean;
+  allowBracketOrders: boolean;
+}
+
+/** A price input's state: whether it is on the ticket, its parsed value, and whether to flag it. */
+export interface PriceFieldState {
+  shown: boolean;
+  /** The typed value when it is a positive number, otherwise `null`. */
+  price: number | null;
+  /** True when the field holds text that the server would refuse. An empty field is not flagged. */
+  invalid: boolean;
+}
+
+/** Everything the dialog renders from a draft. */
+export interface OrderTicket {
+  /** The most shares this order may ask for; 0 when none can be afforded or held. */
+  maxQuantity: number;
+  /** The quantity the order goes out with: the draft's, clamped to `[1, max(1, maxQuantity)]`. */
+  quantity: number;
+  /** Price per share the estimate uses; `undefined` until it is known. */
+  unitPrice: number | undefined;
+  /** `unitPrice × quantity + commission`; `undefined` while `unitPrice` is. */
+  total: number | undefined;
+  fields: {
+    limitPrice: PriceFieldState;
+    stopPrice: PriceFieldState;
+    takeProfitPrice: PriceFieldState;
+    stopLossPrice: PriceFieldState;
+  };
+  /** Why the bracket's exits cannot stand, in the player's words; `null` when they can. */
+  bracketError: string | null;
+  /** True when quantity and every price field pass, so the request may be sent. */
+  ready: boolean;
+}
+
+/** The order types a game offers, in pill order. Market is always offered; stop-limit needs both gates. */
+export function allowedOrderTypes(rules: OrderTicketGameRules): OrderType[] {
+  const types: OrderType[] = ['market'];
+  if (rules.allowLimitOrders) types.push('limit');
+  if (rules.allowStopOrders) types.push('stop');
+  if (rules.allowLimitOrders && rules.allowStopOrders) types.push('stop_limit');
+  if (rules.allowBracketOrders) types.push('bracket');
+  return types;
+}
+
+function positive(text: string): number | null {
+  const n = parseFloat(text);
+  return n > 0 ? n : null;
+}
+
+function field(shown: boolean, text: string, flagWhenInvalid: boolean): PriceFieldState {
+  const price = positive(text);
+  return { shown, price, invalid: shown && flagWhenInvalid && text.length > 0 && price === null };
+}
+
+/**
+ * Evaluates a draft against the player's position. `commission` is charged per
+ * order and held back from the cash a buy may spend.
+ */
+export function evaluateOrderTicket(
+  draft: OrderTicketDraft,
+  position: OrderTicketPosition,
+  commission: number,
+): OrderTicket {
+  const { orderType, direction } = draft;
+  const isBracket = orderType === 'bracket';
+  const limitRequired = orderType === 'limit' || orderType === 'stop_limit';
+  const stopShown = orderType === 'stop' || orderType === 'stop_limit';
+
+  const fields = {
+    limitPrice: field(limitRequired || isBracket, draft.limitPrice, limitRequired),
+    stopPrice: field(stopShown, draft.stopPrice, true),
+    takeProfitPrice: field(isBracket, draft.takeProfitPrice, false),
+    stopLossPrice: field(isBracket, draft.stopLossPrice, false),
+  };
+
+  const tp = fields.takeProfitPrice.price;
+  const sl = fields.stopLossPrice.price;
+  const exitsCross = tp !== null && sl !== null && (direction === 'buy' ? tp <= sl : tp >= sl);
+  const bracketError =
+    isBracket && exitsCross
+      ? direction === 'buy'
+        ? 'Take profit must be greater than stop loss for a long bracket.'
+        : 'Take profit must be less than stop loss for a short bracket.'
+      : null;
+
+  const pricesValid = (() => {
+    switch (orderType) {
+      case 'market':
+        return true;
+      case 'limit':
+        return fields.limitPrice.price !== null;
+      case 'stop':
+        return fields.stopPrice.price !== null;
+      case 'stop_limit':
+        return fields.limitPrice.price !== null && fields.stopPrice.price !== null;
+      case 'bracket':
+        return tp !== null && sl !== null && !exitsCross;
+    }
+  })();
+
+  const unitPrice = position.quotePrice;
+  const maxQuantity =
+    direction === 'buy'
+      ? maxAffordable(position.cashBalance - commission, unitPrice)
+      : position.availableShares;
+  const quantity = Math.min(Math.max(1, draft.quantity ?? 1), Math.max(1, maxQuantity));
+  const total = unitPrice === undefined ? undefined : unitPrice * quantity + commission;
+
+  return {
+    maxQuantity,
+    quantity,
+    unitPrice,
+    total,
+    fields,
+    bracketError,
+    ready: maxQuantity >= 1 && pricesValid,
+  };
+}
+
+function maxAffordable(spendable: number, unitPrice: number | undefined): number {
+  if (unitPrice === undefined || unitPrice <= 0 || spendable <= 0) return 0;
+  return Math.floor(spendable / unitPrice);
+}
+
+/** A press on one of the ticket's sizing buttons. */
+export type QuantityAction =
+  | { kind: 'add'; shares: number }
+  | { kind: 'fraction'; of: number }
+  | { kind: 'max' };
+
+/**
+ * The quantity a sizing button sets. An `add` on an unsized draft jumps to its
+ * amount rather than adding to the 1 on screen; every result stays within `[1, max]`.
+ */
+export function nextQuantity(
+  draftQuantity: number | null,
+  ticket: Pick<OrderTicket, 'quantity' | 'maxQuantity'>,
+  action: QuantityAction,
+): number {
+  const ceiling = Math.max(1, ticket.maxQuantity);
+  switch (action.kind) {
+    case 'add': {
+      const next = draftQuantity === null ? action.shares : ticket.quantity + action.shares;
+      return Math.min(Math.max(1, next), ceiling);
+    }
+    case 'fraction':
+      return Math.max(1, Math.floor(ticket.maxQuantity * action.of));
+    case 'max':
+      return ceiling;
+  }
+}
+
+type PriceFields = Pick<OrderTicketDraft, 'limitPrice' | 'stopPrice' | 'takeProfitPrice' | 'stopLossPrice'>;
+
+/**
+ * Starting prices for the fields an order type adds, filled from the quote
+ * only where the field is still empty. A bracket's exits start 5% either side,
+ * take profit on the side the position gains.
+ */
+export function prefillPrices(
+  orderType: OrderType,
+  direction: TradeDirection,
+  quotePrice: number | undefined,
+  current: PriceFields,
+): Partial<PriceFields> {
+  if (quotePrice === undefined || quotePrice <= 0) return {};
+  const fmt = (n: number) => n.toFixed(2);
+  const fill: Partial<PriceFields> = {};
+  if ((orderType === 'limit' || orderType === 'stop_limit') && current.limitPrice === '') {
+    fill.limitPrice = fmt(quotePrice);
+  }
+  if ((orderType === 'stop' || orderType === 'stop_limit') && current.stopPrice === '') {
+    fill.stopPrice = fmt(quotePrice);
+  }
+  if (orderType === 'bracket') {
+    const offset = quotePrice * 0.05;
+    const up = fmt(quotePrice + offset);
+    const down = fmt(quotePrice - offset);
+    if (current.takeProfitPrice === '') fill.takeProfitPrice = direction === 'buy' ? up : down;
+    if (current.stopLossPrice === '') fill.stopLossPrice = direction === 'buy' ? down : up;
+  }
+  return fill;
+}
+
+/** The request body for a ready ticket. Sends only the prices its order type uses. */
+export function toPlaceTradeRequest(
+  symbol: string,
+  draft: OrderTicketDraft,
+  ticket: OrderTicket,
+): PlaceTradeRequest {
+  const { limitPrice, stopPrice, takeProfitPrice } = ticket.fields;
+  return {
+    symbol,
+    direction: draft.direction,
+    quantity: ticket.quantity,
+    orderType: draft.orderType,
+    timeInForce: draft.timeInForce,
+    ...(limitPrice.shown && draft.limitPrice.length > 0 && { limitPrice: parseFloat(draft.limitPrice) }),
+    ...(stopPrice.shown && { stopPrice: parseFloat(draft.stopPrice) }),
+    ...(takeProfitPrice.shown && {
+      takeProfitPrice: parseFloat(draft.takeProfitPrice),
+      stopLossPrice: parseFloat(draft.stopLossPrice),
+    }),
+  };
+}
+
+const ORDER_TYPE_COPY: Record<Exclude<OrderType, 'market'>, string> = {
+  limit: 'limit',
+  stop: 'stop',
+  stop_limit: 'stop-limit',
+  bracket: 'bracket',
+};
+
+/** The toast for a placed order: filled now, resting until its price, or queued for the open. */
+export function describeOutcome(
+  result: PlaceTradeResponse,
+  order: Pick<PlaceTradeRequest, 'symbol' | 'direction' | 'quantity'> & {
+    orderType: OrderType;
+    timeInForce: TimeInForce;
+  },
+  quotePrice: number | undefined,
+): { title: string; description?: string } {
+  const { symbol, direction, quantity, orderType, timeInForce } = order;
+  const verb = direction === 'buy' ? 'Buy' : 'Sell';
+  if (result.kind === 'pending') {
+    return {
+      title: `${verb} ${quantity} ${symbol} queued`,
+      description: `Order will execute at next market open (~ ${formatUSD(result.pending.reservedPrice * quantity)}).`,
+    };
+  }
+  if (result.kind === 'working') {
+    const label = orderType === 'market' ? 'market' : ORDER_TYPE_COPY[orderType];
+    return {
+      title: `${verb} ${quantity} ${symbol} placed`,
+      description: `${label} ${timeInForce.toUpperCase()} order resting — will fill when the price condition is met.`,
+    };
+  }
+  const title = `${direction === 'buy' ? 'Bought' : 'Sold'} ${quantity} ${symbol}`;
+  if (result.priceWasStale === true) {
+    const ageSec = Math.round((result.priceAgeMs ?? 0) / 1000);
+    return { title, description: `Filled at last known price (${ageSec}s old) — live data was rate-limited.` };
+  }
+  return quotePrice === undefined ? { title } : { title, description: `~ ${formatUSD(quotePrice * quantity)}` };
+}

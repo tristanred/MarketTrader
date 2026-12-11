@@ -15,14 +15,8 @@ import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
-import { creditCash, debitCash } from './cash.js';
-import {
-  availableShares as availableSharesOf,
-  HoldingInvariantError,
-  releaseShares,
-  reserveShares,
-} from './holdings.js';
+import { releaseOrderHold, reserveForOrder } from './order-reservation.js';
+import { availableShares as availableSharesOf } from './holdings.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -272,23 +266,25 @@ export async function placeWorkingOrder(
   return db.transaction(async (tx) => {
     await assertOpenOrderCapacity(tx, gamePlayerId, orderType === 'bracket' ? 3 : 1, openOrderLimit);
 
-    const reservedCash =
-      direction === 'buy' && orderType !== 'bracket' ? computeBuyReservation(input) : null;
-
-    // For non-bracket buys, deduct cash from the player.
-    if (direction === 'buy' && orderType !== 'bracket') {
-      await debitCash(tx, gamePlayerId, reservedCash ?? 0, 'Insufficient cash to reserve order');
-    }
-
-    // For non-bracket sells, commit the shares on the holding.
-    if (direction === 'sell' && orderType !== 'bracket') {
-      await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares to reserve order');
-    }
-
     if (orderType === 'bracket') {
       // Insert parent (entry) — uses `limit` semantics if limitPrice is set,
       // otherwise `market` (executes at next available quote when triggered).
       const entryOrderType: OrderType = limitPrice != null ? 'limit' : 'market';
+      // Only the entry reserves — a buy entry its cost, a sell entry its shares
+      // on the holding. It is reserved before the insert, like every other order.
+      const entry = {
+        gamePlayerId,
+        symbol,
+        direction,
+        quantity,
+        parentTradeId: null,
+        bracketRole: 'entry' as const,
+        reservedCash: direction === 'buy' ? (limitPrice ?? input.referencePrice ?? 0) * quantity : null,
+      };
+      await reserveForOrder(tx, entry, {
+        funds: 'Insufficient cash for bracket entry',
+        shares: 'Insufficient shares for bracket entry',
+      });
       // Bracket parents (market entries) don't have a "trigger" — they
       // execute on the next worker tick at the current quote. We still
       // store them as `working` so the worker picks them up; the evaluator
@@ -296,37 +292,18 @@ export async function placeWorkingOrder(
       const [parent] = await tx
         .insert(trades)
         .values({
-          gamePlayerId,
-          symbol,
-          direction,
-          quantity,
+          ...entry,
           status: 'working',
           orderType: entryOrderType,
           timeInForce,
           limitPrice: limitPrice ?? null,
-          parentTradeId: null,
-          bracketRole: 'entry',
           takeProfitPrice: takeProfitPrice ?? null,
           stopLossPrice: stopLossPrice ?? null,
           expiresAt: expiresAt ?? null,
-          // Cash reservation on the parent: a buy entry's cost. A sell entry
-          // reserves shares instead, on the holding.
           reservedPrice: limitPrice ?? input.referencePrice ?? null,
-          reservedCash:
-            direction === 'buy'
-              ? (limitPrice ?? input.referencePrice ?? 0) * quantity
-              : null,
         })
         .returning();
       if (!parent) throw new Error('Failed to insert bracket parent');
-
-      // Deduct cash for buy-entry / reserve shares for sell-entry
-      // (same operations as the non-bracket branches, on the parent's reservation).
-      if (direction === 'buy') {
-        await debitCash(tx, gamePlayerId, Number(parent.reservedCash ?? 0), 'Insufficient cash for bracket entry');
-      } else {
-        await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares for bracket entry');
-      }
 
       // Children: opposite direction. They become eligible only after parent fills.
       const childDirection: TradeDirection = direction === 'buy' ? 'sell' : 'buy';
@@ -369,26 +346,34 @@ export async function placeWorkingOrder(
       return [rowToWorkingOrder(parent), rowToWorkingOrder(tp), rowToWorkingOrder(sl)];
     }
 
+    const order = {
+      gamePlayerId,
+      symbol,
+      direction,
+      quantity,
+      parentTradeId: null,
+      bracketRole: null,
+      reservedCash: direction === 'buy' ? computeBuyReservation(input) : null,
+    };
+    await reserveForOrder(tx, order, {
+      funds: 'Insufficient cash to reserve order',
+      shares: 'Insufficient shares to reserve order',
+    });
     const [row] = await tx
       .insert(trades)
       .values({
-        gamePlayerId,
-        symbol,
-        direction,
-        quantity,
+        ...order,
         status: 'working',
         orderType,
         timeInForce,
         limitPrice: limitPrice ?? null,
         stopPrice: stopPrice ?? null,
         reservedPrice: limitPrice ?? stopPrice ?? input.referencePrice ?? null,
-        reservedCash,
         expiresAt: expiresAt ?? null,
       })
       .returning();
     if (!row) throw new Error('Failed to insert working order');
     return [rowToWorkingOrder(row)];
-
   });
 }
 
@@ -432,7 +417,7 @@ export async function cancelWorkingOrder(
       .limit(1);
     if (!row) throw new WorkingOrderNotFoundError();
 
-    await releaseReservation(tx, row);
+    await releaseOrderHold(tx, row, () => new WorkingOrderNotFoundError());
     const updated = await tx
       .update(trades)
       .set({
@@ -466,38 +451,6 @@ export async function cancelWorkingOrder(
   });
 
   return { cancelledIds };
-
-  /**
-   * Refunds cash (buy) or releases reserved shares (sell) for a working row.
-   * No-op for bracket take-profit/stop-loss children: only the entry ever
-   * reserves, so a child has nothing of its own to give back.
-   */
-  async function releaseReservation(
-    tx: Parameters<Parameters<Db['transaction']>[0]>[0],
-    row: TradeRow,
-  ): Promise<void> {
-    // Bracket children rest without a reservation of their own — placement
-    // neither deducts cash nor reserves shares for them (see the insert block
-    // in `placeWorkingOrder`), and `fillOpenOrder` takes their shares at fill
-    // from the same predicate. Gating on the *parent's* status instead would
-    // release shares/cash the row never took.
-    if (!holdsOwnReservation(row)) return;
-
-    if (row.direction === 'buy' && row.reservedCash != null) {
-      await creditCash(tx, row.gamePlayerId, Number(row.reservedCash));
-    } else if (row.direction === 'sell') {
-      try {
-        await releaseShares(tx, { gamePlayerId: row.gamePlayerId, symbol: row.symbol }, row.quantity);
-      } catch (err) {
-        // A fill that committed first has already sold these shares; that is
-        // the ordinary lost race, not a broken holding.
-        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
-          throw new WorkingOrderNotFoundError();
-        }
-        throw err;
-      }
-    }
-  }
 }
 
 /**

@@ -8,9 +8,8 @@ import { fillOpenOrder, validateBuy, validateSell, type ExecuteTradeResult } fro
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { isOrderOpen } from './order-reservation.js';
-import { creditCash, debitCash } from './cash.js';
-import { availableShares, HoldingInvariantError, releaseShares, reserveShares } from './holdings.js';
+import { releaseOrderHold, reserveForOrder } from './order-reservation.js';
+import { availableShares } from './holdings.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
 export interface ReservePendingParams {
@@ -77,25 +76,27 @@ export async function reservePendingTrade(
       .limit(1);
     if (!player) throw new Error(`GamePlayer not found: ${gamePlayerId}`);
 
+    // The validators give the precise error; reserveForOrder's guarded write
+    // is what holds under concurrency.
     if (direction === 'buy') {
       validateBuy(Number(player.cashBalance), reservedPrice, quantity);
-      await debitCash(tx, gamePlayerId, cost);
     } else {
       validateSell(await availableShares(tx, { gamePlayerId, symbol }), quantity);
-      await reserveShares(tx, { gamePlayerId, symbol }, quantity);
     }
 
+    const order = {
+      gamePlayerId,
+      symbol,
+      direction,
+      quantity,
+      reservedCash,
+      parentTradeId: null,
+      bracketRole: null,
+    };
+    await reserveForOrder(tx, order);
     const [row] = await tx
       .insert(trades)
-      .values({
-        gamePlayerId,
-        symbol,
-        direction,
-        quantity,
-        status: 'pending',
-        reservedPrice,
-        reservedCash,
-      })
+      .values({ ...order, status: 'pending', reservedPrice })
       .returning();
     if (!row) throw new Error('Failed to insert pending trade');
     return rowToPending(row);
@@ -162,19 +163,7 @@ export async function cancelPendingTrade(
       .limit(1);
     if (!row) throw new PendingTradeNotFoundError();
 
-    if (row.direction === 'buy') {
-      await creditCash(tx, gamePlayerId, Number(row.reservedCash ?? 0));
-    } else {
-      try {
-        await releaseShares(tx, { gamePlayerId, symbol: row.symbol }, row.quantity);
-      } catch (err) {
-        // A settle that committed first has already sold these shares.
-        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
-          throw new PendingTradeNotFoundError();
-        }
-        throw err;
-      }
-    }
+    await releaseOrderHold(tx, row, () => new PendingTradeNotFoundError());
 
     const flipped = await tx
       .update(trades)

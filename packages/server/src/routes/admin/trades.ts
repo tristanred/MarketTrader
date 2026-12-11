@@ -14,8 +14,8 @@ import { fillOpenOrder } from '../../services/trade.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import { TradeError } from '../../providers/index.js';
-import { addShares, removeAvailableShares } from '../../services/holdings.js';
 import { creditCash, debitCash } from '../../services/cash.js';
+import { reverseFill } from '../../services/order-reservation.js';
 import { AdminRefusal } from './refusal.js';
 import type { EventBus } from '../../events/bus.js';
 import type { GameClientRegistry } from '../../ws/registry.js';
@@ -207,7 +207,6 @@ export function adminTradesRoutes(
       const price = Number(trade.price);
       const amount = price * trade.quantity;
       const undoingBuy = trade.direction === 'buy';
-      const position = { gamePlayerId: trade.gamePlayerId, symbol: trade.symbol };
 
       try {
         await db.transaction(async (tx) => {
@@ -248,16 +247,17 @@ export function adminTradesRoutes(
             });
           }
 
-          if (undoingBuy) {
-            await creditCash(tx, trade.gamePlayerId, amount);
-            await removeAvailableShares(tx, position, trade.quantity);
-          } else {
-            await debitCash(tx, trade.gamePlayerId, amount);
-            // A holding that still exists keeps its average cost. One that the
-            // sale closed is re-opened at the sale price: the trade row does
-            // not record what the shares it sold had cost.
-            await addShares(tx, position, trade.quantity, price, new Date().toISOString(), { keepAverage: true });
-          }
+          await reverseFill(
+            tx,
+            {
+              gamePlayerId: trade.gamePlayerId,
+              symbol: trade.symbol,
+              direction: trade.direction as TradeDirection,
+              quantity: trade.quantity,
+              price,
+            },
+            new Date().toISOString(),
+          );
 
           // Guarded on the status this handler validated, so two reversals of
           // one trade cannot both apply.

@@ -1,7 +1,18 @@
 import { and, eq, gt, inArray } from 'drizzle-orm';
+import type { TradeDirection } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
-import type { HoldingsTx } from './holdings.js';
+import { creditCash, debitCash } from './cash.js';
+import {
+  addShares,
+  HoldingInvariantError,
+  releaseShares,
+  removeAvailableShares,
+  removeReservedShares,
+  reserveShares,
+  type HoldingsTx,
+  type RemovedShares,
+} from './holdings.js';
 
 /** The two `trades` columns that decide whether an open order took anything at placement. */
 export interface ReservationKeyed {
@@ -23,7 +34,7 @@ export function holdsOwnReservation(row: ReservationKeyed): boolean {
  * that failed to move the order's reservation, it tells a lost race (a fill or
  * cancel got there first) apart from a holding that never carried it.
  */
-export async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise<boolean> {
+async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise<boolean> {
   const { trades } = schema;
   const [row] = await tx
     .select({ id: trades.id })
@@ -31,6 +42,198 @@ export async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise
     .where(and(eq(trades.id, tradeId), inArray(trades.status, ['pending', 'working'])))
     .limit(1);
   return row != null;
+}
+
+/*
+ * What an open order holds — cash for a buy, shares for a sell — moves through
+ * the three operations below, never through `services/cash.ts` or
+ * `services/holdings.ts` directly. Each runs inside the caller's transaction
+ * and must come *before* the statement that inserts the order or flips its
+ * status, so every order path takes its row locks in one order: the player's
+ * cash row, then the holding, then the `trades` row (ADR-020).
+ */
+
+/** The `trades` values of an order about to be placed, as far as its reservation is concerned. */
+export interface NewOrderHold extends ReservationKeyed {
+  gamePlayerId: string;
+  symbol: string;
+  direction: TradeDirection;
+  quantity: number;
+  /** Cash a reserving buy takes out of the balance; the same value is written to the row. */
+  reservedCash: number | null;
+}
+
+/** Messages for a reservation the player cannot cover. */
+export interface ReserveRefusalMessages {
+  funds?: string;
+  shares?: string;
+}
+
+/**
+ * Sets aside what a new resting order needs: debits `reservedCash` for a buy,
+ * reserves the shares of a sell. Takes nothing for a bracket take-profit or
+ * stop-loss leg ({@link holdsOwnReservation}). Call it with the values the
+ * order row will be inserted with, before the insert.
+ *
+ * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` when the player cannot cover it.
+ */
+export async function reserveForOrder(
+  tx: HoldingsTx,
+  order: NewOrderHold,
+  messages: ReserveRefusalMessages = {},
+): Promise<void> {
+  if (!holdsOwnReservation(order)) return;
+  if (order.direction === 'buy') {
+    if (order.reservedCash == null) {
+      throw new Error(`a resting buy for ${order.symbol} has no cash reservation to take`);
+    }
+    await debitCash(tx, order.gamePlayerId, order.reservedCash, messages.funds);
+  } else {
+    await reserveShares(tx, { gamePlayerId: order.gamePlayerId, symbol: order.symbol }, order.quantity, messages.shares);
+  }
+}
+
+/** The columns of an open `trades` row that say what it holds. */
+export interface OpenOrderHold extends ReservationKeyed {
+  id: string;
+  gamePlayerId: string;
+  symbol: string;
+  direction: string;
+  quantity: number;
+  reservedCash: number | string | null;
+}
+
+/**
+ * Gives back what an open order holds, for a cancel or an expiry: refunds a
+ * buy's `reservedCash`, releases a sell's reserved shares. Nothing for a
+ * bracket leg. Call it before the guarded flip that closes the order.
+ *
+ * @throws the error `lostRace` builds when the shares are gone because the
+ *   order stopped being open (a fill or cancel committed first).
+ * @throws {HoldingInvariantError} when the order is still open and its holding
+ *   does not reserve its shares: corrupt state, reported, never repaired.
+ */
+export async function releaseOrderHold(tx: HoldingsTx, order: OpenOrderHold, lostRace: () => Error): Promise<void> {
+  if (!holdsOwnReservation(order)) return;
+  if (order.direction === 'buy') {
+    // A buy with no recorded reservation took nothing, so there is nothing to give back.
+    if (order.reservedCash != null) await creditCash(tx, order.gamePlayerId, Number(order.reservedCash));
+    return;
+  }
+  try {
+    await releaseShares(tx, { gamePlayerId: order.gamePlayerId, symbol: order.symbol }, order.quantity);
+  } catch (err) {
+    throw await classifyHoldingFailure(tx, err, order.id, lostRace);
+  }
+}
+
+/** Cash an open order took out of the balance at placement; 0 for a sell, a bracket leg or no order. */
+export function heldCash(order: OpenOrderHold | undefined): number {
+  if (order == null || order.direction !== 'buy' || !holdsOwnReservation(order)) return 0;
+  return Number(order.reservedCash ?? 0);
+}
+
+/** Whether an open order committed its shares at placement: a sell that {@link holdsOwnReservation}. */
+export function holdsShares(order: OpenOrderHold | undefined): boolean {
+  return order != null && order.direction === 'sell' && holdsOwnReservation(order);
+}
+
+/** One fill's movement of cash and shares. */
+export interface FillMovement {
+  gamePlayerId: string;
+  symbol: string;
+  direction: TradeDirection;
+  quantity: number;
+  price: number;
+  /** ISO time the shares are bought at; opens the position when it is new. */
+  executedAt: string;
+  /** The resting order being filled; absent for an immediate market trade. */
+  order?: OpenOrderHold | undefined;
+}
+
+/**
+ * Moves a fill's cash and shares, consuming whatever the filled order held.
+ * A buy pays `quantity × price`, less the cash its order reserved (a fill below
+ * the reserved price refunds the difference), and adds the shares. A sell is
+ * credited and removes the shares — from the reservation when its order holds
+ * one, from what is available otherwise. Call it before the guarded statement
+ * that flips the order to `executed` (or inserts the trade row).
+ *
+ * @returns what the sell removed (cost basis, open date, trough); null for a buy.
+ * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` when the player cannot cover it.
+ * @throws the error `lostRace` builds, or {@link HoldingInvariantError}, as {@link releaseOrderHold}.
+ */
+export async function settleFill(
+  tx: HoldingsTx,
+  fill: FillMovement,
+  lostRace: () => Error,
+): Promise<RemovedShares | null> {
+  const { gamePlayerId, quantity, price, order } = fill;
+  const position = { gamePlayerId, symbol: fill.symbol };
+  const cost = quantity * price;
+
+  if (fill.direction === 'buy') {
+    const reservedCash = heldCash(order);
+    const fromBalance = cost - reservedCash;
+    if (fromBalance >= 0) await debitCash(tx, gamePlayerId, fromBalance);
+    else await creditCash(tx, gamePlayerId, -fromBalance);
+    await addShares(tx, position, quantity, price, fill.executedAt);
+    return null;
+  }
+
+  await creditCash(tx, gamePlayerId, cost);
+  if (!holdsShares(order)) return removeAvailableShares(tx, position, quantity);
+  try {
+    return await removeReservedShares(tx, position, quantity);
+  } catch (err) {
+    throw await classifyHoldingFailure(tx, err, order!.id, lostRace);
+  }
+}
+
+/** The fill of an executed trade, for an admin reversal: which way it went and at what price. */
+export interface ExecutedFill {
+  gamePlayerId: string;
+  symbol: string;
+  direction: TradeDirection;
+  quantity: number;
+  price: number;
+}
+
+/**
+ * Undoes an executed trade's movement of cash and shares (admin reversal).
+ * Undoing a buy refunds its cost and removes the shares; undoing a sell charges
+ * the proceeds back and returns the shares — at the holding's own average cost
+ * when it still exists, at the sale price when the sale had closed it (the
+ * trade row does not record what the sold shares cost).
+ *
+ * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` when the
+ *   player no longer has the cash, or the shares free of open sell orders.
+ */
+export async function reverseFill(tx: HoldingsTx, fill: ExecutedFill, now: string): Promise<void> {
+  const position = { gamePlayerId: fill.gamePlayerId, symbol: fill.symbol };
+  const amount = fill.quantity * fill.price;
+  if (fill.direction === 'buy') {
+    await creditCash(tx, fill.gamePlayerId, amount);
+    await removeAvailableShares(tx, position, fill.quantity);
+  } else {
+    await debitCash(tx, fill.gamePlayerId, amount);
+    await addShares(tx, position, fill.quantity, fill.price, now, { keepAverage: true });
+  }
+}
+
+/**
+ * A reservation guard that fails re-reads the order: no longer open means an
+ * ordinary lost race and becomes `lostRace()`; still open means the holding is
+ * wrong, and the original error stands.
+ */
+async function classifyHoldingFailure(
+  tx: HoldingsTx,
+  err: unknown,
+  orderId: string,
+  lostRace: () => Error,
+): Promise<unknown> {
+  if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, orderId))) return lostRace();
+  return err;
 }
 
 /** One (player, symbol) whose `portfolios.reserved_quantity` disagrees with its open sell orders. */

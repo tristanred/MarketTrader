@@ -14,6 +14,7 @@ import { capture } from '@/lib/posthog';
 import { ChartCanvas, RANGES } from '@/components/StockChart';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { EtfBadge } from '@/components/search/EtfBadge';
+import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import { cn, formatCompactNumber, formatPct, formatUSD, tradingViewUrl } from '@/lib/utils';
 import type { StockHistoryRange } from '@markettrader/shared';
 
@@ -64,7 +65,7 @@ export function QuoteInfo({
   const data = details.data;
   // Outside a game there is no position, whatever the portfolio query holds.
   const gamePortfolio = gameId ? portfolio.data : undefined;
-  const { price, position } = usePositionView(symbol, { portfolio: gamePortfolio, details: data?.price });
+  const { price, position } = usePositionView(symbol, { portfolio: gamePortfolio, details: data });
   const displayPrice = price?.value;
   const change = data?.change ?? 0;
   const changePercent = data?.changePercent ?? 0;
@@ -155,7 +156,11 @@ export function QuoteInfo({
         <div className="flex flex-wrap items-start justify-end gap-x-3 gap-y-2">
           <div className="flex h-7 items-center gap-2 text-[10px] uppercase tracking-[0.14em] text-muted">
             <span>Last updated {lastUpdatedLabel}</span>
-            {data?.stale && <span className="text-loss">· Delayed</span>}
+            {price?.delayed && (
+              <span>
+                · <DelayedTag />
+              </span>
+            )}
           </div>
           <AnalyzeButton
             status={analysis.status.data ?? null}
@@ -171,6 +176,9 @@ export function QuoteInfo({
           <div className="font-mono text-[44px] font-bold leading-none tracking-tight tabular-nums">
             {displayPrice !== undefined ? formatUSD(displayPrice) : '—'}
           </div>
+          {!price && position?.valuedAt === 'cost' && (
+            <NoQuoteTag className="mt-2 block text-[10px] uppercase tracking-[0.14em]" />
+          )}
           {data && (
             <div
               className={cn(
@@ -256,9 +264,11 @@ export function QuoteInfo({
   );
 }
 
-/** The player's position, valued at the same price as the hero above it. */
+/**
+ * The player's position, valued at the same price as the hero above it. With
+ * no price at all there is no P&L to show, only "—".
+ */
 function PositionCard({ position }: { position: Position }) {
-  const gain = position.unrealizedPnL >= 0;
   return (
     <div className="rounded-md border border-hairline-strong bg-panel p-4">
       <div className={cn(CARD_LABEL_CLASS, 'mb-3')}>Your position</div>
@@ -269,21 +279,30 @@ function PositionCard({ position }: { position: Position }) {
           {...(position.reserved > 0 ? { note: `${position.reserved} in orders` } : {})}
         />
         <Stat label="Avg cost" value={formatUSD(position.avgCost)} />
-        <Stat
-          label="Unrealized"
-          value={
-            <span className={gain ? 'text-gain' : 'text-loss'}>
-              {gain ? '+' : ''}
-              {formatUSD(position.unrealizedPnL)}{' '}
-              <span className="text-muted">
-                ({gain ? '+' : ''}
-                {position.unrealizedPnLPercent.toFixed(2)}%)
-              </span>
-            </span>
-          }
-        />
+        {position.valuedAt === 'cost' ? (
+          <Stat label="Unrealized" value="—" note="No quote" />
+        ) : (
+          <Stat
+            label="Unrealized"
+            value={<UnrealizedPnL money={position.unrealizedPnL} percent={position.unrealizedPnLPercent} />}
+          />
+        )}
       </div>
     </div>
+  );
+}
+
+function UnrealizedPnL({ money, percent }: { money: number; percent: number }) {
+  const gain = money >= 0;
+  return (
+    <span className={gain ? 'text-gain' : 'text-loss'}>
+      {gain ? '+' : ''}
+      {formatUSD(money)}{' '}
+      <span className="text-muted">
+        ({gain ? '+' : ''}
+        {percent.toFixed(2)}%)
+      </span>
+    </span>
   );
 }
 

@@ -1,13 +1,15 @@
 import { memo } from 'react';
 import type { EnrichedHolding } from '@markettrader/shared';
 import { Panel, PanelHeader, PanelBody } from '@/components/panel';
-import { useLivePrice } from '@/hooks/usePositionView';
+import { useLiveQuote } from '@/hooks/usePositionView';
 import { valueHolding } from '@/lib/positionView';
+import { AtCostTag, DelayedTag } from '@/components/PriceStatusTags';
 import { cn } from '@/lib/utils';
 
 /**
  * A portfolio holding as the server priced it, plus a display name. Each row
- * re-values itself at its symbol's live tick through {@link valueHolding}.
+ * re-values itself at its symbol's live tick through {@link valueHolding}; one
+ * with no price at all shows its value at cost and no P&L.
  */
 export interface HoldingRow extends EnrichedHolding {
   name: string;
@@ -83,12 +85,12 @@ const HoldingRowItem = memo(function HoldingRowItem({
   totalValue: number;
   onSelect?: (symbol: string) => void;
 }) {
-  const { position } = valueHolding(row, { live: useLivePrice(row.symbol) });
-  const { marketValue, unrealizedPnL: pnlAbs, unrealizedPnLPercent: pnlPct } = position;
-  const tone = pnlPct >= 0 ? 'text-gain' : 'text-loss';
+  const { price, position } = valueHolding(row, { live: useLiveQuote(row.symbol) });
+  const { value, unrealizedPnL: pnlAbs, unrealizedPnLPercent: pnlPct } = position;
+  const tone = pnlPct === null ? 'text-muted' : pnlPct >= 0 ? 'text-gain' : 'text-loss';
 
-  const barPct = maxValue > 0 ? clampPct((marketValue / maxValue) * 100) : 0;
-  const sharePct = totalValue > 0 ? clampPct((marketValue / totalValue) * 100) : 0;
+  const barPct = maxValue > 0 ? clampPct((value / maxValue) * 100) : 0;
+  const sharePct = totalValue > 0 ? clampPct((value / totalValue) * 100) : 0;
 
   // The server has no company names for holdings yet and sends the symbol as a
   // stand-in; rendering it again would just print the ticker twice.
@@ -99,7 +101,9 @@ const HoldingRowItem = memo(function HoldingRowItem({
       <span className="flex items-baseline justify-between gap-2">
         <span className="truncate font-mono text-xs text-accent">{row.symbol}</span>
         <span className="shrink-0 font-mono text-xs text-text-strong">
-          {VALUE_FMT.format(marketValue)}
+          {price?.delayed ? <DelayedTag className="mr-1.5 text-[10px]" /> : null}
+          {position.valuedAt === 'cost' ? <AtCostTag className="mr-1.5 text-[10px]" /> : null}
+          {VALUE_FMT.format(value)}
         </span>
       </span>
       <span className="mt-0.5 flex items-baseline justify-between gap-2 font-mono text-[10px]">
@@ -117,8 +121,8 @@ const HoldingRowItem = memo(function HoldingRowItem({
           ) : null}
         </span>
         <span className="shrink-0">
-          <span className={tone}>{fmtSignedUsd(pnlAbs)}</span>
-          <span className={cn('ml-1.5', tone)}>{fmtPct(pnlPct)}</span>
+          <span className={tone}>{pnlAbs === null ? '—' : fmtSignedUsd(pnlAbs)}</span>
+          <span className={cn('ml-1.5', tone)}>{pnlPct === null ? '—' : fmtPct(pnlPct)}</span>
         </span>
       </span>
     </>
@@ -130,7 +134,9 @@ const HoldingRowItem = memo(function HoldingRowItem({
         <button
           type="button"
           onClick={() => onSelect(row.symbol)}
-          aria-label={`${row.symbol}, ${sharePct.toFixed(0)}% of holdings, ${fmtPct(pnlPct)}${
+          aria-label={`${row.symbol}, ${sharePct.toFixed(0)}% of holdings, ${
+            pnlPct === null ? 'no quote, valued at cost' : fmtPct(pnlPct)
+          }${price?.delayed ? ', delayed price' : ''}${
             position.reserved > 0 ? `, ${position.reserved} shares in open orders` : ''
           }`}
           className="block w-full rounded-chip px-1 py-1.5 text-left hover:bg-hairline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"

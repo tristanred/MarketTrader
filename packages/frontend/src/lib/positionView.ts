@@ -1,7 +1,15 @@
 import type { EnrichedHolding, GameStatus, PlayerPortfolio } from '@markettrader/shared';
 
-/** Where a {@link CurrentPrice} came from, in precedence order. */
+/** Where a {@link MarketPrice} came from, in precedence order. */
 export type PriceSource = 'live' | 'quote' | 'details' | 'portfolio';
+
+/** A price a caller fetched. A WebSocket tick, `StockQuote` and `StockDetails` all fit. */
+export interface QuotedPrice {
+  /** Undefined when the response carried no price (details may not). */
+  price?: number | undefined;
+  /** The server answered from its cache while the upstream rate-limited. */
+  stale?: boolean | undefined;
+}
 
 /**
  * The prices a caller already holds for one symbol. Every field is optional:
@@ -9,20 +17,22 @@ export type PriceSource = 'live' | 'quote' | 'details' | 'portfolio';
  */
 export interface PriceInputs {
   /** Latest WebSocket tick (`liveStore.pricesBySymbol`). */
-  live?: number | undefined;
+  live?: QuotedPrice | undefined;
   /** REST quote (`useStockQuote`). */
-  quote?: number | undefined;
+  quote?: QuotedPrice | undefined;
   /** REST details (`useStockDetails`). */
-  details?: number | undefined;
+  details?: QuotedPrice | undefined;
 }
 
-export interface CurrentPrice {
+/** A quoted market price. Never a cost basis standing in for one. */
+export interface MarketPrice {
   value: number;
   source: PriceSource;
+  /** A recent cached quote rather than a fresh one; show it labelled "Delayed". */
+  delayed: boolean;
 }
 
-/** The player's position in one symbol, valued at the view's {@link CurrentPrice}. */
-export interface Position {
+interface PositionShares {
   /** Shares owned, including those open sell orders hold. */
   owned: number;
   /** Shares open sell orders hold; still owned and still valued. */
@@ -30,30 +40,40 @@ export interface Position {
   /** Shares that can go into a new sell order: `owned − reserved`. */
   available: number;
   avgCost: number;
-  /** `owned × price`, reserved shares included. */
-  marketValue: number;
-  unrealizedPnL: number;
-  /** Percent of cost (12.5 means +12.5%); 0 when the cost basis is 0. */
-  unrealizedPnLPercent: number;
 }
+
+/**
+ * The player's position in one symbol. `valuedAt: 'market'` is valued at the
+ * view's {@link MarketPrice}. `valuedAt: 'cost'` has no market price at all:
+ * `value` is the carrying value `owned × avgCost` and there is no P&L.
+ */
+export type Position = PositionShares &
+  (
+    | {
+        valuedAt: 'market';
+        /** `owned × price`, reserved shares included. */
+        value: number;
+        unrealizedPnL: number;
+        /** Percent of cost (12.5 means +12.5%); 0 when the cost basis is 0. */
+        unrealizedPnLPercent: number;
+      }
+    | { valuedAt: 'cost'; value: number; unrealizedPnL: null; unrealizedPnLPercent: null }
+  );
 
 /** "My position and the current price for symbol X", from every source joined once. */
 export interface PositionView {
-  /** Null only when no source priced the symbol and the player holds none of it. */
-  price: CurrentPrice | null;
+  /** Null when no source holds a market price, including a holding carried at cost. */
+  price: MarketPrice | null;
   /** Null when the player holds none of the symbol. */
   position: Position | null;
 }
 
 /**
  * The one precedence rule: the live tick, then the REST quote, then REST
- * details, then the price the server valued the holding at. The first source
- * present wins, whatever its value.
+ * details, then the holding's server price — the last only when the server
+ * quoted it (`priceStatus` other than `unavailable`). The first present wins.
  */
-export function resolveCurrentPrice(
-  prices: PriceInputs,
-  holding?: EnrichedHolding,
-): CurrentPrice | null {
+export function resolveMarketPrice(prices: PriceInputs, holding?: EnrichedHolding): MarketPrice | null {
   return resolveQuotedPrice(prices) ?? (holding ? portfolioPrice(holding) : null);
 }
 
@@ -62,49 +82,52 @@ export function resolveCurrentPrice(
  * P&L follows the server's formula (`computeUnrealizedPnL`), so at the
  * portfolio price the result equals the row the server sent.
  */
-export function derivePositionView(
-  holding: EnrichedHolding | undefined,
-  prices: PriceInputs,
-): PositionView {
+export function derivePositionView(holding: EnrichedHolding | undefined, prices: PriceInputs): PositionView {
   return holding ? valueHolding(holding, prices) : { price: resolveQuotedPrice(prices), position: null };
 }
 
-/**
- * {@link derivePositionView} for a holding the caller already has, so neither
- * field can be null: the holding's own server price is the last resort.
- */
+/** {@link derivePositionView} for a holding the caller already has, so the position is never null. */
 export function valueHolding(
   holding: EnrichedHolding,
   prices: PriceInputs,
-): { price: CurrentPrice; position: Position } {
-  const price = resolveQuotedPrice(prices) ?? portfolioPrice(holding);
+): { price: MarketPrice | null; position: Position } {
+  const price = resolveMarketPrice(prices, holding);
   const { quantity: owned, reservedQuantity: reserved, avgCostBasis: avgCost } = holding;
+  // The server keeps 0 ≤ reserved ≤ owned (a CHECK on `portfolios`).
+  const shares = { owned, reserved, available: owned - reserved, avgCost };
+  if (!price) {
+    return {
+      price,
+      position: { ...shares, valuedAt: 'cost', value: owned * avgCost, unrealizedPnL: null, unrealizedPnLPercent: null },
+    };
+  }
   return {
     price,
     position: {
-      owned,
-      reserved,
-      // The server keeps 0 ≤ reserved ≤ owned (a CHECK on `portfolios`).
-      available: owned - reserved,
-      avgCost,
-      marketValue: owned * price.value,
+      ...shares,
+      valuedAt: 'market',
+      value: owned * price.value,
       unrealizedPnL: (price.value - avgCost) * owned,
       unrealizedPnLPercent: avgCost !== 0 ? ((price.value - avgCost) / avgCost) * 100 : 0,
     },
   };
 }
 
-function resolveQuotedPrice({ live, quote, details }: PriceInputs): CurrentPrice | null {
-  if (live !== undefined) return { value: live, source: 'live' };
-  if (quote !== undefined) return { value: quote, source: 'quote' };
-  if (details !== undefined) return { value: details, source: 'details' };
-  return null;
+function resolveQuotedPrice({ live, quote, details }: PriceInputs): MarketPrice | null {
+  return quoted(live, 'live') ?? quoted(quote, 'quote') ?? quoted(details, 'details');
 }
 
-function portfolioPrice(holding: EnrichedHolding): CurrentPrice {
-  return { value: holding.currentPrice, source: 'portfolio' };
+function quoted(input: QuotedPrice | undefined, source: PriceSource): MarketPrice | null {
+  if (input?.price === undefined) return null;
+  return { value: input.price, source, delayed: input.stale === true };
 }
 
+function portfolioPrice(holding: EnrichedHolding): MarketPrice | null {
+  if (holding.priceStatus === 'unavailable') return null;
+  return { value: holding.currentPrice, source: 'portfolio', delayed: holding.priceStatus === 'delayed' };
+}
+
+/** The portfolio's holding in `symbol`, if any. */
 export function findHolding(
   portfolio: PlayerPortfolio | undefined,
   symbol: string | null | undefined,
@@ -118,17 +141,27 @@ export function canTradeIn(status: GameStatus | undefined): boolean {
   return status === 'active';
 }
 
+type LivePrices = Readonly<Record<string, QuotedPrice | undefined>>;
+
 /**
  * The server's `totalValue` re-valued at live ticks. That total already holds
  * cash and the cash open buys reserved (Business Rule 6), so only each held
  * symbol's market value is swapped for its value at the live price.
  */
-export function liveTotalValue(
-  portfolio: PlayerPortfolio,
-  livePrices: Readonly<Record<string, { price: number } | undefined>>,
-): number {
+export function liveTotalValue(portfolio: PlayerPortfolio, livePrices: LivePrices): number {
   return portfolio.holdings.reduce((total, h) => {
-    const live = livePrices[h.symbol]?.price;
-    return live === undefined ? total : total - h.marketValue + valueHolding(h, { live }).position.marketValue;
+    const live = livePrices[h.symbol];
+    return live?.price === undefined ? total : total - h.marketValue + valueHolding(h, { live }).position.value;
   }, portfolio.totalValue);
+}
+
+/**
+ * How many holdings have no market price and are carried at cost: the server
+ * had no quote and no live tick has priced them since. Without `livePrices`,
+ * counts what the server's own totals carry at cost.
+ */
+export function holdingsAtCost(portfolio: PlayerPortfolio | undefined, livePrices: LivePrices = {}): number {
+  if (!portfolio) return 0;
+  return portfolio.holdings.filter((h) => valueHolding(h, { live: livePrices[h.symbol] }).position.valuedAt === 'cost')
+    .length;
 }

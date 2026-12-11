@@ -5,13 +5,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { useAuthStore } from '@/stores/authStore';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
-import type { GameStatus, StockQuote } from '@markettrader/shared';
+import type { GameStatus, HoldingPriceStatus, StockQuote } from '@markettrader/shared';
 import { useLiveStore } from '@/stores/liveStore';
 
 // Mutable so a test can render the page for a game in another phase.
 const gameFixture = vi.hoisted(() => ({ status: 'active' as GameStatus }));
 // What the REST quote for the selected symbol has returned, if anything.
 const quoteFixture = vi.hoisted(() => ({ data: undefined as StockQuote | undefined }));
+// How the server priced the AAPL holding.
+const aaplFixture = vi.hoisted(() => ({ priceStatus: 'live' as HoldingPriceStatus }));
 
 vi.mock('@/api/games', async () => {
   const actual = await vi.importActual<typeof import('@/api/games')>('@/api/games');
@@ -57,17 +59,29 @@ vi.mock('@/api/trades', () => ({
       totalValue: 118902,
       reservedCash: 0,
       holdings: [
-        {
-          symbol: 'AAPL',
-          quantity: 120,
-          reservedQuantity: 0,
-          avgCostBasis: 175,
-          currentPrice: 189.42,
-          marketValue: 22730.4,
-          unrealizedPnL: 1730.4,
-          unrealizedPnLPercent: 8.24,
-          priceStatus: 'live',
-        },
+        aaplFixture.priceStatus === 'unavailable'
+          ? {
+              symbol: 'AAPL',
+              quantity: 120,
+              reservedQuantity: 0,
+              avgCostBasis: 175,
+              currentPrice: 175,
+              marketValue: 21000,
+              unrealizedPnL: 0,
+              unrealizedPnLPercent: 0,
+              priceStatus: 'unavailable',
+            }
+          : {
+              symbol: 'AAPL',
+              quantity: 120,
+              reservedQuantity: 0,
+              avgCostBasis: 175,
+              currentPrice: 189.42,
+              marketValue: 22730.4,
+              unrealizedPnL: 1730.4,
+              unrealizedPnLPercent: 8.24,
+              priceStatus: aaplFixture.priceStatus,
+            },
         {
           symbol: 'NVDA',
           quantity: 40,
@@ -162,6 +176,7 @@ describe('GameDetailPage', () => {
     });
     gameFixture.status = 'active';
     quoteFixture.data = undefined;
+    aaplFixture.priceStatus = 'live';
     useLiveStore.setState({ pricesBySymbol: {} });
     useQuoteDialogStore.getState().closeQuote();
     useQuoteDialogStore.getState().closeTradeOrder();
@@ -285,6 +300,18 @@ describe('GameDetailPage', () => {
       if (quote) quoteFixture.data = tick(102);
       render(wrap());
       expect(strip()).toEqual({ price, change });
+    });
+
+    it('never shows the cost basis of a holding the server could not quote', () => {
+      aaplFixture.priceStatus = 'unavailable';
+      render(wrap());
+      expect(strip()).toEqual({ price: '—No quote', change: null });
+    });
+
+    it("labels the holding's delayed server price", () => {
+      aaplFixture.priceStatus = 'delayed';
+      render(wrap());
+      expect(strip().price).toBe('189.42Delayed');
     });
   });
 

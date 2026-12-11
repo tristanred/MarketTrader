@@ -1,11 +1,13 @@
 import { useMemo } from 'react';
-import type { PlayerPortfolio } from '@markettrader/shared';
+import type { PlayerPortfolio, StockQuote } from '@markettrader/shared';
 import { useLiveStore } from '@/stores/liveStore';
 import {
   derivePositionView,
   findHolding,
+  holdingsAtCost,
   liveTotalValue,
   type PositionView,
+  type QuotedPrice,
 } from '@/lib/positionView';
 
 /**
@@ -16,14 +18,22 @@ export function useLivePrice(symbol: string | null | undefined): number | undefi
   return useLiveStore((s) => (symbol ? s.pricesBySymbol[symbol]?.price : undefined));
 }
 
+/**
+ * The live tick for one symbol, staleness included. A tick replaces only its
+ * own symbol's entry, so another symbol's tick does not re-render the caller.
+ */
+export function useLiveQuote(symbol: string | null | undefined): StockQuote | undefined {
+  return useLiveStore((s) => (symbol ? s.pricesBySymbol[symbol] : undefined));
+}
+
 /** What the caller already fetched; the hook starts no request of its own. */
 export interface PositionViewSources {
   /** The game's portfolio query data; undefined outside a game or while loading. */
   portfolio: PlayerPortfolio | undefined;
-  /** REST quote price, if the caller runs `useStockQuote` for this symbol. */
-  quote?: number | undefined;
-  /** REST details price, if the caller runs `useStockDetails` for this symbol. */
-  details?: number | undefined;
+  /** REST quote, if the caller runs `useStockQuote` for this symbol. */
+  quote?: QuotedPrice | undefined;
+  /** REST details, if the caller runs `useStockDetails` for this symbol. */
+  details?: QuotedPrice | undefined;
 }
 
 /**
@@ -34,7 +44,7 @@ export function usePositionView(
   symbol: string | null | undefined,
   { portfolio, quote, details }: PositionViewSources,
 ): PositionView {
-  const live = useLivePrice(symbol);
+  const live = useLiveQuote(symbol);
   const holding = findHolding(portfolio, symbol);
   return useMemo(
     () => derivePositionView(holding, { live, quote, details }),
@@ -48,4 +58,9 @@ export function usePositionView(
  */
 export function useLiveTotalValue(portfolio: PlayerPortfolio | undefined): number | undefined {
   return useLiveStore((s) => (portfolio ? liveTotalValue(portfolio, s.pricesBySymbol) : undefined));
+}
+
+/** {@link holdingsAtCost} at the current live ticks. Selects a number, like {@link useLiveTotalValue}. */
+export function useHoldingsAtCost(portfolio: PlayerPortfolio | undefined): number {
+  return useLiveStore((s) => holdingsAtCost(portfolio, s.pricesBySymbol));
 }

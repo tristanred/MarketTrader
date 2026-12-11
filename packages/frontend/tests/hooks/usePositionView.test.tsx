@@ -33,12 +33,19 @@ describe('usePositionView', () => {
   });
 
   it("joins the symbol's live tick with its holding", () => {
-    const { result } = renderHook(() => usePositionView('AAPL', { portfolio: PORTFOLIO, quote: 102 }));
-    expect(result.current.price).toEqual({ value: 102, source: 'quote' });
+    const quote = { price: 102 };
+    const { result } = renderHook(() => usePositionView('AAPL', { portfolio: PORTFOLIO, quote }));
+    expect(result.current.price).toEqual({ value: 102, source: 'quote', delayed: false });
 
     act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 110)]));
-    expect(result.current.price).toEqual({ value: 110, source: 'live' });
-    expect(result.current.position?.marketValue).toBe(1_100);
+    expect(result.current.price).toEqual({ value: 110, source: 'live', delayed: false });
+    expect(result.current.position?.value).toBe(1_100);
+  });
+
+  it("labels a stale tick's price as delayed", () => {
+    const { result } = renderHook(() => usePositionView('AAPL', { portfolio: PORTFOLIO }));
+    act(() => useLiveStore.getState().applyPriceUpdate([{ ...tick('AAPL', 99), stale: true }]));
+    expect(result.current.price).toEqual({ value: 99, source: 'live', delayed: true });
   });
 
   it("does not re-render on another symbol's tick", () => {

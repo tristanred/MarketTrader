@@ -95,4 +95,49 @@ describe('HoldingsPanel', () => {
       expect(aaplRow()).toHaveTextContent('+14.29%');
     });
   });
+
+  describe('price status', () => {
+    function aaplRow() {
+      return screen.getByRole('button', { name: /^AAPL,/ });
+    }
+    // The server had no quote: AAPL is carried at its $175 cost, 120 × 175.
+    const unpriced: HoldingRow = {
+      ...ROWS[0]!,
+      currentPrice: 175,
+      marketValue: 21_000,
+      unrealizedPnL: 0,
+      unrealizedPnLPercent: 0,
+      priceStatus: 'unavailable',
+    };
+
+    it('shows a holding with no quote at cost, with no P&L', () => {
+      render(<HoldingsPanel rows={[unpriced, ROWS[1]!]} onSelect={vi.fn()} />);
+      expect(aaplRow()).toHaveTextContent('at cost$21,000.00');
+      expect(aaplRow()).not.toHaveTextContent('+$0');
+      expect(aaplRow()).not.toHaveTextContent('0.00%');
+      expect(aaplRow()).toHaveTextContent(/175\.00——$/);
+      expect(aaplRow()).toHaveAccessibleName(/no quote, valued at cost/);
+      expect(screen.getByRole('button', { name: /^NVDA,/ })).not.toHaveTextContent('at cost');
+    });
+
+    it('values it at market again once a tick prices it', () => {
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z' },
+        },
+      });
+      render(<HoldingsPanel rows={[unpriced]} onSelect={vi.fn()} />);
+      expect(aaplRow()).not.toHaveTextContent('at cost');
+      expect(aaplRow()).toHaveTextContent('$24,000.00');
+      expect(aaplRow()).toHaveTextContent('+14.29%');
+    });
+
+    it('labels a delayed price', () => {
+      render(<HoldingsPanel rows={[{ ...ROWS[0]!, priceStatus: 'delayed' }, ROWS[1]!]} onSelect={vi.fn()} />);
+      expect(screen.getByText('Delayed').className).toMatch(/text-loss/);
+      expect(aaplRow()).toHaveTextContent('Delayed$22,730.40');
+      expect(aaplRow()).toHaveTextContent('+8.24%');
+      expect(aaplRow()).toHaveAccessibleName(/delayed price/);
+    });
+  });
 });

@@ -5,6 +5,8 @@ import { Input } from '@/components/ui/input';
 import { useStockSearch, useStockDetails, useStockQuote } from '@/api/stocks';
 import { usePlaceTrade, usePortfolio } from '@/api/trades';
 import { useLivePrice, usePositionView } from '@/hooks/usePositionView';
+import { holdingsAtCost } from '@/lib/positionView';
+import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import { toast } from '@/components/ui/toast';
 import { extractApiMessage } from '@/lib/extractApiMessage';
 import { cn, formatPct, formatUSD, SYMBOL_RE } from '@/lib/utils';
@@ -110,10 +112,12 @@ export function TradeOrderDialog({
   const place = usePlaceTrade(gameId);
   const { price, position } = usePositionView(activeSymbol, {
     portfolio: portfolio.data,
-    quote: quote.data?.price,
-    details: details.data?.price,
+    quote: quote.data,
+    details: details.data,
   });
 
+  // Undefined unless some source holds a market price: a holding carried at
+  // cost has none, so nothing below sizes or estimates from its cost basis.
   const displayPrice = price?.value;
 
   // Helper: pick a sane default for the conditional price field that this
@@ -141,6 +145,9 @@ export function TradeOrderDialog({
 
   const cashBalance = portfolio.data?.cashBalance ?? 0;
   const totalPortfolioValue = portfolio.data?.totalValue ?? 0;
+  // The bar splits the server's total, which carries an unquoted holding at
+  // cost, so it is drawn only when every number in it is a market value.
+  const allocationPriced = displayPrice !== undefined && holdingsAtCost(portfolio.data) === 0;
   // Owned shares drive the Current → After preview; only the ones no open
   // sell order holds can go into this order.
   const heldQuantity = position?.owned ?? 0;
@@ -384,11 +391,18 @@ export function TradeOrderDialog({
                   )}
                 </div>
               </div>
+              {displayPrice === undefined && position?.valuedAt === 'cost' && (
+                <div className="text-right">
+                  <div className="font-mono text-xl font-bold leading-none tabular-nums">—</div>
+                  <NoQuoteTag className="mt-1 block text-[10px] uppercase tracking-[0.14em]" />
+                </div>
+              )}
               {displayPrice !== undefined && (
                 <div className="text-right">
                   <div className="font-mono text-xl font-bold leading-none tabular-nums">
                     {formatUSD(displayPrice)}
                   </div>
+                  {price?.delayed && <DelayedTag className="text-[10px] uppercase tracking-[0.14em]" />}
                   {details.data && (
                     <div
                       className={cn(
@@ -548,7 +562,7 @@ export function TradeOrderDialog({
               </section>
 
               {/* PORTFOLIO ALLOCATION */}
-              {totalPortfolioValue > 0 && (
+              {totalPortfolioValue > 0 && allocationPriced && (
                 <section className="space-y-2">
                   <div className="text-[10px] uppercase tracking-[0.14em] text-muted">
                     Portfolio after this trade
@@ -573,7 +587,11 @@ export function TradeOrderDialog({
                       Current → After
                     </span>
                   </div>
-                  <PositionCompare current={currentPosition} after={afterPosition} />
+                  <PositionCompare
+                    current={currentPosition}
+                    after={afterPosition}
+                    priced={displayPrice !== undefined}
+                  />
                 </section>
               )}
 
@@ -999,15 +1017,18 @@ const AllocationBar = memo(function AllocationBar({
 const PositionCompare = memo(function PositionCompare({
   current,
   after,
+  priced,
 }: {
   current: PositionSnapshot;
   after: PositionSnapshot;
+  /** False without a market price: values, and the after-trade cost, are then unknown. */
+  priced: boolean;
 }) {
   return (
     <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-3">
-      <PositionCard label="Current" snapshot={current} />
+      <PositionCard label="Current" snapshot={current} priced={priced} />
       <div className="flex items-center justify-center text-muted">→</div>
-      <PositionCard label="After" snapshot={after} highlight />
+      <PositionCard label="After" snapshot={after} priced={priced} highlight />
     </div>
   );
 });
@@ -1015,10 +1036,12 @@ const PositionCompare = memo(function PositionCompare({
 const PositionCard = memo(function PositionCard({
   label,
   snapshot,
+  priced,
   highlight = false,
 }: {
   label: string;
   snapshot: PositionSnapshot;
+  priced: boolean;
   highlight?: boolean;
 }) {
   return (
@@ -1041,9 +1064,9 @@ const PositionCard = memo(function PositionCard({
       <CompareRow label="Shares" value={String(snapshot.shares)} />
       <CompareRow
         label="Avg cost"
-        value={snapshot.shares > 0 ? formatUSD(snapshot.avgCost) : '—'}
+        value={snapshot.shares > 0 && (priced || !highlight) ? formatUSD(snapshot.avgCost) : '—'}
       />
-      <CompareRow label="Value" value={formatUSD(snapshot.value)} bold />
+      <CompareRow label="Value" value={priced ? formatUSD(snapshot.value) : '—'} bold />
     </div>
   );
 });

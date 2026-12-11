@@ -198,19 +198,23 @@ function ArenaBody({
     selectedSymbol ? s.pricesBySymbol[selectedSymbol] : undefined,
   );
   const freshQuote = useStockQuote(selectedSymbol ?? '');
-  const { price } = usePositionView(selectedSymbol, {
+  const { price, position } = usePositionView(selectedSymbol, {
     portfolio: portfolioData,
-    quote: freshQuote.data?.price,
+    quote: freshQuote.data,
   });
   const quoted = liveTick ?? freshQuote.data;
   const quoteData:
-    | { last: number; changeAbs?: number; changePct?: number }
+    | { last: number; changeAbs?: number; changePct?: number; delayed: boolean }
+    | { noQuote: true }
     | undefined = price
     ? {
         last: price.value,
+        delayed: price.delayed,
         ...(quoted ? { changeAbs: quoted.change ?? 0, changePct: quoted.changePercent ?? 0 } : {}),
       }
-    : undefined;
+    : position?.valuedAt === 'cost'
+      ? { noQuote: true }
+      : undefined;
 
   const achievementsView = useAchievements(gameId);
 

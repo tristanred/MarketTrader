@@ -5,7 +5,9 @@ import { useLiveStore } from '@/stores/liveStore';
 import { QuoteInfo } from '@/components/QuoteInfo';
 
 const sources = vi.hoisted(() => ({
-  details: undefined as { symbol: string; price?: number; change?: number; changePercent?: number; fetchedAt: string } | undefined,
+  details: undefined as
+    | { symbol: string; price?: number; change?: number; changePercent?: number; fetchedAt: string; stale?: boolean }
+    | undefined,
   portfolio: undefined as PlayerPortfolio | undefined,
 }));
 
@@ -112,5 +114,57 @@ describe('QuoteInfo prices', () => {
     sources.portfolio = HELD;
     render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
     expect(screen.queryByText('Your position')).toBeNull();
+  });
+
+  describe('price status', () => {
+    const holding = HELD.holdings[0]!;
+    const withStatus = (priceStatus: 'delayed' | 'unavailable'): PlayerPortfolio => ({
+      ...HELD,
+      holdings: [
+        priceStatus === 'unavailable'
+          ? { ...holding, currentPrice: 100, marketValue: 1_000, unrealizedPnL: 0, unrealizedPnLPercent: 0, priceStatus }
+          : { ...holding, priceStatus },
+      ],
+    });
+
+    it('shows no price, and no P&L, for a holding the server could not quote', () => {
+      sources.portfolio = withStatus('unavailable');
+      render(<QuoteInfo symbol={SYMBOL} variant="compact" gameId="g1" />);
+      expect(heroPrice()).toBe('—');
+      expect(screen.getAllByText('No quote')).toHaveLength(2);
+      // The cost basis appears once, under its own name, never as the price.
+      expect(screen.getByText('$100.00').previousElementSibling?.textContent).toBe('Avg cost');
+      expect(screen.getByText('Unrealized').nextElementSibling?.textContent).toBe('—');
+    });
+
+    it('prices the hero from details even when the holding has no server quote', () => {
+      sources.portfolio = withStatus('unavailable');
+      sources.details = { symbol: SYMBOL, price: 97, fetchedAt: FETCHED_AT };
+      render(<QuoteInfo symbol={SYMBOL} variant="compact" gameId="g1" />);
+      expect(heroPrice()).toBe('$97.00');
+      expect(screen.queryByText('No quote')).toBeNull();
+      expect(unrealized()).toBe('-$30.00 (-3.00%)');
+    });
+
+    it("labels the holding's delayed server price", () => {
+      sources.portfolio = withStatus('delayed');
+      render(<QuoteInfo symbol={SYMBOL} variant="compact" gameId="g1" />);
+      expect(heroPrice()).toBe('$104.00');
+      expect(screen.getByText('Delayed').className).toMatch(/text-loss/);
+    });
+
+    it('labels stale details as delayed', () => {
+      sources.details = { symbol: SYMBOL, price: 103, fetchedAt: FETCHED_AT, stale: true };
+      render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
+      expect(screen.getByText('Delayed')).toBeInTheDocument();
+    });
+
+    it('drops the label once a fresh tick prices the hero', () => {
+      useLiveStore.setState({ pricesBySymbol: { [SYMBOL]: liveTick(101) } });
+      sources.details = { symbol: SYMBOL, price: 103, fetchedAt: FETCHED_AT, stale: true };
+      render(<QuoteInfo symbol={SYMBOL} variant="compact" />);
+      expect(heroPrice()).toBe('$101.00');
+      expect(screen.queryByText('Delayed')).toBeNull();
+    });
   });
 });

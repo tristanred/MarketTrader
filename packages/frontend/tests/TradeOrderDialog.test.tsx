@@ -23,6 +23,7 @@ import {
 } from '../src/api/stocks';
 import { usePortfolio, usePlaceTrade } from '../src/api/trades';
 import { useLiveStore } from '../src/stores/liveStore';
+import { useConnectionStore } from '../src/stores/connectionStore';
 import { TradeOrderDialog } from '../src/components/TradeOrderDialog';
 import { useToastStore } from '../src/components/ui/toast';
 
@@ -113,6 +114,7 @@ beforeEach(() => {
     pricesBySymbol: { [SYMBOL]: liveQuote },
     historyBySymbol: {},
   });
+  useConnectionStore.setState({ game: 'idle', global: 'idle' });
 });
 
 afterEach(() => {
@@ -472,6 +474,37 @@ describe('TradeOrderDialog', () => {
     });
   });
 
+  // 50 shares held at a $100 quote.
+  describe('estimating a sell', () => {
+    it('estimates a limit sell at its limit, and says so', async () => {
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} initialDirection="sell" />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '125' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Price per share').parentElement).toHaveTextContent('$125.00');
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$1,250.00');
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('$1,250.00');
+      expect(screen.getByText(/estimate at your limit price or better/i)).toBeInTheDocument();
+      // The shares left are still worth the market's price.
+      const row = (label: string) =>
+        screen.getAllByText(label, { selector: 'span' }).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Value')).toEqual(['$5,000.00', '$4,000.00']);
+    });
+
+    it('estimates a stop sell at the quote, since it sells at the market once triggered', async () => {
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} initialDirection="sell" />));
+      await selectPriceType(user, 'STOP');
+      fireEvent.change(screen.getByLabelText(/stop price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$1,000.00');
+      expect(screen.getByText(/estimate at current quote price/i)).toBeInTheDocument();
+    });
+  });
+
   describe('quick-fill quantity buttons', () => {
     it('jumps to the increment on the first press instead of adding to the default', async () => {
       const user = userEvent.setup();
@@ -516,15 +549,22 @@ describe('TradeOrderDialog', () => {
   // The dialog's wiring into the position view (whose own suite carries the
   // precedence rule). Live 101, REST quote 102, REST details 103, portfolio row 104.
   describe('current price', () => {
-    function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }) {
-      useLiveStore.setState({ pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101 } } : {} });
+    // `at` holds when this browser received each source; without it every source is untimed.
+    type Times = Record<'tickAt' | 'quoteAt' | 'detailsAt' | 'portfolioAt', number>;
+    function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }, at?: Times) {
+      useLiveStore.setState({
+        pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101, ...(at && { observedAt: at.tickAt }) } } : {},
+      });
       vi.mocked(useStockQuote).mockReturnValue({
         data: quote ? { ...liveQuote, price: 102 } : undefined,
+        dataUpdatedAt: at?.quoteAt,
       } as unknown as ReturnType<typeof useStockQuote>);
       vi.mocked(useStockDetails).mockReturnValue({
         data: details ? { symbol: SYMBOL, price: 103, fetchedAt: liveQuote.fetchedAt } : undefined,
+        dataUpdatedAt: at?.detailsAt,
       } as unknown as ReturnType<typeof useStockDetails>);
       vi.mocked(usePortfolio).mockReturnValue({
+        dataUpdatedAt: at?.portfolioAt,
         data: {
           cashBalance: 100_000,
           holdings: [
@@ -562,16 +602,43 @@ describe('TradeOrderDialog', () => {
       expect(pricePerShare()).toBe('$104.00');
     });
 
-    it('skips the REST quote fetch while a live tick prices the symbol', () => {
+    it('skips the REST quote fetch while the game socket is live and a tick prices the symbol', () => {
       seed({ live: true, quote: false, details: false });
+      useConnectionStore.setState({ game: 'live' });
       render(wrap(<TradeOrderDialog {...baseProps} />));
       expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: false });
     });
 
     it('fetches the REST quote when no live tick has landed', () => {
       seed({ live: false, quote: false, details: false });
+      useConnectionStore.setState({ game: 'live' });
       render(wrap(<TradeOrderDialog {...baseProps} />));
       expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: true });
+    });
+
+    // A tick kept through a reconnect stops moving; only the quote's poll can replace it.
+    it.each(['idle', 'connecting', 'reconnecting', 'offline'] as const)(
+      'fetches the REST quote while the game socket is %s, though a tick is kept',
+      (game) => {
+        seed({ live: true, quote: false, details: false });
+        useConnectionStore.setState({ game });
+        render(wrap(<TradeOrderDialog {...baseProps} />));
+        expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: true });
+      },
+    );
+
+    describe('while the game socket is not live', () => {
+      it.each([
+        { name: 'a quote refetched after the kept tick', at: { tickAt: 1_000, quoteAt: 61_000, detailsAt: 500, portfolioAt: 500 }, price: '$102.00' },
+        { name: 'details fetched after the kept tick', at: { tickAt: 1_000, quoteAt: 500, detailsAt: 61_000, portfolioAt: 500 }, price: '$103.00' },
+        { name: 'a portfolio refetched after the kept tick', at: { tickAt: 1_000, quoteAt: 500, detailsAt: 500, portfolioAt: 61_000 }, price: '$104.00' },
+        { name: 'the tick, when nothing arrived since', at: { tickAt: 61_000, quoteAt: 1_000, detailsAt: 1_000, portfolioAt: 1_000 }, price: '$101.00' },
+      ])('prices the ticket from $name', ({ at, price }) => {
+        seed({ live: true, quote: true, details: true }, at);
+        useConnectionStore.setState({ game: 'reconnecting' });
+        render(wrap(<TradeOrderDialog {...baseProps} />));
+        expect(pricePerShare()).toBe(price);
+      });
     });
   });
 
@@ -632,17 +699,78 @@ describe('TradeOrderDialog', () => {
       expect(submitBtn()).toBeDisabled();
     });
 
-    it('cannot size or submit a limit buy either, though its limit is typed', async () => {
+    // The server reserves a limit buy at its limit and needs no quote to take it.
+    it('sizes, totals and submits a limit buy at its limit', async () => {
       unpricedHolding();
       const user = userEvent.setup();
       render(wrap(<TradeOrderDialog {...baseProps} />));
       await selectPriceType(user, 'LIMIT');
       fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByRole('button', { name: /^max 1250$/i })).toBeEnabled();
+      expect(summary('Price per share')).toBe('$80.00');
+      expect(summary('Total')).toBe('$800.00*');
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('$800.00');
+      // No market price to measure the limit against.
+      expect(screen.queryByText(/vs last/)).toBeNull();
+      expect(submitBtn()).toBeEnabled();
+      await user.click(submitBtn());
+      expect(placeMutate).toHaveBeenCalledWith(
+        expect.objectContaining({ orderType: 'limit', limitPrice: 80, quantity: 10 }),
+      );
+    });
+
+    it('sizes a stop buy at its stop', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'STOP');
+      fireEvent.change(screen.getByLabelText(/stop price/i), { target: { value: '125' } });
+
+      expect(screen.getByRole('button', { name: /^max 800$/i })).toBeEnabled();
+      expect(submitBtn()).toBeEnabled();
+    });
+
+    it('projects the cost after a limit buy, but values neither position', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      // 50 held at $90, 10 more at $80.
+      const row = (label: string) => screen.getAllByText(label).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Avg cost')).toEqual(['$90.00', '$88.33']);
+      expect(row('Value')).toEqual(['—', '—']);
+      expect(screen.queryByText('Portfolio after this trade')).toBeNull();
+    });
+
+    it('cannot size a bracket buy with a market entry', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'BRACKET');
+      fireEvent.change(screen.getByLabelText(/take profit/i), { target: { value: '110' } });
+      fireEvent.change(screen.getByLabelText(/stop loss/i), { target: { value: '80' } });
 
       expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
       expect(submitBtn()).toBeDisabled();
-      expect(summary('Price per share')).toBe('—');
-      expect(summary('Total')).toBe('—*');
+    });
+
+    it('shows the shares a market sell leaves, though it prices nothing', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
+      await user.click(quickFill('+10'));
+
+      const row = (label: string) =>
+        screen.getAllByText(label, { selector: 'span' }).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Shares')).toEqual(['50', '40']);
+      expect(row('Avg cost')).toEqual(['$90.00', '$90.00']);
+      expect(row('Value')).toEqual(['—', '—']);
     });
 
     it('draws no allocation and no position values', () => {

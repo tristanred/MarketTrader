@@ -94,8 +94,28 @@ describe('resolveMarketPrice', () => {
       expect(resolveMarketPrice({ live: seen(101, 1_000, true), quote: seen(102, 2_000) })?.delayed).toBe(false);
     });
 
-    it('never weighs the holding server price against a timed source', () => {
-      expect(resolveMarketPrice({ live: seen(101, 1) }, HOLDING)?.source).toBe('live');
+    // The holding's server price, received with the portfolio, races as the last source.
+    it.each<[string, PriceInputs, number, string]>([
+      ['a portfolio refetched after a kept tick wins', { live: seen(101, 1_000), portfolioObservedAt: 61_000 }, 104, 'portfolio'],
+      ['a tick that just arrived beats a portfolio fetched earlier', { live: seen(101, 61_000), portfolioObservedAt: 1_000 }, 101, 'live'],
+      ['a quote refetched after the portfolio wins', { quote: seen(102, 61_000), portfolioObservedAt: 1_000 }, 102, 'quote'],
+      ['a portfolio refetched after details wins', { details: seen(103, 1_000), portfolioObservedAt: 61_000 }, 104, 'portfolio'],
+      ['the portfolio loses every tie', { live: seen(101, 5_000), portfolioObservedAt: 5_000 }, 101, 'live'],
+      ['an untimed portfolio only fills in for the others', { live: seen(101, 1) }, 101, 'live'],
+      ['an untimed portfolio fills in for nothing else', {}, 104, 'portfolio'],
+    ])('%s', (_, prices, value, source) => {
+      expect(resolveMarketPrice(prices, HOLDING)).toMatchObject({ value, source });
+    });
+
+    it('never races the cost basis of a holding the server could not quote, however recent', () => {
+      expect(resolveMarketPrice({ live: seen(101, 1_000), portfolioObservedAt: 61_000 }, UNPRICED)?.source).toBe('live');
+      expect(resolveMarketPrice({ portfolioObservedAt: 61_000 }, UNPRICED)).toBeNull();
+    });
+
+    it("takes a winning delayed server price's staleness", () => {
+      const delayed: EnrichedHolding = { ...HOLDING, priceStatus: 'delayed' };
+      expect(resolveMarketPrice({ live: seen(101, 1_000), portfolioObservedAt: 61_000 }, delayed)?.delayed).toBe(true);
+      expect(resolveMarketPrice({ live: seen(101, 61_000), portfolioObservedAt: 1_000 }, delayed)?.delayed).toBe(false);
     });
   });
 
@@ -253,6 +273,23 @@ describe('liveTotalValue', () => {
     expect(liveTotalValue(portfolio, { AAPL: tick(204) })).toBe(3_640 + 10 * 100);
   });
 
+  describe('against the time the portfolio was fetched', () => {
+    const seen = (price: number, observedAt: number) => ({ price, observedAt });
+
+    it('keeps the server value of a holding refetched after its tick', () => {
+      expect(liveTotalValue(portfolio, { AAPL: seen(110, 1_000) }, 61_000)).toBe(3_640);
+    });
+
+    it('re-values a holding whose tick arrived after the portfolio', () => {
+      expect(liveTotalValue(portfolio, { AAPL: seen(110, 61_000) }, 1_000)).toBe(3_640 + 10 * 6);
+    });
+
+    it('re-values a holding carried at cost at its tick, however recent the portfolio', () => {
+      const atCost: PlayerPortfolio = { ...portfolio, holdings: [UNPRICED], totalValue: 800 + 1_000 };
+      expect(liveTotalValue(atCost, { AAPL: seen(110, 1_000) }, 61_000)).toBe(800 + 1_100);
+    });
+  });
+
   it('keeps a holding carried at cost at its carrying value until a tick prices it', () => {
     const atCost: PlayerPortfolio = { ...portfolio, holdings: [UNPRICED], totalValue: 800 + 1_000 };
     expect(liveTotalValue(atCost, {})).toBe(1_800);
@@ -279,4 +316,17 @@ describe('holdingsAtCost', () => {
   it('is 0 while the portfolio loads', () => {
     expect(holdingsAtCost(undefined)).toBe(0);
   });
+
+  // Why it takes no portfolio time: recency only picks among prices, and
+  // whether any price exists does not depend on when each arrived.
+  it.each([HOLDING, { ...HOLDING, priceStatus: 'delayed' as const }, UNPRICED])(
+    'carries a %#th holding at cost or not whatever the portfolio time',
+    (holding) => {
+      for (const live of [undefined, { price: 101, observedAt: 1_000 }]) {
+        const untimed = derivePositionView(holding, { live }).position?.valuedAt;
+        expect(derivePositionView(holding, { live, portfolioObservedAt: 61_000 }).position?.valuedAt).toBe(untimed);
+        expect(derivePositionView(holding, { live, portfolioObservedAt: 1 }).position?.valuedAt).toBe(untimed);
+      }
+    },
+  );
 });

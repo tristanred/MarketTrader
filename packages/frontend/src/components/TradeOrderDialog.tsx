@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import { useStockSearch, useStockDetails, useStockQuote } from '@/api/stocks';
 import { usePlaceTrade, usePortfolio } from '@/api/trades';
 import { useLivePrice, usePositionView } from '@/hooks/usePositionView';
+import { useConnectionStore } from '@/stores/connectionStore';
 import { holdingsAtCost } from '@/lib/positionView';
 import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import { toast } from '@/components/ui/toast';
@@ -51,10 +52,18 @@ interface TradeOrderDialogProps {
 
 const COMMISSION_USD = 0;
 
-const ESTIMATE_BASIS_NOTE: Record<PriceBasis, string> = {
-  quote: 'Estimate at current quote price',
-  limit: 'Cash held at your limit price',
-  stop: 'Cash held at your stop price',
+// A buy holds cash at its price; a sell holds shares, so its figure is only an estimate.
+const ESTIMATE_BASIS_NOTE: Record<TradeDirection, Record<PriceBasis, string>> = {
+  buy: {
+    quote: 'Estimate at current quote price',
+    limit: 'Cash held at your limit price',
+    stop: 'Cash held at your stop price',
+  },
+  sell: {
+    quote: 'Estimate at current quote price',
+    limit: 'Estimate at your limit price or better',
+    stop: 'Estimate at your stop price',
+  },
 };
 
 /**
@@ -110,17 +119,21 @@ export function TradeOrderDialog({
   const debouncedQuery = useDebouncedValue(searchQuery, 250);
   const search = useStockSearch(debouncedQuery);
   const details = useStockDetails(activeSymbol ?? '');
-  // Skip the REST /stocks/:symbol fetch when a live WebSocket tick already
-  // gives us the current price. We still fetch when livePrice is undefined
-  // (e.g. dialog opens before the first tick lands).
+  // The REST quote is redundant only while the game socket is live and has
+  // ticked this symbol. A tick kept through a reconnect stops moving, and only
+  // this query's poll can replace it, so any other socket state fetches.
   const livePrice = useLivePrice(activeSymbol);
-  const quote = useStockQuote(activeSymbol ?? '', { enabled: livePrice === undefined });
+  const gameSocketLive = useConnectionStore((s) => s.game === 'live');
+  const quote = useStockQuote(activeSymbol ?? '', { enabled: !(gameSocketLive && livePrice !== undefined) });
   const portfolio = usePortfolio(gameId);
   const place = usePlaceTrade(gameId);
   const { price, position } = usePositionView(activeSymbol, {
     portfolio: portfolio.data,
+    portfolioObservedAt: portfolio.dataUpdatedAt,
     quote: quote.data,
+    quoteObservedAt: quote.dataUpdatedAt,
     details: details.data,
+    detailsObservedAt: details.dataUpdatedAt,
   });
 
   // Undefined unless some source holds a market price: a holding carried at
@@ -505,6 +518,7 @@ export function TradeOrderDialog({
                     current={currentPosition}
                     after={afterPosition}
                     priced={displayPrice !== undefined}
+                    afterCostKnown={!isBuy || ticket.unitPrice !== undefined}
                   />
                 </section>
               )}
@@ -618,7 +632,7 @@ export function TradeOrderDialog({
                   />
                 </div>
                 <p className="text-right text-[10px] uppercase tracking-[0.14em] text-muted">
-                  * {ESTIMATE_BASIS_NOTE[ticket.priceBasis]}
+                  * {ESTIMATE_BASIS_NOTE[tradeDirection][ticket.priceBasis]}
                 </p>
               </section>
             </>
@@ -926,17 +940,20 @@ const PositionCompare = memo(function PositionCompare({
   current,
   after,
   priced,
+  afterCostKnown,
 }: {
   current: PositionSnapshot;
   after: PositionSnapshot;
-  /** False without a market price: values, and the after-trade cost, are then unknown. */
+  /** False without a market price: both positions' values are then unknown. */
   priced: boolean;
+  /** False while the price the new shares cost is unknown: a buy sized at a missing quote. */
+  afterCostKnown: boolean;
 }) {
   return (
     <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-3">
-      <PositionCard label="Current" snapshot={current} priced={priced} />
+      <PositionCard label="Current" snapshot={current} priced={priced} costKnown />
       <div className="flex items-center justify-center text-muted">→</div>
-      <PositionCard label="After" snapshot={after} priced={priced} highlight />
+      <PositionCard label="After" snapshot={after} priced={priced} costKnown={afterCostKnown} highlight />
     </div>
   );
 });
@@ -945,11 +962,13 @@ const PositionCard = memo(function PositionCard({
   label,
   snapshot,
   priced,
+  costKnown,
   highlight = false,
 }: {
   label: string;
   snapshot: PositionSnapshot;
   priced: boolean;
+  costKnown: boolean;
   highlight?: boolean;
 }) {
   return (
@@ -972,7 +991,7 @@ const PositionCard = memo(function PositionCard({
       <CompareRow label="Shares" value={String(snapshot.shares)} />
       <CompareRow
         label="Avg cost"
-        value={snapshot.shares > 0 && (priced || !highlight) ? formatUSD(snapshot.avgCost) : '—'}
+        value={snapshot.shares > 0 && costKnown ? formatUSD(snapshot.avgCost) : '—'}
       />
       <CompareRow label="Value" value={priced ? formatUSD(snapshot.value) : '—'} bold />
     </div>

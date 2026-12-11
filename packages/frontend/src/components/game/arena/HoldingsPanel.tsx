@@ -8,8 +8,9 @@ import { cn } from '@/lib/utils';
 
 /**
  * A portfolio holding as the server priced it, plus a display name. Each row
- * re-values itself at its symbol's live tick through {@link valueHolding}; one
- * with no price at all shows its value at cost and no P&L.
+ * re-values itself through {@link valueHolding} at its symbol's live tick or
+ * the server's price, whichever arrived later; one with no price at all shows
+ * its value at cost and no P&L.
  */
 export interface HoldingRow extends EnrichedHolding {
   name: string;
@@ -17,6 +18,8 @@ export interface HoldingRow extends EnrichedHolding {
 
 export interface HoldingsPanelProps {
   rows: HoldingRow[];
+  /** The portfolio query's `dataUpdatedAt`, so a refetch since the last tick prices the rows. */
+  portfolioObservedAt?: number;
   onSelect?: (symbol: string) => void;
   className?: string;
 }
@@ -38,7 +41,7 @@ const WHOLE_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
  * Each row is memoized and subscribes to its own symbol's live tick, so a price
  * update for one holding doesn't re-render the others.
  */
-export function HoldingsPanel({ rows, onSelect, className }: HoldingsPanelProps) {
+export function HoldingsPanel({ rows, portfolioObservedAt, onSelect, className }: HoldingsPanelProps) {
   // Ranking and the weight-bar denominators come from the server's `marketValue`,
   // never the live store: reading prices here would re-render every row
   // on every tick and defeat the per-row subscription below.
@@ -62,6 +65,7 @@ export function HoldingsPanel({ rows, onSelect, className }: HoldingsPanelProps)
                 row={r}
                 maxValue={maxValue}
                 totalValue={totalValue}
+                {...(portfolioObservedAt !== undefined ? { portfolioObservedAt } : {})}
                 {...(onSelect ? { onSelect } : {})}
               />
             ))}
@@ -76,6 +80,7 @@ const HoldingRowItem = memo(function HoldingRowItem({
   row,
   maxValue,
   totalValue,
+  portfolioObservedAt,
   onSelect,
 }: {
   row: HoldingRow;
@@ -83,9 +88,10 @@ const HoldingRowItem = memo(function HoldingRowItem({
   maxValue: number;
   /** Server sum of all positions, for the announced allocation share. */
   totalValue: number;
+  portfolioObservedAt?: number;
   onSelect?: (symbol: string) => void;
 }) {
-  const { price, position } = valueHolding(row, { live: useLiveQuote(row.symbol) });
+  const { price, position } = valueHolding(row, { live: useLiveQuote(row.symbol), portfolioObservedAt });
   const { value, unrealizedPnL: pnlAbs, unrealizedPnLPercent: pnlPct } = position;
   const tone = pnlPct === null ? 'text-muted' : pnlPct >= 0 ? 'text-gain' : 'text-loss';
 

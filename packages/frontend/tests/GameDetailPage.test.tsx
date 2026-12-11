@@ -15,8 +15,12 @@ const quoteFixture = vi.hoisted(() => ({
   data: undefined as StockQuote | undefined,
   dataUpdatedAt: 0,
 }));
-// How the server priced the AAPL holding.
-const aaplFixture = vi.hoisted(() => ({ priceStatus: 'live' as HoldingPriceStatus }));
+// How the server priced the AAPL holding, and when this browser received the
+// portfolio (undefined: untimed, so its server price only fills in).
+const aaplFixture = vi.hoisted(() => ({
+  priceStatus: 'live' as HoldingPriceStatus,
+  portfolioAt: undefined as number | undefined,
+}));
 
 vi.mock('@/api/games', async () => {
   const actual = await vi.importActual<typeof import('@/api/games')>('@/api/games');
@@ -98,6 +102,7 @@ vi.mock('@/api/trades', () => ({
         },
       ],
     },
+    dataUpdatedAt: aaplFixture.portfolioAt,
     isLoading: false,
   }),
   useTradeHistory: () => ({ data: [] }),
@@ -181,6 +186,7 @@ describe('GameDetailPage', () => {
     quoteFixture.data = undefined;
     quoteFixture.dataUpdatedAt = 0;
     aaplFixture.priceStatus = 'live';
+    aaplFixture.portfolioAt = undefined;
     useLiveStore.setState({ pricesBySymbol: {} });
     useQuoteDialogStore.getState().closeQuote();
     useQuoteDialogStore.getState().closeTradeOrder();
@@ -328,6 +334,35 @@ describe('GameDetailPage', () => {
         quoteFixture.dataUpdatedAt = quoteAt;
         render(wrap());
         expect(strip()).toEqual({ price, change });
+      });
+    });
+
+    // The holdings row, the portfolio total and the strip all take the later of
+    // the kept tick and the portfolio's server price, so they agree.
+    describe('against a refetched portfolio, the later observation wins', () => {
+      beforeEach(() => vi.useFakeTimers({ toFake: ['Date'] }));
+      afterEach(() => vi.useRealTimers());
+
+      function aaplHolding() {
+        return screen.getByRole('button', { name: /^AAPL,/ });
+      }
+      function portfolioPanel() {
+        return screen.getByText(/your portfolio/i).parentElement!.parentElement!;
+      }
+
+      it.each([
+        // A tick kept while the socket is down, and a portfolio refetched since: no change, the server carries none.
+        { tickAt: 1_000, portfolioAt: 61_000, price: '189.42', change: null, row: '$22,730.40', total: '$118,902.00' },
+        // A tick that just arrived beats a portfolio fetched earlier. 118,902 − 22,730.40 + 120 × 200
+        { tickAt: 61_000, portfolioAt: 1_000, price: '200.00', change: '+1.50 (+0.50%)', row: '$24,000.00', total: '$120,171.60' },
+      ])('tick at $tickAt, portfolio at $portfolioAt → $price', ({ tickAt, portfolioAt, price, change, row, total }) => {
+        vi.setSystemTime(tickAt);
+        useLiveStore.getState().applyPriceUpdate([tick(200)]);
+        aaplFixture.portfolioAt = portfolioAt;
+        render(wrap());
+        expect(strip()).toEqual({ price, change });
+        expect(aaplHolding()).toHaveTextContent(row);
+        expect(portfolioPanel()).toHaveTextContent(total);
       });
     });
 

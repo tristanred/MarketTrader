@@ -30,6 +30,8 @@ export function useLiveQuote(symbol: string | null | undefined): LiveQuote | und
 export interface PositionViewSources {
   /** The game's portfolio query data; undefined outside a game or while loading. */
   portfolio: PlayerPortfolio | undefined;
+  /** The portfolio query's `dataUpdatedAt`. Without it the holding's server price only fills in for the others. */
+  portfolioObservedAt?: number | undefined;
   /** REST quote, if the caller runs `useStockQuote` for this symbol. */
   quote?: QuotedPrice | undefined;
   /** The quote query's `dataUpdatedAt`. Without it the quote counts as older than any tick. */
@@ -46,7 +48,7 @@ export interface PositionViewSources {
  */
 export function usePositionView(
   symbol: string | null | undefined,
-  { portfolio, quote, quoteObservedAt, details, detailsObservedAt }: PositionViewSources,
+  { portfolio, portfolioObservedAt, quote, quoteObservedAt, details, detailsObservedAt }: PositionViewSources,
 ): PositionView {
   const live = useLiveQuote(symbol);
   const holding = findHolding(portfolio, symbol);
@@ -56,8 +58,9 @@ export function usePositionView(
         live,
         quote: quote && { ...quote, observedAt: quoteObservedAt },
         details: details && { ...details, observedAt: detailsObservedAt },
+        portfolioObservedAt,
       }),
-    [holding, live, quote, quoteObservedAt, details, detailsObservedAt],
+    [holding, live, quote, quoteObservedAt, details, detailsObservedAt, portfolioObservedAt],
   );
 }
 
@@ -65,8 +68,13 @@ export function usePositionView(
  * {@link liveTotalValue} for the portfolio, or undefined while it loads. Selects
  * a number, so only a tick that moves the total re-renders the caller.
  */
-export function useLiveTotalValue(portfolio: PlayerPortfolio | undefined): number | undefined {
-  return useLiveStore((s) => (portfolio ? liveTotalValue(portfolio, s.pricesBySymbol) : undefined));
+export function useLiveTotalValue(
+  portfolio: PlayerPortfolio | undefined,
+  portfolioObservedAt?: number,
+): number | undefined {
+  return useLiveStore((s) =>
+    portfolio ? liveTotalValue(portfolio, s.pricesBySymbol, portfolioObservedAt) : undefined,
+  );
 }
 
 /** {@link holdingsAtCost} at the current live ticks. Selects a number, like {@link useLiveTotalValue}. */

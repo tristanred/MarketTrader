@@ -67,6 +67,7 @@ export function QuoteInfo({
   const gamePortfolio = gameId ? portfolio.data : undefined;
   const { price, position } = usePositionView(symbol, {
     portfolio: gamePortfolio,
+    portfolioObservedAt: portfolio.dataUpdatedAt,
     details: data,
     detailsObservedAt: details.dataUpdatedAt,
   });

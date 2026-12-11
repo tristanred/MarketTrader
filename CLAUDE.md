@@ -506,14 +506,16 @@ pnpm --filter server db:studio     # open Drizzle Studio
    cannot be fetched is carried at average cost and marked as such in the response
    (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order.
    The position view (`frontend/src/lib/positionView.ts`) joins a holding with its prices: of the
-   live tick, REST quote and REST details, the one this browser *received* most recently wins
-   (fixed order breaks ties), and the holding's server price counts only when none of them has one
+   live tick, REST quote, REST details and the holding's server price (received with the portfolio,
+   and only when the server quoted it), the one this browser *received* most recently wins (fixed
+   order breaks ties; a source passed without a time counts as oldest)
 7. Leaderboard rank = descending portfolio value
 
 **The trade dialog mirrors rules 1–4 in one place:** `frontend/src/lib/orderTicket.ts` decides how
 many shares an order may ask for, what it costs, which price fields are valid and what is sent;
 `TradeOrderDialog` only renders it, from the position view's price and position. A buy is sized at
-the price the server reserves cash at. `packages/shared/fixtures/order-reservation-cases.json` is
+the price the server reserves cash at, so a limit, stop or stop-limit buy is sized even with no
+quote; a sell is estimated where it fills (a limit sell at its limit). `packages/shared/fixtures/order-reservation-cases.json` is
 one table that a server route test and the ticket's test both read: a change to how the server
 reserves updates that table, and the ticket with it.
 

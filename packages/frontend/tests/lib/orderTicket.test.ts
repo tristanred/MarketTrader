@@ -151,6 +151,33 @@ describe('sizing at what the server reserves (shared with the server)', () => {
     expect(ticket.maxQuantity).toBe(c.maxQuantity);
     if (c.order.direction === 'buy') expect(ticket.unitPrice).toBe(c.unitPrice);
   });
+
+  // The same buys with no market price at all. One sized at a price the player
+  // typed is sized exactly as with a quote; one sized at the quote has nothing to size from.
+  const sizedAtQuote = (o: ReservationCase['order']) =>
+    o.orderType === 'market' || (o.orderType === 'bracket' && o.limitPrice === undefined);
+  it.each(
+    reservations.cases.filter((c) => c.order.direction === 'buy').map((c) => [c.name, c] as const),
+  )('with no market price: %s', (_name, c) => {
+    const text = (n: number | undefined) => (n === undefined ? '' : String(n));
+    const ticket = evaluateOrderTicket(
+      draft({
+        direction: 'buy',
+        orderType: c.order.orderType,
+        limitPrice: text(c.order.limitPrice),
+        stopPrice: text(c.order.stopPrice),
+        takeProfitPrice: text(c.order.takeProfitPrice),
+        stopLossPrice: text(c.order.stopLossPrice),
+      }),
+      { cashBalance: c.cash ?? reservations.cash, availableShares: 0, price: null },
+      0,
+    );
+    if (sizedAtQuote(c.order)) {
+      expect([ticket.maxQuantity, ticket.unitPrice, ticket.ready]).toEqual([0, undefined, false]);
+    } else {
+      expect([ticket.maxQuantity, ticket.unitPrice, ticket.ready]).toEqual([c.maxQuantity, c.unitPrice, true]);
+    }
+  });
 });
 
 describe('sizing', () => {
@@ -182,9 +209,25 @@ describe('sizing', () => {
     ]);
   });
 
-  it('estimates a sell at the quote, whatever its order type', () => {
-    const t = evaluate({ direction: 'sell', orderType: 'limit', limitPrice: '125', quantity: 10 });
-    expect([t.unitPrice, t.notional, t.total, t.priceBasis]).toEqual([100, 1_000, 1_000, 'quote']);
+  // A sell holds shares, not cash: its estimate is where it fills. A limit fills
+  // at its limit or better; a market order, and a stop once triggered, at the market.
+  it.each([
+    ['market', {}, 100, 'quote'],
+    ['stop', { stopPrice: '80' }, 100, 'quote'],
+    ['limit', { limitPrice: '125' }, 125, 'limit'],
+    ['stop_limit', { stopPrice: '80', limitPrice: '79' }, 79, 'limit'],
+    ['bracket', { limitPrice: '110', takeProfitPrice: '90', stopLossPrice: '120' }, 110, 'limit'],
+    ['bracket', { takeProfitPrice: '90', stopLossPrice: '120' }, 100, 'quote'],
+  ] as const)('estimates a %s sell (%j) at %d', (orderType, prices, unit, basis) => {
+    const t = evaluate({ direction: 'sell', orderType, quantity: 10, ...prices });
+    expect([t.unitPrice, t.notional, t.total, t.priceBasis]).toEqual([unit, unit * 10, unit * 10, basis]);
+  });
+
+  it('estimates a limit sell at its limit without a market price, and a market sell at nothing', () => {
+    const limit = evaluate({ direction: 'sell', orderType: 'limit', limitPrice: '125', quantity: 10 }, { price: null });
+    expect([limit.unitPrice, limit.total, limit.ready]).toEqual([125, 1_250, true]);
+    const market = evaluate({ direction: 'sell', quantity: 10 }, { price: null });
+    expect([market.unitPrice, market.total, market.ready]).toEqual([undefined, undefined, true]);
   });
 
   it('values the shares at the reservation price, before commission', () => {
@@ -209,21 +252,35 @@ describe('sizing', () => {
   });
 
   // The position view's price is null when no source quotes the symbol,
-  // including a holding the server carries at cost. A limit or stop buy needs
-  // no quote at the server, but the ticket sizes no buy it cannot price.
+  // including a holding the server carries at cost. A cost basis never stands in.
   it.each([
     ['market', {}],
-    ['limit', { limitPrice: '80' }],
-    ['stop', { stopPrice: '125' }],
-    ['stop_limit', { stopPrice: '125', limitPrice: '126' }],
-    ['bracket', { limitPrice: '95', takeProfitPrice: '110', stopLossPrice: '90' }],
     ['bracket', { takeProfitPrice: '110', stopLossPrice: '90' }],
-  ] as const)('cannot size or price a %s buy without a market price (%j)', (orderType, prices) => {
+  ] as const)('cannot size or price a %s buy sized at the quote without one (%j)', (orderType, prices) => {
     const ticket = evaluate({ orderType, quantity: 10, ...prices }, { price: null });
     expect(ticket.maxQuantity).toBe(0);
     expect(ticket.ready).toBe(false);
     expect(ticket.unitPrice).toBeUndefined();
+    expect(ticket.notional).toBeUndefined();
     expect(ticket.total).toBeUndefined();
+  });
+
+  // The server reserves these at the price the player typed and needs no quote to accept them.
+  it.each([
+    ['limit', { limitPrice: '80' }, 80, 'limit'],
+    ['stop', { stopPrice: '125' }, 125, 'stop'],
+    ['stop_limit', { stopPrice: '125', limitPrice: '126' }, 126, 'limit'],
+    ['bracket', { limitPrice: '95', takeProfitPrice: '110', stopLossPrice: '90' }, 95, 'limit'],
+  ] as const)('sizes and prices a %s buy at its own price without a market price (%j)', (orderType, prices, unit, basis) => {
+    const withQuote = evaluate({ orderType, quantity: 10, ...prices });
+    const ticket = evaluate({ orderType, quantity: 10, ...prices }, { price: null });
+    expect(ticket).toEqual(withQuote);
+    expect([ticket.unitPrice, ticket.notional, ticket.priceBasis, ticket.ready]).toEqual([unit, unit * 10, basis, true]);
+  });
+
+  it('still waits for the price a buy is sized at without a market price', () => {
+    const ticket = evaluate({ orderType: 'limit', limitPrice: '', quantity: 10 }, { price: null });
+    expect([ticket.maxQuantity, ticket.ready]).toEqual([0, false]);
   });
 
   it('still sizes a sell from its shares without a market price, but prices nothing', () => {
@@ -409,6 +466,15 @@ describe('describeOutcome', () => {
     ],
   ] as const)('states a resting %s order by the prices the server stored', (_name, orders, description) => {
     expect(describeOutcome(working(...orders), order)).toEqual({ title: 'Buy 3 AAPL placed', description });
+  });
+
+  it('states a resting limit sell by its limit, not by the estimate', () => {
+    expect(
+      describeOutcome(working(resting({ direction: 'sell', limitPrice: 125, timeInForce: 'day' })), {
+        ...order,
+        direction: 'sell',
+      }),
+    ).toEqual({ title: 'Sell 3 AAPL placed', description: 'Limit $125.00 · Day. Fills when the price is reached.' });
   });
 
   it('states a queued buy by the cash held, never as a fill', () => {

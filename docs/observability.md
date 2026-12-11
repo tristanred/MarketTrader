@@ -153,9 +153,11 @@ preference.
   pending-orders settler, the portfolio-snapshot worker, the Discover worker (`worker=discover`;
   its provider calls appear as `operation=getMarketMovers`), the hourly
   `worker=stock-analysis-prune`, `worker=usage-rollup`, the 5-second `worker=indices-broadcaster`
-  and the WebSocket `worker=ws-heartbeat`. A tick skipped because the previous one is still
-  running records nothing, so a slow upstream shows as long `worker.duration` and fewer ticks, not
-  as errors.
+  the WebSocket `worker=ws-heartbeat`, and the two revalidation sweeps (`worker=ws-revalidation`,
+  `worker=global-ws-revalidation`). A sweep catches and logs its own failure
+  (`… revalidation sweep failed`), so its ticks always record `outcome=ok`. A tick skipped because
+  the previous one is still running records nothing, so a slow upstream shows as long
+  `worker.duration` and fewer ticks, not as errors.
 - **Stock analysis** — two manual spans, both ended in `finally`:
   - `analysis.generate` (`services/stock-analysis/service.ts`), one per fresh generation, with
     `analysis.symbol`, `analysis.model` (the configured `ANALYSIS_MODEL`), `analysis.inputs`

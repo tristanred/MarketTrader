@@ -222,7 +222,7 @@ export async function buildApp(
     ...(leaderboardThrottleMs !== undefined && { leaderboardThrottleMs }),
   });
   app.decorate('orderAnnouncer', announcer);
-  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log });
+  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log, announcer });
 
   const stopAnalytics = registerAnalytics(bus, db, analytics);
   app.addHook('onClose', async () => {

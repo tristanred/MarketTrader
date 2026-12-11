@@ -315,6 +315,33 @@ describe('order outcomes — what each transition announces', () => {
       );
     });
 
+    it('ending a game announces each order it cancelled as GAME_ENDED', async () => {
+      const { gameId, headers } = await seedGame();
+      const tradeId = await placeRestingLimit(gameId, headers);
+      broadcast.mockClear();
+      const res = await app.inject({
+        method: 'POST', url: `/admin/games/${gameId}/status`, headers: adminHeaders, payload: { status: 'ended' },
+      });
+      expect(res.statusCode, res.body).toBe(204);
+      const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, tradeId));
+      expect(row?.cancelReason).toBe('GAME_ENDED');
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'GAME_ENDED' }) },
+      ]);
+    });
+
+    it('an order the finale missed is announced when the tick cancels it', async () => {
+      const { gameId, headers } = await seedGame();
+      const tradeId = await placeRestingLimit(gameId, headers);
+      // Ended without its finale, as after a crash between the write and the cancel.
+      await db.update(schema.games).set({ status: 'ended' }).where(eq(schema.games.id, gameId));
+      broadcast.mockClear();
+      await tick();
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'GAME_ENDED' }) },
+      ]);
+    });
+
     it('a pending order cancelled at settle sends order_cancelled and meters cancelled', async () => {
       const { gameId, headers } = await seedGame();
       const pendingId = await placePending(gameId, headers, 60);

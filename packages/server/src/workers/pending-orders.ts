@@ -3,6 +3,7 @@ import type { Db } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import {
+  type CancelledOrder,
   cancelOpenOrdersInEndedGames,
   expireDayOrders,
   sweepOpenOrders,
@@ -56,8 +57,10 @@ export async function runPendingOrdersTick(deps: {
   }
   // Ending a game cancels its orders, but only once and best-effort; this
   // makes "an ended game holds no open orders" hold whatever was missed.
+  let endedGameCancels: CancelledOrder[] = [];
   try {
     const ended = await cancelOpenOrdersInEndedGames(db);
+    endedGameCancels = ended.cancelled;
     for (const f of ended.failures) {
       logger?.error({ err: f.error, tradeId: f.tradeId }, 'open order in an ended game could not be cancelled; left open');
     }
@@ -118,7 +121,7 @@ export async function runPendingOrdersTick(deps: {
 
   if (!announcer) return;
 
-  const announcements: OrderOutcome[] = [];
+  const announcements: OrderOutcome[] = [{ kind: 'cancelled', orders: endedGameCancels }];
   for (const o of outcomes) {
     if (o.kind === 'filled') {
       announcements.push({ kind: 'filled', result: o.result, origin: 'settler' });

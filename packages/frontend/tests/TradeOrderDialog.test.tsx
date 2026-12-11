@@ -403,6 +403,32 @@ describe('TradeOrderDialog', () => {
       expect(screen.getByText(/cash held at your limit price/i)).toBeInTheDocument();
     });
 
+    it('converts shares to an amount, and draws the allocation, at the limit price', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('$800.00');
+      expect(screen.getByTitle('AAPL 8.0%')).toBeInTheDocument();
+      expect(screen.getByTitle('Cash 92.0%')).toBeInTheDocument();
+    });
+
+    it('projects the average cost after a limit buy at its limit, and values the position at the quote', async () => {
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      // 50 held at $90, 10 more at $80.
+      const row = (label: string) => screen.getAllByText(label).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Avg cost')).toEqual(['$90.00', '$88.33']);
+      expect(row('Value')).toEqual(['$5,000.00', '$6,000.00']);
+    });
+
     it('totals a market buy at the quote', async () => {
       cash(10_000);
       const user = userEvent.setup();

@@ -175,7 +175,17 @@ describe('sizing', () => {
 
   it('estimates a sell at the quote, whatever its order type', () => {
     const t = evaluate({ direction: 'sell', orderType: 'limit', limitPrice: '125', quantity: 10 });
-    expect([t.unitPrice, t.total, t.priceBasis]).toEqual([100, 1_000, 'quote']);
+    expect([t.unitPrice, t.notional, t.total, t.priceBasis]).toEqual([100, 1_000, 1_000, 'quote']);
+  });
+
+  it('values the shares at the reservation price, before commission', () => {
+    const ticket = evaluateOrderTicket(
+      draft({ orderType: 'limit', limitPrice: '80', quantity: 10 }),
+      position(),
+      5,
+    );
+    expect([ticket.notional, ticket.total]).toEqual([800, 805]);
+    expect(evaluate({ quantity: 10 }, { price: null }).notional).toBeUndefined();
   });
 
   it('caps a sell at the shares no order holds', () => {

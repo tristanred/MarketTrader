@@ -84,7 +84,12 @@ export interface OrderTicket {
   unitPrice: number | undefined;
   /** Where `unitPrice` comes from. */
   priceBasis: PriceBasis;
-  /** `unitPrice × quantity + commission`; `undefined` while `unitPrice` is. */
+  /**
+   * `unitPrice × quantity`: the shares' worth at the price the order reserves,
+   * which the dialog's Amount and allocation bar show. `undefined` while `unitPrice` is.
+   */
+  notional: number | undefined;
+  /** `notional + commission`; `undefined` while `unitPrice` is. */
   total: number | undefined;
   fields: {
     limitPrice: PriceFieldState;
@@ -182,13 +187,15 @@ export function evaluateOrderTicket(
       ? maxAffordable(position.cashBalance - commission, unitPrice)
       : Math.max(0, position.availableShares);
   const quantity = Math.min(Math.max(1, draft.quantity ?? 1), Math.max(1, maxQuantity));
-  const total = unitPrice === undefined ? undefined : unitPrice * quantity + commission;
+  const notional = unitPrice === undefined ? undefined : unitPrice * quantity;
+  const total = notional === undefined ? undefined : notional + commission;
 
   return {
     maxQuantity,
     quantity,
     unitPrice,
     priceBasis,
+    notional,
     total,
     fields,
     bracketError,

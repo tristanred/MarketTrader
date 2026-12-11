@@ -158,7 +158,7 @@ export function TradeOrderDialog({
     COMMISSION_USD,
   );
   const { maxQuantity, quantity: effectiveQuantity, fields } = ticket;
-  const orderValue = (displayPrice ?? 0) * effectiveQuantity;
+  const orderValue = ticket.notional ?? 0;
 
   // Fills the new type's price fields from the quote here, in the pill's
   // onClick, rather than in an effect that would re-run on every keystroke.
@@ -179,10 +179,13 @@ export function TradeOrderDialog({
     }),
     [heldQuantity, heldAvgCost, displayPrice],
   );
-  const afterPosition = useMemo(
-    () => projectPositionAfter(currentPosition, tradeDirection, effectiveQuantity, displayPrice ?? 0),
-    [currentPosition, tradeDirection, effectiveQuantity, displayPrice],
-  );
+  // The new shares cost the ticket's price, but the position is still worth
+  // the market's: a limit buy fills at or below its limit, then trades at the quote.
+  const fillPrice = ticket.unitPrice ?? 0;
+  const afterPosition = useMemo(() => {
+    const after = projectPositionAfter(currentPosition, tradeDirection, effectiveQuantity, fillPrice);
+    return { ...after, value: after.shares * (displayPrice ?? 0) };
+  }, [currentPosition, tradeDirection, effectiveQuantity, fillPrice, displayPrice]);
   const allocation = useMemo(
     () =>
       projectAllocation({
@@ -191,16 +194,11 @@ export function TradeOrderDialog({
         currentPositionValue: currentPosition.value,
         direction: tradeDirection,
         tradeNotional: orderValue,
-        positionValueAfter: afterPosition.value,
+        // The shares change hands at the ticket's price, so cash and position
+        // move by the same amount and the bar still splits the total before.
+        positionValueAfter: currentPosition.value + (isBuy ? orderValue : -orderValue),
       }),
-    [
-      totalPortfolioValue,
-      cashBalance,
-      currentPosition.value,
-      tradeDirection,
-      orderValue,
-      afterPosition.value,
-    ],
+    [totalPortfolioValue, cashBalance, currentPosition.value, tradeDirection, orderValue, isBuy],
   );
 
   const handlePickSymbol = (next: string) => {
@@ -447,7 +445,7 @@ export function TradeOrderDialog({
                         ≈ Amount
                       </div>
                       <div className="mt-1 font-mono text-lg font-semibold tabular-nums">
-                        {displayPrice !== undefined ? formatUSD(orderValue) : '—'}
+                        {ticket.notional !== undefined ? formatUSD(ticket.notional) : '—'}
                       </div>
                     </div>
                   </div>

@@ -181,7 +181,7 @@ export async function buildApp(
   // after every other one in this function: Fastify runs onClose hooks
   // last-added first, so every loop has finished before the analysis service
   // stops and the bus drains.
-  const background = new BackgroundWork({ enabled: !disablePoller });
+  const background = new BackgroundWork({ enabled: !disablePoller, logger: app.log });
   app.decorate('backgroundWork', background);
 
   // After overrides load, so the first resolved limit already reflects them.

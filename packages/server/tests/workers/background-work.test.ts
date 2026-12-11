@@ -1,5 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { BackgroundWork, type Stoppable } from '../../src/workers/background-work.js';
+
+const quiet = { error: () => {} };
 
 function recorder() {
   const log: string[] = [];
@@ -19,7 +21,7 @@ function recorder() {
 describe('BackgroundWork', () => {
   it('starts in registration order and reports what is running', async () => {
     const { log, task } = recorder();
-    const work = new BackgroundWork({ enabled: true });
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
     work.add('a', task('a'));
     work.add('b', task('b'));
     expect(work.running()).toEqual([]);
@@ -32,7 +34,7 @@ describe('BackgroundWork', () => {
 
   it('stops in reverse order, each stop finishing before the next begins', async () => {
     const { log, task } = recorder();
-    const work = new BackgroundWork({ enabled: true });
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
     work.add('a', task('a'));
     work.add('b', task('b', 20));
     await work.start();
@@ -45,7 +47,7 @@ describe('BackgroundWork', () => {
 
   it('starts nothing when disabled', async () => {
     const { log, task } = recorder();
-    const work = new BackgroundWork({ enabled: false });
+    const work = new BackgroundWork({ enabled: false, logger: quiet });
     work.add('a', task('a'));
     await work.start();
     expect(log).toEqual([]);
@@ -55,7 +57,7 @@ describe('BackgroundWork', () => {
 
   it('awaits an async start before starting the next task', async () => {
     const order: string[] = [];
-    const work = new BackgroundWork({ enabled: true });
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
     work.add('slow', async () => {
       await new Promise((r) => setTimeout(r, 10));
       order.push('slow');
@@ -72,7 +74,7 @@ describe('BackgroundWork', () => {
 
   it('stops what already started when a later start throws, then rethrows', async () => {
     const { log, task } = recorder();
-    const work = new BackgroundWork({ enabled: true });
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
     work.add('a', task('a'));
     work.add('broken', () => {
       throw new Error('settings unreadable');
@@ -86,7 +88,7 @@ describe('BackgroundWork', () => {
 
   it('runs every stop even when one fails, then reports the failures', async () => {
     const { log, task } = recorder();
-    const work = new BackgroundWork({ enabled: true });
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
     work.add('a', task('a'));
     work.add('failing', () => ({
       stop: () => {
@@ -103,13 +105,109 @@ describe('BackgroundWork', () => {
   });
 
   it('refuses a duplicate name and a registration after start', async () => {
-    const work = new BackgroundWork({ enabled: true });
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
     work.add('a', () => ({ stop: () => {} }));
     expect(() => work.add('a', () => ({ stop: () => {} }))).toThrow(/registered twice/);
     await work.start();
     expect(() => work.add('late', () => ({ stop: () => {} }))).toThrow(/after start/);
     await expect(work.start()).rejects.toThrow(/already started/);
     await work.stop();
+    await work.stop();
+  });
+});
+
+describe('BackgroundWork.every', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('ticks on its interval from start() and not after stop()', async () => {
+    vi.useFakeTimers();
+    const tick = vi.fn(async () => {});
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
+    work.every('job', 1000, tick);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(tick).not.toHaveBeenCalled();
+
+    await work.start();
+    expect(work.running()).toEqual(['job']);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(tick).toHaveBeenCalledTimes(3);
+
+    await work.stop();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(tick).toHaveBeenCalledTimes(3);
+  });
+
+  it('runs the first tick at start with immediate', async () => {
+    vi.useFakeTimers();
+    const tick = vi.fn(async () => {});
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
+    work.every('job', 60_000, tick, { immediate: true });
+    await work.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tick).toHaveBeenCalledTimes(1);
+    await work.stop();
+  });
+
+  it('re-reads a getter interval, so a live override applies without a restart', async () => {
+    vi.useFakeTimers();
+    let interval = 1000;
+    const tick = vi.fn(async () => {});
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
+    work.every('job', () => interval, tick);
+    await work.start();
+    await vi.advanceTimersByTimeAsync(500);
+    interval = 100; // the wait armed at start still ends at t=1000
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(tick).toHaveBeenCalledTimes(6); // 1000, then 1100 … 1500
+    await work.stop();
+  });
+
+  it('logs a rejected tick under the job name and keeps the loop running', async () => {
+    vi.useFakeTimers();
+    const logger = { error: vi.fn() };
+    const boom = new Error('boom');
+    const tick = vi.fn(async () => {
+      throw boom;
+    });
+    const work = new BackgroundWork({ enabled: true, logger });
+    work.every('job', 1000, tick);
+    await work.start();
+    await vi.advanceTimersByTimeAsync(2000);
+    await work.stop();
+    expect(tick).toHaveBeenCalledTimes(2);
+    expect(logger.error).toHaveBeenCalledWith({ err: boom, worker: 'job' }, 'background tick failed');
+  });
+
+  it('stop() waits for the tick in flight', async () => {
+    vi.useFakeTimers();
+    const log: string[] = [];
+    let release!: () => void;
+    const work = new BackgroundWork({ enabled: true, logger: quiet });
+    work.every('job', 1000, async () => {
+      log.push('tick start');
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      log.push('tick end');
+    });
+    await work.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    const stopped = work.stop().then(() => log.push('stopped'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log).toEqual(['tick start']);
+    release();
+    await stopped;
+    expect(log).toEqual(['tick start', 'tick end', 'stopped']);
+  });
+
+  it('starts nothing when disabled', async () => {
+    vi.useFakeTimers();
+    const tick = vi.fn(async () => {});
+    const work = new BackgroundWork({ enabled: false, logger: quiet });
+    work.every('job', 1000, tick, { immediate: true });
+    await work.start();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(tick).not.toHaveBeenCalled();
     await work.stop();
   });
 });

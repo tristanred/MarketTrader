@@ -1,3 +1,6 @@
+import type { FastifyBaseLogger } from 'fastify';
+import { startIntervalWorker } from './interval-worker.js';
+
 /** What a background task's start returns: a handle whose `stop` drains any work in flight. */
 export interface Stoppable {
   stop(): void | Promise<void>;
@@ -16,13 +19,19 @@ interface Task {
  *
  * A disabled instance accepts registrations and starts nothing — the switch
  * tests use to build an app with no timers.
+ *
+ * A periodic job registers with {@link BackgroundWork.every}; {@link BackgroundWork.add}
+ * is for a task with its own start or stop work around the loop.
  */
 export class BackgroundWork {
   private readonly tasks: Task[] = [];
   private readonly started: Array<{ name: string; handle: Stoppable }> = [];
   private phase: 'registering' | 'started' | 'stopped' = 'registering';
 
-  constructor(private readonly options: { enabled: boolean }) {}
+  /** `logger` receives every tick that rejects in a job registered with {@link every}. */
+  constructor(
+    private readonly options: { enabled: boolean; logger: Pick<FastifyBaseLogger, 'error'> },
+  ) {}
 
   /** Registers a task. Throws if `name` is taken or {@link start} has already run. */
   add(name: string, start: () => Stoppable | Promise<Stoppable>): void {
@@ -33,6 +42,29 @@ export class BackgroundWork {
       throw new Error(`background task "${name}" registered twice`);
     }
     this.tasks.push({ name, start });
+  }
+
+  /**
+   * Registers a periodic job on {@link startIntervalWorker}: ticks never overlap,
+   * a rejected tick is logged under `name` and the next still runs, the timer is
+   * unref'd, and stop waits for a tick in flight. Pass `intervalMs` as a getter to
+   * re-read a live option; `immediate` runs the first tick at start.
+   */
+  every(
+    name: string,
+    intervalMs: number | (() => number),
+    tick: () => Promise<void>,
+    options: { immediate?: boolean } = {},
+  ): void {
+    this.add(name, () =>
+      startIntervalWorker(
+        name,
+        tick,
+        intervalMs,
+        (err) => this.options.logger.error({ err, worker: name }, 'background tick failed'),
+        options,
+      ),
+    );
   }
 
   /**

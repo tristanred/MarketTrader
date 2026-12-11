@@ -24,8 +24,8 @@ import { adminLimitsRoutes } from './limits.js';
  * `limits` and `wsConnectionCount` back `/admin/limits` and
  * `/admin/users/:id/limits`; the counter reads the live socket registries.
  *
- * `announcer` is the app's {@link OrderAnnouncer}: an admin force-execute is
- * announced like any other fill.
+ * `announcer` is the app's {@link OrderAnnouncer}: an admin's cancels and
+ * force-executes are announced like the player's own.
  */
 export function adminRoutes(
   db: Db,
@@ -38,7 +38,7 @@ export function adminRoutes(
 ) {
   return async function (app: FastifyInstance): Promise<void> {
     await app.register(adminUsersRoutes(db));
-    await app.register(adminGamesRoutes(db));
+    await app.register(adminGamesRoutes(db, announcer));
     await app.register(adminPortfoliosRoutes(db, provider));
     await app.register(adminTradesRoutes(db, provider, announcer));
     await app.register(adminSystemRoutes(db, systemSettings));

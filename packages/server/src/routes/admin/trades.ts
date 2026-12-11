@@ -32,7 +32,7 @@ const priceBody = z.object({ price: z.number().positive() });
  *                                        delta is applied, holdings unchanged.
  *                                        Refuses if it would push cash < 0.
  *
- * A force-execute is announced through `announcer` like any other fill.
+ * Cancels and force-executes are announced through `announcer` like the player's own.
  */
 export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
@@ -54,11 +54,14 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
 
       // Both go through the service that placed the reservation, so whatever
       // the order holds (cash for a buy, shares for a sell) is released with it.
+      const reason = 'admin_cancel';
+      let tradeIds: string[];
       try {
         if (trade.status === 'working') {
-          await cancelWorkingOrder(db, trade.gamePlayerId, id, 'admin_cancel');
+          ({ cancelledIds: tradeIds } = await cancelWorkingOrder(db, trade.gamePlayerId, id, reason));
         } else {
-          await cancelPendingTrade(db, trade.gamePlayerId, id, 'admin_cancel');
+          await cancelPendingTrade(db, trade.gamePlayerId, id, reason);
+          tradeIds = [id];
         }
       } catch (err) {
         if (err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError) {
@@ -66,6 +69,7 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
         }
         throw err;
       }
+      await announcer.announce({ kind: 'cancelled', gamePlayerId: trade.gamePlayerId, tradeIds, reason });
 
       await db.transaction(async (tx) => {
         await recordAdminAction(tx, {

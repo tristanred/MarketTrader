@@ -591,6 +591,12 @@ export function tradingRoutes(
           }
           throw err;
         }
+        await announcer.announce({
+          kind: 'cancelled',
+          gamePlayerId: gamePlayer.id,
+          tradeIds: [pendingId],
+          reason: 'USER_CANCELLED',
+        });
         return reply.status(204).send();
       },
     );

@@ -9,6 +9,7 @@ import { recomputeGameStatus } from '../../services/game-status.js';
 import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
 import { deleteHoldingsAlongWithOrders } from '../../services/holdings.js';
+import type { OrderAnnouncer } from '../../services/order-announcer.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -50,9 +51,9 @@ const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(fals
  *   DELETE /admin/games/:id                — cascade-delete
  *   POST   /admin/games/:id/players        — enrol a user
  *   DELETE /admin/games/:id/players/:playerId — remove a player
- *   POST   /admin/games/:id/cancel-working-orders
+ *   POST   /admin/games/:id/cancel-working-orders — each cancel is announced through `announcer`
  */
-export function adminGamesRoutes(db: Db) {
+export function adminGamesRoutes(db: Db, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { games, gamePlayers, trades, users } = schema;
@@ -484,15 +485,18 @@ export function adminGamesRoutes(db: Db) {
           ),
         );
 
+      const reason = 'admin_bulk_cancel';
       let cancelled = 0;
       for (const row of open) {
         try {
+          let tradeIds = [row.id];
           if (row.status === 'working') {
-            await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
+            ({ cancelledIds: tradeIds } = await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason));
           } else {
-            await cancelPendingTrade(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
+            await cancelPendingTrade(db, row.gamePlayerId, row.id, reason);
           }
           cancelled++;
+          await announcer.announce({ kind: 'cancelled', gamePlayerId: row.gamePlayerId, tradeIds, reason });
         } catch (err) {
           // Filled or cancelled since the list above was read: nothing left to do for it.
           if (!(err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError)) {

@@ -237,15 +237,17 @@ describe('order outcomes — what each transition announces', () => {
       ]);
     });
 
-    it('a player cancelling a pending order sends nothing (gap 2)', async () => {
+    it('a player cancelling a pending order sends order_cancelled', async () => {
       const { gameId, headers } = await seedGame();
       const pendingId = await placePending(gameId, headers);
       const res = await app.inject({ method: 'DELETE', url: `/games/${gameId}/trades/pending/${pendingId}`, headers });
       expect(res.statusCode).toBe(204);
-      expect(socketNames(gameId)).toEqual([]);
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId: pendingId, reason: 'USER_CANCELLED' }) },
+      ]);
     });
 
-    it('an admin cancel sends nothing, working or pending (gap 2)', async () => {
+    it('an admin cancel sends order_cancelled, working or pending', async () => {
       const { gameId, headers } = await seedGame();
       const workingId = await placeRestingLimit(gameId, headers);
       const pendingId = await placePending(gameId, headers);
@@ -254,19 +256,24 @@ describe('order outcomes — what each transition announces', () => {
         const res = await app.inject({ method: 'DELETE', url: `/admin/trades/${id}`, headers: adminHeaders });
         expect(res.statusCode).toBe(204);
       }
-      expect(socketNames(gameId)).toEqual([]);
+      expect(socketEvents(gameId)).toEqual([workingId, pendingId].map((tradeId) => ({
+        event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'admin_cancel' }),
+      })));
     });
 
-    it('an admin bulk cancel sends nothing (gap 2)', async () => {
+    it('an admin bulk cancel sends order_cancelled for each order', async () => {
       const { gameId, headers } = await seedGame();
-      await placeRestingLimit(gameId, headers);
-      await placePending(gameId, headers);
+      const workingId = await placeRestingLimit(gameId, headers);
+      const pendingId = await placePending(gameId, headers);
       broadcast.mockClear();
       const res = await app.inject({
         method: 'POST', url: `/admin/games/${gameId}/cancel-working-orders`, headers: adminHeaders,
       });
       expect(res.json<{ cancelled: number }>().cancelled).toBe(2);
-      expect(socketNames(gameId)).toEqual([]);
+      expect(socketEvents(gameId)).toEqual(expect.arrayContaining([workingId, pendingId].map((tradeId) => ({
+        event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'admin_bulk_cancel' }),
+      }))));
+      expect(socketEvents(gameId)).toHaveLength(2);
     });
 
     it('a day order that expires sends order_cancelled TIF_EXPIRED, meters expired, and leaves the board alone', async () => {

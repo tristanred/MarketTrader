@@ -1,7 +1,9 @@
 /**
  * The trade ticket's rules, as plain data in and out: how many shares an order
  * may ask for, what it is estimated to cost, which price fields are valid, the
- * request it sends, and the copy for each outcome. No React: the dialog
+ * request it sends, and the copy for each outcome. No React: the position view
+ * (`lib/positionView.ts`) decides which price and position exist, this module
+ * decides sizes, costs and validity from them, and the dialog
  * ({@link TradeOrderDialog}) holds the draft and renders what this returns.
  *
  * Two server rules are mirrored here, and nothing but the tests keeps them in step:

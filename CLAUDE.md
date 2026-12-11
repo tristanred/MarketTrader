@@ -496,6 +496,13 @@ pnpm --filter server db:studio     # open Drizzle Studio
    (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order
 7. Leaderboard rank = descending portfolio value
 
+**The trade dialog mirrors rules 1–4 in one place:** `frontend/src/lib/orderTicket.ts` decides how
+many shares an order may ask for, what it costs, which price fields are valid and what is sent;
+`TradeOrderDialog` only renders it, from the position view's price and position. A buy is sized at
+the price the server reserves cash at. `packages/shared/fixtures/order-reservation-cases.json` is
+one table that a server route test and the ticket's test both read: a change to how the server
+reserves updates that table, and the ticket with it.
+
 **Game lifecycle** (rule 5's `game.status`; `services/game-lifecycle.ts`):
 
 - **`games.status` changes only through `GameLifecycle`.** It is derived from the dates

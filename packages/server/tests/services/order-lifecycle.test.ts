@@ -1294,6 +1294,29 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     expect((await tradeOf(db, untouched.id)).status).toBe('pending');
   });
 
+  it('cancelling every open order in a game carries on past one it cannot cancel, and reports it', async () => {
+    const { db, gamePlayerId, gameId } = await seed();
+    await seedHolding(db, gamePlayerId, 'LCJ', 10);
+    const [brokenSell] = await placeWorkingOrder(db, {
+      gamePlayerId, symbol: 'LCJ', direction: 'sell', quantity: 4,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 500,
+    });
+    const fineBuy = await reservePendingTrade(db, {
+      gamePlayerId, symbol: 'LCL', direction: 'buy', quantity: 1, reservedPrice: 100,
+    });
+    await db
+      .update(schema.portfolios)
+      .set({ reservedQuantity: 0 })
+      .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, 'LCJ')));
+
+    const result = await cancelOpenOrdersInGame(db, gameId, 'admin_bulk_cancel');
+
+    expect(result).toMatchObject({ cancelled: 1, considered: 2 });
+    expect(result.orders).toEqual([{ tradeId: fineBuy.id, gamePlayerId, reason: 'admin_bulk_cancel' }]);
+    expect(result.failures).toEqual([{ tradeId: brokenSell!.id, error: expect.any(HoldingInvariantError) }]);
+    corruptedOnPurpose();
+  });
+
   it('the ended-game sweep reports an order it cannot cancel and still cancels the others', async () => {
     const broken = await seed();
     const fine = await seed();

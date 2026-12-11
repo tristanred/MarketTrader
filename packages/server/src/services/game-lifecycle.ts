@@ -502,8 +502,14 @@ export class GameLifecycle {
     // so the ranking is the same either way, and the pending-orders tick
     // cancels whatever is left (cancelOpenOrdersInEndedGames).
     try {
-      const { orders } = await cancelOpenOrdersInGame(db, gameId, GAME_ENDED);
+      const { orders, failures } = await cancelOpenOrdersInGame(db, gameId, GAME_ENDED);
       await this.announcer?.announce({ kind: 'cancelled', orders });
+      for (const f of failures) {
+        this.logger?.error(
+          { err: f.error, gameId, tradeId: f.tradeId },
+          'cancelling open orders at game end failed for one order; the next pending-orders tick retries',
+        );
+      }
     } catch (err) {
       this.logger?.error({ err, gameId }, 'cancelling open orders at game end failed; the next pending-orders tick retries');
     }

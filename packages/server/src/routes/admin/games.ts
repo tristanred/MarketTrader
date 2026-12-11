@@ -51,7 +51,8 @@ const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(fals
  *   DELETE /admin/games/:id                — cascade-delete
  *   POST   /admin/games/:id/players        — enrol a user
  *   DELETE /admin/games/:id/players/:playerId — remove a player
- *   POST   /admin/games/:id/cancel-working-orders — each cancel is announced through `announcer`
+ *   POST   /admin/games/:id/cancel-working-orders — each cancel is announced through `announcer`;
+ *                                        answers `{ cancelled, failed }`, an order that fails left open
  */
 export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
@@ -425,8 +426,11 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: Or
       const { id } = request.params;
       const adminId = request.user.id;
 
-      const { cancelled, considered, orders } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
+      const { cancelled, considered, orders, failures } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
       await announcer.announce({ kind: 'cancelled', orders });
+      for (const f of failures) {
+        request.log.error({ err: f.error, tradeId: f.tradeId, gameId: id }, 'admin bulk cancel could not cancel an order; left open');
+      }
 
       await db.transaction(async (tx) => {
         await recordAdminAction(tx, {
@@ -434,11 +438,11 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: Or
           action: 'game.cancel_working_orders',
           targetType: 'game',
           targetId: id,
-          metadata: { cancelled, considered },
+          metadata: { cancelled, considered, failed: failures.length },
         });
       });
 
-      return reply.status(200).send({ cancelled });
+      return reply.status(200).send({ cancelled, failed: failures.length });
     });
   };
 }

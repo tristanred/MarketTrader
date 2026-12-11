@@ -279,6 +279,37 @@ describe('order outcomes — what each transition announces', () => {
       expect(socketEvents(gameId)).toHaveLength(2);
     });
 
+    it('an admin bulk cancel carries on past an order it cannot cancel and says how many failed', async () => {
+      const { gameId, headers } = await seedGame();
+      const pendingId = await placePending(gameId, headers);
+      const [gp] = await db
+        .select({ id: schema.trades.gamePlayerId })
+        .from(schema.trades)
+        .where(eq(schema.trades.id, pendingId));
+      // A sell whose shares were never reserved on the holding: its release throws.
+      await db.insert(schema.portfolios).values({ gamePlayerId: gp!.id, symbol: 'BRKN', quantity: 5, avgCostBasis: 10 });
+      const [broken] = await db
+        .insert(schema.trades)
+        .values({
+          gamePlayerId: gp!.id, symbol: 'BRKN', direction: 'sell', quantity: 5, status: 'working',
+          orderType: 'limit', timeInForce: 'gtc', limitPrice: 99,
+        })
+        .returning({ id: schema.trades.id });
+      broadcast.mockClear();
+      const res = await app.inject({
+        method: 'POST', url: `/admin/games/${gameId}/cancel-working-orders`, headers: adminHeaders,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json()).toEqual({ cancelled: 1, failed: 1 });
+      expect(socketEvents(gameId)).toEqual([
+        { event: 'order_cancelled', data: expect.objectContaining({ tradeId: pendingId, reason: 'admin_bulk_cancel' }) },
+      ]);
+      const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, broken!.id));
+      expect(row?.status).toBe('working');
+      // Leave the game clean for the shared database's invariant checks.
+      await db.delete(schema.trades).where(eq(schema.trades.id, broken!.id));
+    });
+
     it('a day order that expires sends order_cancelled TIF_EXPIRED, meters expired, and leaves the board alone', async () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);

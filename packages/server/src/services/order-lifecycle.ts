@@ -129,7 +129,8 @@ export function cancelledOrders(input: CancelOpenOrderInput, cancelledIds: reado
 
 /**
  * Cancels every open order in a game with `reason`. An order filled or
- * cancelled since the list was read is skipped; any other failure is thrown.
+ * cancelled since the list was read is skipped; one that cannot be cancelled
+ * is returned in `failures` and does not stop the others.
  *
  * @returns how many cancels succeeded (`cancelled`) out of the open orders read
  *   (`considered`), and every order cancelled, bracket legs included (`orders`).
@@ -138,7 +139,12 @@ export async function cancelOpenOrdersInGame(
   db: Db,
   gameId: string,
   reason: string,
-): Promise<{ cancelled: number; considered: number; orders: CancelledOrder[] }> {
+): Promise<{
+  cancelled: number;
+  considered: number;
+  orders: CancelledOrder[];
+  failures: Array<{ tradeId: string; error: unknown }>;
+}> {
   const { gamePlayers, trades } = schema;
   const open = await db
     .select({ id: trades.id, gamePlayerId: trades.gamePlayerId })
@@ -148,6 +154,7 @@ export async function cancelOpenOrdersInGame(
 
   let cancelled = 0;
   const orders: CancelledOrder[] = [];
+  const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of open) {
     const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason };
     try {
@@ -155,10 +162,11 @@ export async function cancelOpenOrdersInGame(
       cancelled++;
       orders.push(...cancelledOrders(input, result.cancelledIds));
     } catch (err) {
-      if (!(err instanceof OpenOrderNotFoundError)) throw err;
+      if (err instanceof OpenOrderNotFoundError) continue;
+      failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelled, considered: open.length, orders };
+  return { cancelled, considered: open.length, orders, failures };
 }
 
 /** `trades.cancel_reason` of an order that was still open when its game ended. */

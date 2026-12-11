@@ -74,18 +74,12 @@ describe('HoldingsPanel', () => {
     expect(screen.getByText('−3.50%').className).toMatch(/text-loss/);
   });
 
+  // Wiring into the position view, whose own suite carries the valuation rules.
   // AAPL: 120 shares at $175, server value $22,730.40 (+8.24%).
-  describe('row price precedence', () => {
+  describe('live ticks', () => {
     function aaplRow() {
       return screen.getByRole('button', { name: /^AAPL,/ });
     }
-
-    it('values the row at the server price without a live tick', () => {
-      render(<HoldingsPanel rows={ROWS} onSelect={vi.fn()} />);
-      expect(aaplRow()).toHaveTextContent('$22,730.40');
-      expect(aaplRow()).toHaveTextContent('+$1,730');
-      expect(aaplRow()).toHaveTextContent('+8.24%');
-    });
 
     it('re-values the row at the live tick', () => {
       useLiveStore.setState({

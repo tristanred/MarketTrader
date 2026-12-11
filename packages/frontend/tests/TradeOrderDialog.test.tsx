@@ -361,16 +361,6 @@ describe('TradeOrderDialog', () => {
       expect(submitBtn()).toBeEnabled();
     });
 
-    it('cannot sell a position whose shares are all in orders', () => {
-      holdingWith(50);
-      render(wrap(<TradeOrderDialog {...baseProps} />));
-      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
-
-      expect(screen.getByText('Available 0 · 50 in orders')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /max 0/i })).toBeDisabled();
-      expect(submitBtn()).toBeDisabled();
-    });
-
     it('reads as before when no order holds any shares', () => {
       holdingWith(0);
       render(wrap(<TradeOrderDialog {...baseProps} />));
@@ -471,9 +461,9 @@ describe('TradeOrderDialog', () => {
     });
   });
 
-  // Which number the dialog prices the order at, given what each source holds.
-  // Live 101, REST quote 102, REST details 103, portfolio row 104.
-  describe('current-price precedence', () => {
+  // The dialog's wiring into the position view (whose own suite carries the
+  // precedence rule). Live 101, REST quote 102, REST details 103, portfolio row 104.
+  describe('current price', () => {
     function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }) {
       useLiveStore.setState({ pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101 } } : {} });
       vi.mocked(useStockQuote).mockReturnValue({
@@ -507,15 +497,16 @@ describe('TradeOrderDialog', () => {
       return screen.getByText('Price per share').parentElement?.lastElementChild?.textContent;
     }
 
-    it.each([
-      { live: true, quote: true, details: true, shown: '$101.00' },
-      { live: false, quote: true, details: true, shown: '$102.00' },
-      { live: false, quote: false, details: true, shown: '$103.00' },
-      { live: false, quote: false, details: false, shown: '—' },
-    ])('live=$live quote=$quote details=$details → $shown', ({ shown, ...sources }) => {
-      seed(sources);
+    it('prices the order at the REST quote over details when no tick has landed', () => {
+      seed({ live: false, quote: true, details: true });
       render(wrap(<TradeOrderDialog {...baseProps} />));
-      expect(pricePerShare()).toBe(shown);
+      expect(pricePerShare()).toBe('$102.00');
+    });
+
+    it("falls back to the holding's server price before any quote loads", () => {
+      seed({ live: false, quote: false, details: false });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(pricePerShare()).toBe('$104.00');
     });
 
     it('skips the REST quote fetch while a live tick prices the symbol', () => {

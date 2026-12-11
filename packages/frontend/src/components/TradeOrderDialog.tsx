@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useStockSearch, useStockDetails, useStockQuote } from '@/api/stocks';
 import { usePlaceTrade, usePortfolio } from '@/api/trades';
-import { useLiveStore } from '@/stores/liveStore';
+import { useLivePrice, usePositionView } from '@/hooks/usePositionView';
 import { toast } from '@/components/ui/toast';
 import { extractApiMessage } from '@/lib/extractApiMessage';
 import { cn, formatPct, formatUSD, SYMBOL_RE } from '@/lib/utils';
@@ -101,17 +101,20 @@ export function TradeOrderDialog({
   const debouncedQuery = useDebouncedValue(searchQuery, 250);
   const search = useStockSearch(debouncedQuery);
   const details = useStockDetails(activeSymbol ?? '');
-  const livePrice = useLiveStore((s) =>
-    activeSymbol ? s.pricesBySymbol[activeSymbol]?.price : undefined,
-  );
   // Skip the REST /stocks/:symbol fetch when a live WebSocket tick already
   // gives us the current price. We still fetch when livePrice is undefined
   // (e.g. dialog opens before the first tick lands).
+  const livePrice = useLivePrice(activeSymbol);
   const quote = useStockQuote(activeSymbol ?? '', { enabled: livePrice === undefined });
   const portfolio = usePortfolio(gameId);
   const place = usePlaceTrade(gameId);
+  const { price, position } = usePositionView(activeSymbol, {
+    portfolio: portfolio.data,
+    quote: quote.data?.price,
+    details: details.data?.price,
+  });
 
-  const displayPrice = livePrice ?? quote.data?.price ?? details.data?.price;
+  const displayPrice = price?.value;
 
   // Helper: pick a sane default for the conditional price field that this
   // price type needs. Invoked from the pill onClick so the field is filled
@@ -138,16 +141,12 @@ export function TradeOrderDialog({
 
   const cashBalance = portfolio.data?.cashBalance ?? 0;
   const totalPortfolioValue = portfolio.data?.totalValue ?? 0;
-  const holding = useMemo(
-    () => (activeSymbol ? portfolio.data?.holdings.find((h) => h.symbol === activeSymbol) : undefined),
-    [portfolio.data, activeSymbol],
-  );
   // Owned shares drive the Current → After preview; only the ones no open
   // sell order holds can go into this order.
-  const heldQuantity = holding?.quantity ?? 0;
-  const heldAvgCost = holding?.avgCostBasis ?? 0;
-  const reservedQuantity = holding?.reservedQuantity ?? 0;
-  const availableQuantity = Math.max(0, heldQuantity - reservedQuantity);
+  const heldQuantity = position?.owned ?? 0;
+  const heldAvgCost = position?.avgCost ?? 0;
+  const reservedQuantity = position?.reserved ?? 0;
+  const availableQuantity = position?.available ?? 0;
 
   const isBuy = direction === 'buy';
   const tradeDirection: TradeDirection = isBuy ? 'buy' : 'sell';

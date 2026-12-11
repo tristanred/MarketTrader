@@ -320,8 +320,10 @@ Abuse controls live in `packages/server/src/limits/` (ADR-018, `docs/design.md` 
     enforced on several routes (`orderCancels`) goes through one `app.rateLimit(rateLimitFor(...))`
     handler in each route's `onRequest`, after `authenticate`: every `config.rateLimit` gets its own
     counter store, so per-route configs would hand out one budget per route.
-  - **quota and concurrent:** `limits.enforcer.enforce(request, key, count)` before the insert, counting the real rows (helpers in `limits/quota-counts.ts`) — inside the insert's transaction where one exists, but just before it when the insert path retries on constraint errors (game create and join), because a failed statement aborts a Postgres transaction.
-  - **open orders:** `assertOpenOrderCapacity` inside the order transaction, with the resolver's max.
+  - **how each key is counted:** one entry per key in `LIMIT_COUNTS` (`limits/quota-counts.ts`). Enforcement, its `Retry-After`, and the admin "Limits & usage" figure all read that entry, so the three cannot disagree.
+  - **quota and concurrent:** `limits.enforcer.enforceCount(request, key, reader, { userId })` before the insert (`enforceCountFor` for a subject not tied to a request). The count comes from the key's entry, never from the caller: `enforce(request, key, count)` refuses a key counted from rows at typecheck. Pass the insert's transaction as `reader` where one exists, but enforce just before the insert when the insert path retries on constraint errors (game create and join), because a failed statement aborts a Postgres transaction. A transaction does not hold a count to its insert on Postgres at READ COMMITTED, so where the cap must be exact, the count and insert run under a `KeyedLock`: registration per address, the watchlist caps per user.
+  - **open orders:** `assertOpenOrderCapacity` inside the order transaction, with the resolver's max. It counts through the `openOrders` entry but checks `open + rowsToInsert` (a bracket inserts three), so `openOrders` is not an `enforceCount` key.
+  - **the admin card:** `usedBy` reads the same entries at one query per key: the enforced count for a per-user or per-IP key, the fullest scope for a per-game or per-list key (open orders only in games still running), the live counters for `apiRequests` and sockets, and `null` for the other rate keys, whose store has no read API.
   - **sockets:** `admitConnection` (`ws/limits.ts`) against the live registries; **`subscribe` frames:** the live route's own per-user `SlidingWindowCounter`.
   - **global per-user ceiling:** the `UsageTracker` `preHandler`.
 
@@ -331,8 +333,8 @@ Abuse controls live in `packages/server/src/limits/` (ADR-018, `docs/design.md` 
   2. Add a `LIMIT_*` live option (env.ts + registry, with `min`/`max`).
   3. Add a catalogue entry in `limits/catalogue.ts`, including its `label` (used in denial messages). Its `satisfies` clause fails typecheck until you do.
   4. Add a UI label to `LIMIT_LABELS` in `frontend/src/lib/limitLabels.ts`. Its `Record` fails typecheck until you do.
-  5. Add one enforcement point.
-  6. Add a case to the exhaustive `usedFor` switch in `routes/admin/limits.ts` (what the admin "Limits & usage" card shows as `used`). Typecheck fails until you do.
+  5. Add an entry to `LIMIT_COUNTS` in `limits/quota-counts.ts`. This says how the limit is counted, and the admin card shows that count as `used`. Every key needs one, rate keys included (`memory` or `unread`). Its `satisfies` clause fails typecheck until you add it, or if the entry's shape does not fit the catalogue kind (a windowed quota needs `oldest`, which `Retry-After` reads).
+  6. Add one enforcement point: `enforceCount` for a key counted from rows, `enforce` with the caller's own counter otherwise. Nothing checks this step.
 
   Tests opt in with `createTestAppWithDb(…, { limits: { disabled: false } })`; the fixture disables limits by default.
 - **The per-IP `@fastify/rate-limit` configs are a second layer, not a replacement.** Their `max` goes through `withPrivilegedIp` so the office allowlist lifts them too, and `LIMITS_ENABLED=false` leaves them on. Keep both layers, as with the login controls.

@@ -173,4 +173,18 @@ describe('useIndicesSocket', () => {
     expect(FakeWebSocket.latest().protocols).toEqual([WS_AUTH_SUBPROTOCOL, 'tok-new']);
     expect(useConnectionStore.getState().global).toBe('live');
   });
+
+  it('keeps the last indices through a token rotation and its new socket', async () => {
+    const { qc, socket } = await mountOpen();
+    const event: WsIndicesEvent = {
+      event: 'indices',
+      data: { quotes: [{ symbol: '^GSPC', last: 5000, changeAbs: 1, changePct: 0.02 }], at: '2026-05-15T14:00:00Z' },
+    };
+    socket.receive(event);
+
+    act(() => useAuthStore.setState({ token: 'tok-rotated' }));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(useConnectionStore.getState().global).toBe('connecting');
+    expect(qc.getQueryData<IndexQuote[]>(INDICES_QUERY_KEY)).toEqual(event.data.quotes);
+  });
 });

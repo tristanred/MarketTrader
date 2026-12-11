@@ -41,8 +41,8 @@ function subscribeKey(symbols: string[]): string {
  * Keeps the per-game live socket open, dispatches inbound events into the live
  * store, and sends a `subscribe` message once a changed symbol list settles.
  * The connection itself — reconnects, status on the `game` channel, credential
- * refresh — is {@link useLiveSocket}'s. Returns nothing; tear-down happens on
- * unmount.
+ * refresh — is {@link useLiveSocket}'s. The live store is cleared when `gameId`
+ * changes or on unmount, never on a reconnect or a new token.
  *
  * @param myGamePlayerId - The viewer's gamePlayerId, used to filter
  *   achievement_unlocked events to only those belonging to the current player.
@@ -71,11 +71,16 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
   // open and close, so when it fires the socket it was armed on is still open.
   const subscribeRetryRef: TimerRef = useRef(null);
 
-  // Runs alongside useLiveSocket's own effect, on the same [game, token]: each
-  // new socket starts from an empty live view.
+  // Live data belongs to the game, not to one socket: a new token (every 15
+  // minutes) or a dropped connection replaces the socket but keeps the last
+  // numbers on screen, and the connection pill says they are not live. Only a
+  // different game, or leaving the page, clears them.
+  useEffect(() => () => useLiveStore.getState().reset(), [gameId]);
+
+  // Per-socket state goes with the socket useLiveSocket replaces on the same
+  // [game, token]; dispose does not call onClose, so it is dropped here.
   useEffect(() => {
     if (!gameId || !token) return;
-    useLiveStore.getState().reset();
     return () => {
       clearTimer(subscribeRetryRef);
       lastSentKeyRef.current = null;

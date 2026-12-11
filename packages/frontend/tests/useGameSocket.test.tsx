@@ -23,8 +23,8 @@ function withQueryClient(children: React.ReactNode, qc?: QueryClient) {
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
-function Harness({ symbols }: { symbols: string[] }) {
-  useGameSocket('game-1', symbols, null);
+function Harness({ symbols, gameId = 'game-1' }: { symbols: string[]; gameId?: string }) {
+  useGameSocket(gameId, symbols, null);
   return null;
 }
 
@@ -120,26 +120,94 @@ describe('useGameSocket', () => {
       expect(useConnectionStore.getState().game).toBe('live');
     });
 
-    it('clears the live store when the token changes, not only when the game does', async () => {
-      const { ws } = await mountOpen(['AAPL']);
-      act(() => {
-        ws.receive({
-          event: 'price_update',
-          data: [{ symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-12T00:00:00Z' }],
-        });
-      });
-      expect(useLiveStore.getState().pricesBySymbol['AAPL']?.price).toBe(200);
-
-      // A REST 401 elsewhere rotates the token; today that resets the live view.
-      act(() => useAuthStore.setState({ token: 'jwt-rotated' }));
-      expect(useLiveStore.getState().pricesBySymbol['AAPL']).toBeUndefined();
-    });
-
     it('leaves no timer behind on unmount, even with a subscribe retry pending', async () => {
       const { view, ws } = await mountOpen(['AAPL']);
       act(() => ws.receive(subscribeRefused));
       view.unmount();
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe('live data', () => {
+    const priceUpdate = (price: number) => ({
+      event: 'price_update',
+      data: [{ symbol: 'AAPL', price, change: 0, changePercent: 0, fetchedAt: '2026-05-12T00:00:00Z' }],
+    });
+    const aaplPrice = () => useLiveStore.getState().pricesBySymbol['AAPL']?.price;
+
+    it('survives a token rotation, while the new socket connects', async () => {
+      const { ws } = await mountOpen(['AAPL']);
+      act(() => ws.receive(priceUpdate(200)));
+
+      // A REST 401 elsewhere rotates the token, which replaces the socket.
+      act(() => useAuthStore.setState({ token: 'jwt-rotated' }));
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(useConnectionStore.getState().game).toBe('connecting');
+      expect(aaplPrice()).toBe(200);
+
+      await tick(1);
+      act(() => FakeWebSocket.latest().receive(priceUpdate(201)));
+      expect(aaplPrice()).toBe(201);
+    });
+
+    it('survives a credential close and its refresh, and the pill says reconnecting meanwhile', async () => {
+      let finishRefresh: () => void = () => {};
+      vi.mocked(tryRefresh).mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishRefresh = () => {
+              useAuthStore.setState({ token: 'jwt-new' });
+              resolve(true);
+            };
+          }),
+      );
+      const { ws } = await mountOpen(['AAPL']);
+      act(() => ws.receive(priceUpdate(200)));
+      await tick(WS_CREDENTIAL_STALE_AFTER_MS);
+
+      await act(async () => ws.closeWith(WS_POLICY_CLOSE_CODE));
+      expect(useConnectionStore.getState().game).toBe('reconnecting');
+      expect(aaplPrice()).toBe(200);
+
+      await act(async () => finishRefresh());
+      await tick(1);
+      expect(useConnectionStore.getState().game).toBe('live');
+      expect(aaplPrice()).toBe(200);
+    });
+
+    it('survives a dropped connection and its reconnect', async () => {
+      const { ws } = await mountOpen(['AAPL']);
+      act(() => ws.receive(priceUpdate(200)));
+      await act(async () => ws.closeWith(1006));
+      expect(useConnectionStore.getState().game).toBe('reconnecting');
+      expect(aaplPrice()).toBe(200);
+      await tick(1_000);
+      await tick(1);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(aaplPrice()).toBe(200);
+    });
+
+    it('is cleared when the game changes', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const wrap = (gameId: string) => (
+        <QueryClientProvider client={qc}>
+          <Harness symbols={['AAPL']} gameId={gameId} />
+        </QueryClientProvider>
+      );
+      const view = render(wrap('game-1'));
+      await tick(1);
+      act(() => FakeWebSocket.latest().receive(priceUpdate(200)));
+
+      view.rerender(wrap('game-2'));
+      expect(aaplPrice()).toBeUndefined();
+      expect(FakeWebSocket.latest().url).toContain('/api/games/game-2/live');
+    });
+
+    it('is cleared when the page is left', async () => {
+      const { view, ws } = await mountOpen(['AAPL']);
+      act(() => ws.receive(priceUpdate(200)));
+      view.unmount();
+      expect(aaplPrice()).toBeUndefined();
     });
   });
 

@@ -188,12 +188,20 @@ export async function expireDayOrders(
 }
 
 /**
- * What the sweep did to one order. `stage` is the order's status when the
- * sweep read it, so callers can announce pending settles and working fills
- * differently.
+ * What the sweep did to one order (`tradeId`, owned by `gamePlayerId`).
+ * `stage` is the order's status when the sweep read it, so callers can
+ * announce pending settles and working fills differently.
  */
 export type SweepOutcome =
-  | { kind: 'filled'; stage: OpenOrderStatus; row: TradeRow; trade: Trade; result: ExecuteTradeResult }
+  | {
+      kind: 'filled';
+      stage: OpenOrderStatus;
+      tradeId: string;
+      gamePlayerId: string;
+      row: TradeRow;
+      trade: Trade;
+      result: ExecuteTradeResult;
+    }
   | { kind: 'cancelled'; stage: OpenOrderStatus; tradeId: string; gamePlayerId: string; reason: string }
   /** A stop-limit crossed its stop; it now rests as a limit and fills on a later sweep. */
   | { kind: 'triggered'; stage: 'working'; tradeId: string; gamePlayerId: string; triggerPrice: number }
@@ -261,7 +269,7 @@ export async function sweepOpenOrders(db: Db, provider: StockProvider): Promise<
       // cancelled since `row` was read: the fill's flip is guarded on the row
       // still being open and rolls everything back when it is not.
       const result = await fillOpenOrder(db, row, quote);
-      outcomes.push({ kind: 'filled', stage, row, trade: result.trade, result });
+      outcomes.push({ kind: 'filled', ...ids, row, trade: result.trade, result });
       for (const tradeId of result.cancelledSiblingIds) {
         outcomes.push({ kind: 'cancelled', ...ids, tradeId, reason: 'OCO_SIBLING_FILLED' });
       }

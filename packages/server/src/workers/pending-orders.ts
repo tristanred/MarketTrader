@@ -156,8 +156,7 @@ export async function runPendingOrdersTick(deps: {
     // triggered), so the metric tracks it directly rather than inventing one.
     meters.pendingOrdersSettled.add(1, { outcome: o.kind });
 
-    const gamePlayerId = o.kind === 'filled' ? o.row.gamePlayerId : o.gamePlayerId;
-    const player = await resolvePlayer(gamePlayerId);
+    const player = await resolvePlayer(o.gamePlayerId);
     if (!player) continue;
     gameIdsTouched.add(player.gameId);
 

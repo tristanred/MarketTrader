@@ -7,6 +7,7 @@ import { createTestDb, registerAdmin } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { registerWebsocket } from '../../src/plugins/websocket.js';
+import { registerSwagger } from '../../src/plugins/swagger.js';
 import { registerJwt } from '../../src/plugins/jwt.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { GlobalClientRegistry } from '../../src/ws/global-registry.js';
@@ -91,6 +92,7 @@ describe('WebSocket limits', () => {
     wsApp = Fastify({ logger: false });
     await registerWebsocket(wsApp);
     await registerJwt(wsApp, db);
+    await registerSwagger(wsApp, { exposeDocs: false });
     registry = new GameClientRegistry();
     globalRegistry = new GlobalClientRegistry();
     const engine = new AchievementEngine(

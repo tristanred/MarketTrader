@@ -117,6 +117,23 @@ describe('GET /games/:id/live (WebSocket)', () => {
     expect(code).toBe(1008);
   });
 
+  it('refuses the upgrade itself with 400 when the game id is malformed', async () => {
+    // Params are validated before the handler, so no socket is ever opened.
+    const ws = connectWs(port, 'x'.repeat(80), token);
+    // terminate() mid-handshake reports itself as an error; nothing to assert there.
+    ws.on('error', () => {});
+    const status = await new Promise<number>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('no upgrade response')), 2000);
+      ws.once('unexpected-response', (_req, res) => {
+        clearTimeout(t);
+        resolve(res.statusCode ?? 0);
+        ws.terminate();
+      });
+      ws.once('open', () => { clearTimeout(t); reject(new Error('upgrade accepted')); });
+    });
+    expect(status).toBe(400);
+  });
+
   it('closes with code 1008 when user is not a member of the game', async () => {
     const { token: otherToken } = await registerUser(app, 'wsuser2');
     const ws = connectWs(port, gameId, otherToken);

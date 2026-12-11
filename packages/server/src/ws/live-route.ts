@@ -30,7 +30,15 @@ const clientFrameSchema = z.object({
 });
 
 type ClientFrame = z.infer<typeof clientFrameSchema>;
-type GameSocketRequest = FastifyRequest<{ Params: { id: string } }>;
+
+/**
+ * The game id, shaped as the REST game routes take it plus a length bound: a
+ * failure is answered with 400 before the upgrade, so it must never catch a
+ * real id (a 36-character UUID).
+ */
+const gameIdParamsSchema = z.object({ id: z.string().min(1).max(64) });
+
+type GameSocketRequest = FastifyRequest<{ Params: z.infer<typeof gameIdParamsSchema> }>;
 
 /** What admission to a game socket grants: the membership row it was decided on. */
 interface GameGrant {
@@ -196,9 +204,9 @@ export function liveRoute(
       revalidateIntervalMs,
     );
 
-    app.get<{ Params: { id: string } }>(
+    app.get<{ Params: z.infer<typeof gameIdParamsSchema> }>(
       '/games/:id/live',
-      { websocket: true, config: sessions.routeConfig },
+      { websocket: true, schema: { params: gameIdParamsSchema }, config: sessions.routeConfig },
       (socket, request) => sessions.accept(socket, request),
     );
   };

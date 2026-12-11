@@ -9,6 +9,7 @@ import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { schema } from '../../src/db/index.js';
 import { registerWebsocket } from '../../src/plugins/websocket.js';
+import { registerSwagger } from '../../src/plugins/swagger.js';
 import { registerJwt, signAccessToken } from '../../src/plugins/jwt.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { GlobalClientRegistry } from '../../src/ws/global-registry.js';
@@ -86,6 +87,7 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
     wsApp = Fastify({ logger: false });
     await registerWebsocket(wsApp);
     await registerJwt(wsApp, db);
+    await registerSwagger(wsApp, { exposeDocs: false });
     registry = new GameClientRegistry();
     const globalRegistry = new GlobalClientRegistry();
     const engine = new AchievementEngine(
@@ -216,6 +218,7 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
     const local = Fastify({ logger: false });
     await registerWebsocket(local);
     await registerJwt(local, db);
+    await registerSwagger(local, { exposeDocs: false });
 
     // Counted on the registry, not on the database: closing the app empties
     // the registry, so a leaked sweep short-circuits before it ever queries

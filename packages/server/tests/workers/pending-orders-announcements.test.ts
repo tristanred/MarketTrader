@@ -12,10 +12,34 @@ import type { GameClientRegistry } from '../../src/ws/registry.js';
 import type { WsServerEvent } from '@markettrader/shared';
 import { meters } from '../../src/observability/telemetry.js';
 import { placeWorkingOrder } from '../../src/services/working-order.js';
+import { executeTrade } from '../../src/services/trade.js';
 import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
 import { GameLifecycle } from '../../src/services/game-lifecycle.js';
 import { OrderAnnouncer } from '../../src/services/order-announcer.js';
+
+async function seedPlayer(db: Db): Promise<{ userId: string; gameId: string; gamePlayerId: string }> {
+  const [user] = await db
+    .insert(schema.users)
+    .values({ username: `ann_${Math.random().toString(36).slice(2, 10)}`, passwordHash: 'x' })
+    .returning({ id: schema.users.id });
+  const [game] = await db
+    .insert(schema.games)
+    .values({
+      name: 'announce',
+      startDate: '2020-01-01T00:00:00.000Z',
+      endDate: '2099-01-01T00:00:00.000Z',
+      startingBalance: 10_000,
+      status: 'active',
+      createdBy: user!.id,
+    })
+    .returning({ id: schema.games.id });
+  const [gp] = await db
+    .insert(schema.gamePlayers)
+    .values({ gameId: game!.id, userId: user!.id, cashBalance: 10_000 })
+    .returning({ id: schema.gamePlayers.id });
+  return { userId: user!.id, gameId: game!.id, gamePlayerId: gp!.id };
+}
 
 /**
  * What one tick announces, in order. Pending (market-closed) and working
@@ -93,13 +117,16 @@ describe('runPendingOrdersTick — announcements', () => {
       config: RuntimeConfig.fromEnvironment(),
     });
 
-    const orderEvents = sent.filter((e) => e.event !== 'leaderboard_update');
-    expect(orderEvents.map((e) => e.event)).toEqual([
+    await announcer.settled();
+    // One refresh for the game, after every order event of the tick.
+    expect(sent.map((e) => e.event)).toEqual([
       'trade_executed',
       'order_cancelled',
       'trade_executed',
       'order_cancelled',
+      'leaderboard_update',
     ]);
+    const orderEvents = sent.slice(0, -1);
     const executedAt = async (id: string) => {
       const [row] = await db
         .select({ at: schema.trades.executedAt })
@@ -174,5 +201,46 @@ describe('runPendingOrdersTick — announcements', () => {
 
     await expectReservationInvariant(db, [gamePlayerId]);
     await expectCashInvariant(db, [gamePlayerId]);
+  });
+  it('never waits on the leaderboard throttle: the refresh it owes is deferred and the tick returns', async () => {
+    const db = (await createTestDb()) as unknown as Db;
+    const { gameId, gamePlayerId } = await seedPlayer(db);
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId, symbol: 'ANNW', direction: 'buy', quantity: 1,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 50,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('ANNW', { price: 40 });
+    const sent: WsServerEvent[] = [];
+    const registry = {
+      broadcast: (g: string, event: WsServerEvent) => {
+        if (g === gameId) sent.push(event);
+      },
+    } as unknown as GameClientRegistry;
+    const bus = new EventBus();
+    const announcer = new OrderAnnouncer({ db, provider, registry, bus, leaderboardThrottleMs: 60_000 });
+    // A refresh has just run for this game, so the tick's fill falls inside the window.
+    const earlier = await executeTrade(db, { gamePlayerId, symbol: 'ANNW', direction: 'buy', quantity: 1, price: 40 });
+    await announcer.announce({ kind: 'filled', result: earlier, origin: 'player' });
+    await announcer.settled();
+    expect(sent.filter((e) => e.event === 'leaderboard_update')).toHaveLength(1);
+
+    const tick = runPendingOrdersTick({
+      db,
+      provider,
+      marketStatusProvider: new MockMarketStatusProvider(),
+      announcer,
+      lifecycle: new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment() }),
+      config: RuntimeConfig.fromEnvironment(),
+    });
+    const outcome = await Promise.race([
+      tick.then(() => 'returned'),
+      new Promise((r) => setTimeout(() => r('waited'), 2_000)),
+    ]);
+    expect(outcome).toBe('returned');
+    const [row] = await db.select({ status: schema.trades.status }).from(schema.trades).where(eq(schema.trades.id, order!.id));
+    expect(row?.status).toBe('executed');
+    expect(sent.filter((e) => e.event === 'leaderboard_update')).toHaveLength(1);
+    await announcer.close();
   });
 });

@@ -72,6 +72,8 @@ declare module 'fastify' {
   interface FastifyInstance {
     /** The app's background loops; {@link BackgroundWork.running} says which are live. */
     backgroundWork: BackgroundWork;
+    /** The app's one {@link OrderAnnouncer}; a test awaits its `settled()` rather than sleeping. */
+    orderAnnouncer: OrderAnnouncer;
   }
 }
 
@@ -219,6 +221,7 @@ export async function buildApp(
     logger: app.log,
     ...(leaderboardThrottleMs !== undefined && { leaderboardThrottleMs }),
   });
+  app.decorate('orderAnnouncer', announcer);
   const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log });
 
   const stopAnalytics = registerAnalytics(bus, db, analytics);

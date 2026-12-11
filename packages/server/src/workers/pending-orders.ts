@@ -10,7 +10,7 @@ import {
   sweepOpenOrders,
   SweepRotation,
 } from '../services/order-lifecycle.js';
-import type { OrderAnnouncer } from '../services/order-announcer.js';
+import type { OrderAnnouncer, OrderOutcome } from '../services/order-announcer.js';
 import type { GameLifecycle } from '../services/game-lifecycle.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import { isTradingOpen } from '../services/trading-hours.js';
@@ -30,8 +30,9 @@ import type { MarketState } from '@markettrader/shared';
  *  2. Sweep open orders ({@link sweepOpenOrders}): settle pending orders, then
  *     fill triggered working ones (gated on market open — we don't fire stops
  *     on stale data when the market is closed).
- *  3. Hand every outcome to `announcer`, and wait for its follow-on work, so
- *     a stopped worker leaves no snapshot write behind it.
+ *  3. Hand every outcome to `announcer` in one batch. Its follow-on work (the
+ *     leaderboard refresh) is not awaited; the announcer's own close, after the
+ *     worker stops, waits for it.
  * `config` is read every tick, so the live extended-hours policy applies at once.
  * The sweep quotes at most `PRICE_POLLER_MAX_SYMBOLS` symbols per tick;
  * `sweepRotation` carries where it stopped to the next tick (a fresh one per
@@ -119,21 +120,16 @@ export async function runPendingOrdersTick(deps: {
 
   if (!announcer) return;
 
+  const announcements: OrderOutcome[] = [];
   for (const o of outcomes) {
     if (o.kind === 'filled') {
-      await announcer.announce({ kind: 'filled', result: o.result, origin: 'settler' });
+      announcements.push({ kind: 'filled', result: o.result, origin: 'settler' });
     } else if (o.kind === 'cancelled') {
-      await announcer.announce({
-        kind: 'cancelled',
-        gamePlayerId: o.gamePlayerId,
-        tradeIds: [o.tradeId],
-        reason: o.reason,
-      });
+      announcements.push({ kind: 'cancelled', gamePlayerId: o.gamePlayerId, tradeIds: [o.tradeId], reason: o.reason });
     } else if (o.kind === 'triggered') {
-      await announcer.announce(o);
+      announcements.push(o);
     }
   }
-
   for (const tradeId of expired.cancelledIds) {
     // expireDayOrders reports ids only; small N — the rows cancelled this tick.
     const [t] = await db
@@ -142,15 +138,12 @@ export async function runPendingOrdersTick(deps: {
       .where(eq(schema.trades.id, tradeId))
       .limit(1);
     if (!t) continue;
-    await announcer.announce({
-      kind: 'cancelled',
-      gamePlayerId: t.gamePlayerId,
-      tradeIds: [tradeId],
-      reason: 'TIF_EXPIRED',
-    });
+    announcements.push({ kind: 'cancelled', gamePlayerId: t.gamePlayerId, tradeIds: [tradeId], reason: 'TIF_EXPIRED' });
   }
-
-  await announcer.settled();
+  // One call, so each game touched gets one leaderboard refresh after all of
+  // the tick's events. Its follow-on work is not awaited: a refresh the
+  // throttle defers must never hold up the next tick.
+  await announcer.announceAll(announcements);
 }
 
 /**

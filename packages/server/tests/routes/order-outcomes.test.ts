@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { eq } from 'drizzle-orm';
 import { metrics as metricsApi } from '@opentelemetry/api';
@@ -115,20 +115,23 @@ describe('order outcomes — what each transition announces', () => {
   function settledOutcomes(): string[] {
     return settled.mock.calls.map((c: unknown[]) => String((c[1] as { outcome: string }).outcome));
   }
-  /** Gives fire-and-forget work time to land before asserting it did not happen. */
-  const quiet = () => new Promise((r) => setTimeout(r, 50));
+  /** Waits for the app announcer's follow-on work, so an assertion that something did not happen means it. */
+  const quiet = () => app.orderAnnouncer.settled();
 
-  const tick = () =>
-    runPendingOrdersTick({
+  const tick = async () => {
+    const announcer = new OrderAnnouncer({
+      db, provider, registry: new GameClientRegistry(), bus: new EventBus(), leaderboardThrottleMs: 0,
+    });
+    await runPendingOrdersTick({
       db,
       provider,
       marketStatusProvider: openMarket,
-      announcer: new OrderAnnouncer({
-        db, provider, registry: new GameClientRegistry(), bus: new EventBus(), leaderboardThrottleMs: 0,
-      }),
+      announcer,
       lifecycle: new GameLifecycle({ db, bus: new EventBus(), config }),
       config,
     });
+    await announcer.settled();
+  };
 
   async function place(gameId: string, headers: { authorization: string }, payload: Record<string, unknown>) {
     return app.inject({ method: 'POST', url: `/games/${gameId}/trades`, headers, payload });
@@ -174,7 +177,8 @@ describe('order outcomes — what each transition announces', () => {
       const { gameId, headers } = await seedGame();
       const res = await place(gameId, headers, { symbol: 'AAPL', direction: 'buy', quantity: 1 });
       expect(res.statusCode).toBe(201);
-      await vi.waitFor(() => expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']));
+      await quiet();
+      expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
       expect(busNames(gameId)).toEqual(
         expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
       );
@@ -187,10 +191,8 @@ describe('order outcomes — what each transition announces', () => {
       provider.setQuote('AAPL', { price: 90 });
       await tick();
       expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
-      await vi.waitFor(() =>
-        expect(busNames(gameId)).toEqual(
-          expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
-        ),
+      expect(busNames(gameId)).toEqual(
+        expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
       );
       expect(settledOutcomes()).toContain('filled');
     });
@@ -200,10 +202,8 @@ describe('order outcomes — what each transition announces', () => {
       await placePending(gameId, headers);
       await tick();
       expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
-      await vi.waitFor(() =>
-        expect(busNames(gameId)).toEqual(
-          expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
-        ),
+      expect(busNames(gameId)).toEqual(
+        expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
       );
       expect(settledOutcomes()).toContain('filled');
     });
@@ -216,7 +216,8 @@ describe('order outcomes — what each transition announces', () => {
         method: 'POST', url: `/admin/trades/${tradeId}/force-execute`, headers: adminHeaders, payload: {},
       });
       expect(res.statusCode, res.body).toBe(200);
-      await vi.waitFor(() => expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']));
+      await quiet();
+      expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
       expect(busNames(gameId)).toEqual(
         expect.arrayContaining(['trade.executed', 'holdings.changed', 'snapshot.recorded']),
       );
@@ -364,6 +365,10 @@ describe('order outcomes — what each transition announces', () => {
 });
 
 describe('leaderboard throttle — a burst of fills', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('refreshes once more at the end of the window, so the last fill reaches the board', async () => {
     const broadcast = vi.spyOn(GameClientRegistry.prototype, 'broadcast');
     const provider = new MockStockProvider();
@@ -376,7 +381,7 @@ describe('leaderboard throttle — a burst of fills', () => {
       disablePoller: true,
       disableRateLimit: true,
       limits: { disabled: true },
-      leaderboardThrottleMs: 300,
+      leaderboardThrottleMs: 60_000,
       llmClient: null,
       analytics: null,
     });
@@ -391,17 +396,24 @@ describe('leaderboard throttle — a burst of fills', () => {
       const gameId = game.json<{ id: string }>().id;
       const boards = () =>
         broadcast.mock.calls.flatMap(([g, e]) => (g === gameId && e.event === 'leaderboard_update' ? [e.data] : []));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       for (let i = 0; i < 2; i++) {
         const res = await app.inject({
           method: 'POST', url: `/games/${gameId}/trades`, headers: player.headers,
           payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
         });
         expect(res.statusCode).toBe(201);
+        await app.orderAnnouncer.settled();
       }
-      await vi.waitFor(() => expect(boards()).toHaveLength(2), { timeout: 2_000 });
+      // The second buy fell inside the window: deferred, not dropped.
+      expect(boards()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await app.orderAnnouncer.settled();
+      expect(boards()).toHaveLength(2);
       // The board after the second buy, not a repeat of the first.
       expect(boards().at(-1)![0]).toMatchObject({ cashBalance: 10_000 - 2 * 150 });
     } finally {
+      vi.useRealTimers();
       await app.close();
       broadcast.mockRestore();
     }

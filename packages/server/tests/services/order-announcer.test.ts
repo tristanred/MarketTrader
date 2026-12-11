@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { FastifyBaseLogger } from 'fastify';
 import type { WorkingOrder, WsServerEvent } from '@markettrader/shared';
 import { createTestDb } from '../helpers/app.js';
@@ -137,18 +137,46 @@ describe('OrderAnnouncer', () => {
     expect(emitted.map((e) => e.type)).toContain('position.closed');
   });
 
-  it('defers a refresh inside the throttle window to its end instead of dropping it', async () => {
-    const { announcer, registry, fill } = await setup({ leaderboardThrottleMs: 150 });
-    await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
-    await announcer.settled();
-    const first = Date.now();
-    // Three more inside the window: one refresh at its end covers them all.
-    for (let i = 0; i < 3; i++) await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
-    expect(registry.names().filter((n) => n === 'leaderboard_update')).toHaveLength(1);
-    await announcer.settled();
-    expect(registry.names().filter((n) => n === 'leaderboard_update')).toHaveLength(2);
-    expect(Date.now() - first).toBeGreaterThanOrEqual(100);
-    expect(registry.names().at(-1)).toBe('leaderboard_update');
+  describe('leaderboard throttle (controlled time)', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const boardsHeld = (a: OrderAnnouncer) => (a as unknown as { boards: Map<string, unknown> }).boards.size;
+    const boardsSent = (r: RecordingRegistry) => r.names().filter((n) => n === 'leaderboard_update').length;
+
+    it('defers a refresh inside the window to its end instead of dropping it, once for a whole burst', async () => {
+      const { announcer, registry, fill } = await setup({ leaderboardThrottleMs: 1_000 });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
+      await announcer.settled();
+      expect(boardsSent(registry)).toBe(1);
+
+      for (let i = 0; i < 3; i++) await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
+      await announcer.settled();
+      expect(boardsSent(registry)).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(boardsSent(registry)).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await announcer.settled();
+      expect(boardsSent(registry)).toBe(2);
+      expect(registry.names().at(-1)).toBe('leaderboard_update');
+    });
+
+    it('forgets a game once its window has passed with nothing owed', async () => {
+      const { announcer, registry, fill } = await setup({ leaderboardThrottleMs: 1_000 });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
+      await announcer.settled();
+      await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await announcer.settled();
+      expect(boardsSent(registry)).toBe(2);
+      expect(boardsHeld(announcer)).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(boardsHeld(announcer)).toBe(0);
+    });
   });
 
   it('close() drops a refresh still waiting out the throttle', async () => {

@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { TradeDirection, WorkingOrder } from '@markettrader/shared';
@@ -38,11 +37,16 @@ export interface OrderAnnouncerDeps {
   leaderboardThrottleMs?: number;
 }
 
+/**
+ * One game's throttle. At most one refresh runs at a time and at most one is
+ * owed; `timer` is the deferred refresh, or, when nothing is owed, the moment
+ * the game's window ends and its board is dropped.
+ */
 interface Board {
   lastStartedAt: number;
-  /** The refresh that will start next; every request made before it starts joins it. */
-  queued: Promise<void> | undefined;
-  running: Promise<void> | undefined;
+  running: boolean;
+  owed: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -53,46 +57,58 @@ interface Board {
  * One instance per app, shared by the trade routes, the admin routes and the
  * pending-orders worker, so they share one leaderboard throttle per game. The
  * throttle defers rather than drops: a fill inside the window gets a refresh at
- * its end, so the last fill of a burst is always on the leaderboard.
+ * its end, so the last fill of a burst is always on the leaderboard. A
+ * deferred refresh is a timer, never something a caller waits on.
  */
 export class OrderAnnouncer {
   private readonly players = new Map<string, { gameId: string; userId: string }>();
   private readonly boards = new Map<string, Board>();
   private readonly inflight = new Set<Promise<void>>();
-  private readonly stopping = new AbortController();
+  private closed = false;
   private readonly throttleMs: number;
 
   constructor(private readonly deps: OrderAnnouncerDeps) {
     this.throttleMs = deps.leaderboardThrottleMs ?? DEFAULT_LEADERBOARD_THROTTLE_MS;
   }
 
-  /**
-   * Announces one outcome. Resolves once its socket event is sent and its bus
-   * events are emitted; the follow-on work (holdings events, the leaderboard
-   * refresh) carries on behind it — {@link settled} waits for that. Never
-   * rejects: a failure is logged at error, because the transition it describes
-   * has already committed.
-   */
+  /** {@link announceAll} for one outcome. */
   async announce(outcome: OrderOutcome): Promise<void> {
-    try {
-      await this.dispatch(outcome);
-    } catch (err) {
-      this.deps.logger?.error({ err, kind: outcome.kind }, 'announcing an order outcome failed');
-    }
+    await this.announceAll([outcome]);
   }
 
-  /** Resolves when every follow-on started before the call has finished. */
+  /**
+   * Announces outcomes in order, then asks for one leaderboard refresh per game
+   * a fill touched. Resolves once their socket and bus events are out; the
+   * follow-on work (holdings events, the refresh) carries on behind it —
+   * {@link settled} waits for what has started. Never rejects: a failure is
+   * logged at error, because the transition it describes has already committed.
+   */
+  async announceAll(outcomes: readonly OrderOutcome[]): Promise<void> {
+    const touched = new Set<string>();
+    for (const outcome of outcomes) {
+      try {
+        await this.dispatch(outcome, touched);
+      } catch (err) {
+        this.deps.logger?.error({ err, kind: outcome.kind }, 'announcing an order outcome failed');
+      }
+    }
+    for (const gameId of touched) this.requestRefresh(gameId);
+  }
+
+  /** Resolves when every follow-on started before the call has finished; a deferred refresh has not started. */
   async settled(): Promise<void> {
     await Promise.all([...this.inflight]);
   }
 
-  /** Drops leaderboard refreshes still waiting out the throttle, then waits for the rest. */
+  /** Drops deferred leaderboard refreshes, refuses new ones, and waits for the work in flight. */
   async close(): Promise<void> {
-    this.stopping.abort();
+    this.closed = true;
+    for (const board of this.boards.values()) clearTimeout(board.timer);
+    this.boards.clear();
     await this.settled();
   }
 
-  private async dispatch(outcome: OrderOutcome): Promise<void> {
+  private async dispatch(outcome: OrderOutcome, touched: Set<string>): Promise<void> {
     const gamePlayerId = outcome.kind === 'filled' ? outcome.result.trade.gamePlayerId : outcome.gamePlayerId;
     const player = await this.playerOf(gamePlayerId);
     // Deleted with its game between the commit and here: nobody is left to tell.
@@ -121,6 +137,7 @@ export class OrderAnnouncer {
         return;
       case 'filled':
         this.announceFill(outcome.result, outcome.origin, player);
+        touched.add(player.gameId);
         return;
     }
   }
@@ -160,7 +177,6 @@ export class OrderAnnouncer {
       },
     });
     if (bus) this.track(this.emitHoldings(bus, result, player.gameId));
-    this.track(this.refreshLeaderboard(player.gameId));
   }
 
   private async emitHoldings(bus: EventBus, result: ExecuteTradeResult, gameId: string): Promise<void> {
@@ -190,34 +206,58 @@ export class OrderAnnouncer {
     }
   }
 
-  private refreshLeaderboard(gameId: string): Promise<void> {
+  /** Refreshes now when the game's window allows it, else owes one refresh at the window's end. */
+  private requestRefresh(gameId: string): void {
+    if (this.closed) return;
     let board = this.boards.get(gameId);
     if (!board) {
-      board = { lastStartedAt: Number.NEGATIVE_INFINITY, queued: undefined, running: undefined };
+      board = { lastStartedAt: Number.NEGATIVE_INFINITY, running: false, owed: false, timer: undefined };
       this.boards.set(gameId, board);
     }
-    if (board.queued) return board.queued;
+    board.owed = true;
+    // A running refresh may have read the standings before this fill committed;
+    // its end re-schedules what is owed.
+    if (board.running) return;
+    clearTimeout(board.timer);
+    board.timer = undefined;
+    const wait = board.lastStartedAt + this.throttleMs - Date.now();
+    if (wait <= 0) {
+      this.startRefresh(gameId, board);
+      return;
+    }
     const b = board;
-    b.queued = (async () => {
-      try {
-        // Unconditional, even when nothing runs: the await must yield before
-        // `b.queued` is cleared below, or it would clear before it is assigned.
-        await b.running;
-        const wait = b.lastStartedAt + this.throttleMs - Date.now();
-        if (wait > 0) await sleep(wait, undefined, { signal: this.stopping.signal, ref: false });
-      } catch {
-        // Aborted by close(): the app is going down, and a refresh now would race the database closing.
-        b.queued = undefined;
-        return;
-      }
-      b.queued = undefined;
-      b.lastStartedAt = Date.now();
-      const run = this.runRefresh(gameId);
-      b.running = run;
-      await run;
-      if (b.running === run) b.running = undefined;
-    })();
-    return b.queued;
+    b.timer = setTimeout(() => {
+      b.timer = undefined;
+      this.startRefresh(gameId, b);
+    }, wait);
+    b.timer.unref?.();
+  }
+
+  private startRefresh(gameId: string, board: Board): void {
+    board.owed = false;
+    board.running = true;
+    board.lastStartedAt = Date.now();
+    this.track(
+      this.runRefresh(gameId).finally(() => {
+        board.running = false;
+        if (this.closed || this.boards.get(gameId) !== board) return;
+        if (board.owed) {
+          board.owed = false;
+          this.requestRefresh(gameId);
+          return;
+        }
+        // Nothing owed: keep the board only while its window still throttles.
+        const left = board.lastStartedAt + this.throttleMs - Date.now();
+        if (left <= 0) {
+          this.boards.delete(gameId);
+          return;
+        }
+        board.timer = setTimeout(() => {
+          if (this.boards.get(gameId) === board && !board.running && !board.owed) this.boards.delete(gameId);
+        }, left);
+        board.timer.unref?.();
+      }),
+    );
   }
 
   private async runRefresh(gameId: string): Promise<void> {

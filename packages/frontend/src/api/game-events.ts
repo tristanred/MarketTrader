@@ -43,10 +43,10 @@ export function isAnotherPlayersOrder(scope: GameEventScope, e: GameEvent): bool
 }
 
 /**
- * Brings the query cache up to date with one game event: writes what the event
- * carries and marks stale what it does not. Idempotent, so the same outcome
- * arriving from a mutation and again from the socket costs a refetch, never a
- * wrong value.
+ * Brings the query cache up to date with one game event, touching only what it
+ * can have changed: another player's fill moves the standings alone, the
+ * viewer's own events move their own data and the leaderboard. Idempotent, so
+ * a mutation's outcome echoed by the socket costs a refetch, never a wrong value.
  */
 export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEvent): void {
   const { gameId } = scope;
@@ -66,17 +66,17 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
       staleFamily(leaderboardHistoryKeys.inGame(gameId));
       return;
     case 'trade_executed':
-      // The open-order lists are the viewer's own and every fill names its
-      // owner, so only an own fill can change them; refreshing on anyone's
-      // is kept from the socket's earlier handling, pending a decision.
+      // Another player's fill moves only the standings, which arrive in the
+      // leaderboard_update the server broadcasts after it. It cannot change
+      // anything of the viewer's.
+      if (!own(e.data.playerId)) return;
+      // A resting or queued order may be the one that filled.
       stale(tradeKeys.working(gameId));
       stale(tradeKeys.pending(gameId));
-      if (own(e.data.playerId)) {
-        stale(tradeKeys.history(gameId));
-        stale(tradeKeys.portfolio(gameId));
-        // A broadcast leaderboard may never come: the route throttles it.
-        stale(gameKeys.detail(gameId));
-      }
+      stale(tradeKeys.history(gameId));
+      stale(tradeKeys.portfolio(gameId));
+      // A broadcast leaderboard may never come: the route throttles it.
+      stale(gameKeys.detail(gameId));
       return;
     case 'order_placed':
       stale(tradeKeys.working(gameId));

@@ -108,11 +108,12 @@ describe('applyGameEvent', () => {
   });
 
   describe('trade_executed', () => {
-    // Another player's fill leaves their leaderboard row to the
-    // leaderboard_update that follows it: refetching the game here would put
+    // Another player's fill moves only the standings, and those arrive in the
+    // leaderboard_update that follows it. It cannot change the viewer's cash,
+    // holdings, orders or history, and refetching the game here would put
     // every viewer's GET behind every trade and undo the server's throttle.
-    it("refreshes the viewer's orders on anyone's fill, and nothing of theirs that it cannot change", () => {
-      expect(staleAfter({ event: 'trade_executed', data: by(THEM) })).toEqual(['pending', 'working']);
+    it("refreshes nothing of the viewer's own on another player's fill", () => {
+      expect(staleAfter({ event: 'trade_executed', data: by(THEM) })).toEqual([]);
     });
 
     it("refreshes the viewer's history, portfolio and leaderboard row on their own fill", () => {

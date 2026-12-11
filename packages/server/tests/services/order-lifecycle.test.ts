@@ -1163,6 +1163,26 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     expect(await getSymbolQty(db, gamePlayerId, 'LCC')).toBe(0);
   });
 
+  // The stored status lags the clock until the tick sweeps it; the end date
+  // alone must stop a fill (CodeQL fill-ignores-end-date).
+  it('a sweep fills nothing in a game past its end date that is still marked active', async () => {
+    const { db, gamePlayerId, gameId } = await seed();
+    const pending = await reservePendingTrade(db, {
+      gamePlayerId, symbol: 'LCJ', direction: 'buy', quantity: 1, reservedPrice: 100,
+    });
+    const [limit] = await placeWorkingOrder(db, {
+      gamePlayerId, symbol: 'LCJ', direction: 'buy', quantity: 1,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 100,
+    });
+    await db.update(schema.games).set({ endDate: '2021-01-01T00:00:00.000Z' }).where(eq(schema.games.id, gameId));
+    const provider = new MockStockProvider();
+    provider.setQuote('LCJ', { price: 90 });
+
+    expect(await sweepOpenOrders(db, provider)).toEqual([]);
+    expect((await tradeOf(db, pending.id)).status).toBe('pending');
+    expect((await tradeOf(db, limit!.id)).status).toBe('working');
+  });
+
   it('a cancel refuses another player’s order', async () => {
     const owner = await seed();
     const other = await seed();

@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import type { OrderType, Trade, TradeDirection } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -210,7 +210,8 @@ export type SweepOutcome =
   | { kind: 'failed'; stage: OpenOrderStatus; tradeId: string; gamePlayerId: string; error: unknown };
 
 /**
- * One pass over every open order in an active game, while the market is open
+ * One pass over every open order in an active game that has not reached its
+ * end date (the stored status can lag the clock), while the market is open
  * (the caller decides that). Pending orders are filled first, at the current
  * quote; working orders fill when {@link isTriggered} holds and, for a bracket
  * leg, once its entry has filled. One quote per symbol, through the provider's
@@ -228,7 +229,10 @@ export async function sweepOpenOrders(db: Db, provider: StockProvider): Promise<
     .from(trades)
     .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
     .innerJoin(games, eq(gamePlayers.gameId, games.id))
-    .where(and(orderIsOpen(), eq(games.status, 'active')));
+    // In SQL, as GameLifecycle.sweepStatuses compares: Postgres casts the ISO
+    // parameter to the zone-less `timestamp` column, so instants are compared,
+    // never the `YYYY-MM-DD HH:MM:SS` text it returns.
+    .where(and(orderIsOpen(), eq(games.status, 'active'), gt(games.endDate, new Date().toISOString())));
   if (open.length === 0) return [];
 
   const rows = [

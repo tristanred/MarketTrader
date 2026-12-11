@@ -92,8 +92,8 @@ to another order.
   asserts it after every order test.
 - **One writer.** Every insert, update and delete on `portfolios` is in
   `services/holdings.ts` (`reserveShares`, `releaseShares`,
-  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`),
-  as guarded relative writes inside the caller's transaction. A row is deleted
+  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`,
+  `repriceBuyInHolding`), as guarded writes inside the caller's transaction. A row is deleted
   only there, when `quantity` reaches 0, together with the position's
   `position_high_water` marks.
 - **Fills.** A sell reads cost basis and open date from the row its own write
@@ -119,6 +119,42 @@ puts them back once, from the player's executed trades, and records that it ran
 in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
+
+### Cash and what an open order holds
+
+`game_players.cash_balance` is the cash a player can spend now. ADR-021 gives it
+one writer, `services/cash.ts`, as ADR-020 does for holdings:
+
+- **Relative, guarded writes.** `debitCash` takes an amount only where the
+  balance still covers it (`INSUFFICIENT_FUNDS` otherwise), `creditCash` adds
+  one; both run inside the caller's transaction. The absolute writes are
+  `resetGameCash` (`GameLifecycle.reset`, which deletes the players' trades and
+  holdings in the same transaction) and `setCashBalance` (the admin's chosen
+  balance). A seat's starting balance is part of the insert that creates it.
+- **What an open order holds** moves through `services/order-reservation.ts`. A
+  resting buy takes its `reservedCash` out of the balance at placement, a resting
+  sell raises the holding's `reserved_quantity`; a bracket's take-profit and
+  stop-loss legs take nothing. `reserveForOrder` runs right after the order's
+  insert, on the row it returned, so it debits the stored figure (rounded to the
+  cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
+  `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
+  order reserved, so a fill below the reserved price refunds the difference.
+- **Lock order.** Cash row, then holding, then the existing `trades` row being
+  flipped or edited, on every path.
+- **Test invariant.** `expectCashInvariant` replays a player's balance from the
+  starting cash, executed trades and open buys after the order and admin tests.
+
+**Admin trade edits.** `POST /admin/trades/:id/reverse` undoes an executed
+trade's cash and shares (`reverseFill`); `PATCH /admin/trades/:id/price` moves
+cash by the price difference and, for a buy, re-derives the holding's average
+cost by replaying the position's executed trades at the new price. Both read
+the balance and holding inside their transaction and are guarded on the trade's
+status and price, so a reversal and an edit that race cannot both apply: the
+loser answers 409 `race_lost`. A buy edit on a holding that is not what its
+trades replay to (an admin share grant or removal, or a cost basis from before
+v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
+achievements are not re-derived, nor is the average after a reversal (*Known
+Gaps*).
 
 ### Pricing a holding
 

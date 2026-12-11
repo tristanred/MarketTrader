@@ -6,9 +6,20 @@ export interface Stoppable {
   stop(): void | Promise<void>;
 }
 
+/** Per-task registration options shared by {@link BackgroundWork.add} and {@link BackgroundWork.every}. */
+export interface TaskOptions {
+  /**
+   * Start this task even on a disabled instance. For an access control that
+   * merely happens to run on a timer (the WebSocket revalidation sweeps):
+   * switching off the loops must not switch off a revocation.
+   */
+  runsWhenDisabled?: boolean;
+}
+
 interface Task {
   name: string;
   start: () => Stoppable | Promise<Stoppable>;
+  runsWhenDisabled: boolean;
 }
 
 /**
@@ -17,8 +28,9 @@ interface Task {
  * stopped in reverse order by {@link BackgroundWork.stop}, each stop awaited
  * before the next so a loop never outlives something it uses.
  *
- * A disabled instance accepts registrations and starts nothing — the switch
- * tests use to build an app with no timers.
+ * A disabled instance accepts registrations and starts only the tasks
+ * registered with {@link TaskOptions.runsWhenDisabled} — the switch tests use
+ * to build an app with no loops but its access controls.
  *
  * A periodic job registers with {@link BackgroundWork.every}; {@link BackgroundWork.add}
  * is for a task with its own start or stop work around the loop.
@@ -34,49 +46,55 @@ export class BackgroundWork {
   ) {}
 
   /** Registers a task. Throws if `name` is taken or {@link start} has already run. */
-  add(name: string, start: () => Stoppable | Promise<Stoppable>): void {
+  add(name: string, start: () => Stoppable | Promise<Stoppable>, options: TaskOptions = {}): void {
     if (this.phase !== 'registering') {
       throw new Error(`background task "${name}" registered after start()`);
     }
     if (this.tasks.some((t) => t.name === name)) {
       throw new Error(`background task "${name}" registered twice`);
     }
-    this.tasks.push({ name, start });
+    this.tasks.push({ name, start, runsWhenDisabled: options.runsWhenDisabled ?? false });
   }
 
   /**
    * Registers a periodic job on {@link startIntervalWorker}: ticks never overlap,
    * a rejected tick is logged under `name` and the next still runs, the timer is
    * unref'd, and stop waits for a tick in flight. Pass `intervalMs` as a getter to
-   * re-read a live option; `immediate` runs the first tick at start.
+   * re-read a live option; `immediate` runs the first tick at start; for
+   * `runsWhenDisabled` see {@link TaskOptions}.
    */
   every(
     name: string,
     intervalMs: number | (() => number),
     tick: () => Promise<void>,
-    options: { immediate?: boolean } = {},
+    options: { immediate?: boolean } & TaskOptions = {},
   ): void {
-    this.add(name, () =>
-      startIntervalWorker(
-        name,
-        tick,
-        intervalMs,
-        (err) => this.options.logger.error({ err, worker: name }, 'background tick failed'),
-        options,
-      ),
+    const { runsWhenDisabled, ...workerOptions } = options;
+    this.add(
+      name,
+      () =>
+        startIntervalWorker(
+          name,
+          tick,
+          intervalMs,
+          (err) => this.options.logger.error({ err, worker: name }, 'background tick failed'),
+          workerOptions,
+        ),
+      { runsWhenDisabled: runsWhenDisabled ?? false },
     );
   }
 
   /**
-   * Starts every task in registration order (none when disabled). If a start
+   * Starts every task in registration order (on a disabled instance, only those
+   * that run when disabled). If a start
    * throws, the tasks already started are stopped in reverse and the error is
    * rethrown, so a failed boot leaves nothing running.
    */
   async start(): Promise<void> {
     if (this.phase !== 'registering') throw new Error('background work already started');
     this.phase = 'started';
-    if (!this.options.enabled) return;
     for (const task of this.tasks) {
+      if (!this.options.enabled && !task.runsWhenDisabled) continue;
       try {
         this.started.push({ name: task.name, handle: await task.start() });
       } catch (err) {

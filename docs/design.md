@@ -139,8 +139,11 @@ one writer, `services/cash.ts`, as ADR-020 does for holdings:
   cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
   `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
   order reserved, so a fill below the reserved price refunds the difference.
-- **Lock order.** Cash row, then holding, then the existing `trades` row being
-  flipped or edited, on every path.
+- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
+  take the cash row, then the holding, then the existing `trades` row being
+  flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,
+  then the holdings, then resets the cash, so on Postgres it can deadlock with a
+  concurrent fill in that game (one transaction is aborted; no money moves).
 - **Test invariant.** `expectCashInvariant` replays a player's balance from the
   starting cash, executed trades and open buys after the order and admin tests.
 
@@ -629,9 +632,15 @@ Three derived things are not brought back in line:
 - **Average cost after a reversal.** Reversing one buy of a multi-lot position
   leaves its price in the average (10 @ 100 + 10 @ 200, second reversed: 150
   where 100 is right), and reversing a sell that closed a position re-opens it
-  at the sale price. `repriceBuyInHolding`'s replay would serve here too, but a
-  reversal can leave a history the replay cannot order (a sell earlier than any
-  remaining buy), which needs its own refusal.
+  at the sale price. Such a position no longer replays to its stored average,
+  so every later buy price edit on it is refused with `holding_history_mismatch`
+  and nothing an admin can do clears that. `repriceBuyInHolding`'s replay would
+  serve here too, but a reversal can leave a history the replay cannot order (a
+  sell earlier than any remaining buy), which needs its own refusal.
+- **Fills in the same millisecond.** The replay orders fills by `executedAt`,
+  then `placedAt`, then id. Two fills of one position that tie on both times
+  may replay in the wrong order; the check against the stored holding then
+  refuses the edit rather than write a wrong cost.
 - **Achievements.** Unlocks are permanent and progress counters only
   increase, so a reversed or re-priced trade keeps any achievement it earned
   (`first-sale`, the realized-P&L and streak achievements), and stale stats

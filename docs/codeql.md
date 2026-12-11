@@ -115,7 +115,7 @@ WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 
 | Query id | Invariant | Status |
 |---|---|---|
-| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions. Allowlisted: the two named absolute writes in `services/cash.ts`, each only for its own parameter written as passed — `setCashBalance` (`value`) and `resetGameCash` (`startingBalance`) — and the one-time reserved-quantity conversion | Holds (re-run with ADR-021; until then 3: the admin price edit, the admin cash route and `GameLifecycle.reset`, whose allowlists no longer matched the code) |
+| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions. Allowlisted: the two named absolute writes in `services/cash.ts`, each only for its own parameter written as passed — `setCashBalance` (`value`) and `resetGameCash` (`startingBalance`) — and the one-time reserved-quantity conversion | Holds (re-run with ADR-021; the pack before it reported 3 on the same code paths: the admin price edit, the admin cash route and `GameLifecycle.reset`) |
 | `cash-write-outside-cash-module` | Every update of `gamePlayers.cashBalance` is in `services/cash.ts` (ADR-021); a seat's first balance is an insert and not covered | Holds |
 | `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | Holds (the creator seat is inserted in the game's transaction, in `GameLifecycle.create`) |
 | `open-order-cap-missing` | Working/pending inserts sit behind `assertOpenOrderCapacity` (the resolved `openOrders` limit) | Holds |

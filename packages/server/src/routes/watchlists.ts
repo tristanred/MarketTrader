@@ -4,6 +4,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { and, asc, eq } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
+import { isUniqueConstraintError } from '../db/errors.js';
 import type { Watchlist } from '@markettrader/shared';
 import type { Limits } from '../limits/index.js';
 import { withPrivilegedIp } from '../limits/rate.js';
@@ -213,8 +214,10 @@ export function watchlistRoutes(db: Db, limits: Limits) {
             .update(watchlists)
             .set({ name: request.body.name })
             .where(and(eq(watchlists.id, watchlistId), eq(watchlists.userId, userId)));
-        } catch {
-          // Likely a unique-constraint violation on (userId, name)
+        } catch (err: unknown) {
+          // Only the (userId, name) unique index makes a 409; any other failure is
+          // a fault that a "name taken" answer would hide.
+          if (!isUniqueConstraintError(err)) throw err;
           return reply.status(409).send({ error: 'A watchlist with that name already exists' });
         }
 
@@ -276,8 +279,11 @@ export function watchlistRoutes(db: Db, limits: Limits) {
           await limits.enforcer.enforceCount(request, 'watchlistItems', db, { watchlistId });
           try {
             await db.insert(watchlistItems).values({ watchlistId, symbol });
-          } catch {
-            // Concurrent insert race — unique constraint kicked in; treat as idempotent.
+          } catch (err: unknown) {
+            // A parallel add of the same symbol won the unique index: the add is
+            // idempotent, so that is a success. Anything else (the list deleted
+            // mid-request, a locked database) must not come back as a 200.
+            if (!isUniqueConstraintError(err)) throw err;
           }
         }
         const updated = await loadWatchlistForUser(db, watchlistId, userId);

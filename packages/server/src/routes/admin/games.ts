@@ -5,7 +5,7 @@ import { and, count, desc, eq, inArray, like, or } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import { recomputeGameStatus } from '../../services/game-status.js';
+import type { GameLifecycle } from '../../services/game-lifecycle.js';
 import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
 import { deleteHoldingsAlongWithOrders } from '../../services/holdings.js';
@@ -52,7 +52,7 @@ const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(fals
  *   DELETE /admin/games/:id/players/:playerId — remove a player
  *   POST   /admin/games/:id/cancel-working-orders
  */
-export function adminGamesRoutes(db: Db) {
+export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { games, gamePlayers, trades, users } = schema;
@@ -114,7 +114,7 @@ export function adminGamesRoutes(db: Db) {
       const [game] = await db.select().from(games).where(eq(games.id, id)).limit(1);
       if (!game) return reply.status(404).send({ error: 'Game not found' });
       const playersRow = await db.select({ c: count() }).from(gamePlayers).where(eq(gamePlayers.gameId, id));
-      const status = await recomputeGameStatus(db, game);
+      const status = await lifecycle.recomputeStatus(game);
       return reply.status(200).send({
         ...game,
         status,
@@ -153,7 +153,7 @@ export function adminGamesRoutes(db: Db) {
 
       // Recompute may move status pending→active or active→ended after date change.
       const [refreshed] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (refreshed) await recomputeGameStatus(db, refreshed);
+      if (refreshed) await lifecycle.recomputeStatus(refreshed);
 
       return reply.status(204).send();
     });

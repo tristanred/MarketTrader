@@ -5,7 +5,7 @@ import { eq, and, count } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import { isUniqueConstraintError } from '../db/errors.js';
-import { recomputeGameStatus, recomputeMany } from '../services/game-status.js';
+import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { generateInviteCode } from '../services/invite-code.js';
 import { computeLeaderboard } from '../services/leaderboard.js';
 import { getLeaderboardHistory } from '../services/leaderboard-history.js';
@@ -85,12 +85,12 @@ async function enforceSeatLimits(db: Db, limits: Limits, request: FastifyRequest
  * - `POST /games/:id/join` — join an existing game (rejected if ended, or full per `GAME_MAX_PLAYERS`).
  * - `GET  /games/:id`    — fetch game details + leaderboard (membership required).
  *
- * All routes recompute game status on the fly so `pending`/`active`/`ended`
- * reflects real time rather than the stored snapshot.
+ * Routes that report a status bring it up to date through `lifecycle` first, so
+ * `pending`/`active`/`ended` reflects real time rather than the stored value.
  * `limits` enforces the per-user game creation and join caps; `limits.config`
  * supplies the live game bounds.
  */
-export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
+export function gameRoutes(db: Db, limits: Limits, lifecycle: GameLifecycle, bus?: EventBus) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { games, gamePlayers, users } = schema;
@@ -124,7 +124,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
         .innerJoin(games, eq(gamePlayers.gameId, games.id))
         .where(eq(gamePlayers.userId, userId));
 
-      const statusMap = await recomputeMany(db, rows);
+      const statusMap = await lifecycle.recomputeStatuses(rows);
 
       return reply.status(200).send(
         rows.map(g => ({
@@ -219,7 +219,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
         .values({ gameId: game.id, userId, cashBalance: startingBalance })
         .returning();
 
-      const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
+      const status = await lifecycle.recomputeStatus(game);
 
       if (bus && creatorPlayer) {
         void bus.emit({
@@ -280,7 +280,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
 
       // Recompute so a game that has just passed its endDate is filtered out
       // here rather than being offered and then rejected with 409 on join.
-      const statusMap = await recomputeMany(db, candidates);
+      const statusMap = await lifecycle.recomputeStatuses(candidates);
 
       const counts = await db
         .select({ gameId: gamePlayers.gameId, players: count() })
@@ -339,7 +339,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
 
       // Recompute for the same reason browse does: the join prompt must not
       // offer a game whose endDate has passed only to have join answer 409.
-      const status = await recomputeGameStatus(db, row, new Date().toISOString(), bus);
+      const status = await lifecycle.recomputeStatus(row);
 
       const [{ players } = { players: 0 }] = await db
         .select({ players: count() })
@@ -388,7 +388,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
         return reply.status(403).send({ error: 'This game is private' });
       }
 
-      const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
+      const status = await lifecycle.recomputeStatus(game);
       if (status === 'ended') return reply.status(409).send({ error: 'Game has ended' });
 
       // Answered before the caps so a member at their limit still hears the
@@ -517,7 +517,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
         .limit(1);
       if (!membership) return reply.status(404).send({ error: 'Game not found' });
 
-      const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
+      const status = await lifecycle.recomputeStatus(game);
       const leaderboard = await computeLeaderboard(db, gameId);
 
       return reply.status(200).send({

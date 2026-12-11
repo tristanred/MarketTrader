@@ -1,0 +1,141 @@
+import { describe, it, expect, beforeAll } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { createTestDb } from '../helpers/app.js';
+import { schema } from '../../src/db/index.js';
+import type { Db } from '../../src/db/index.js';
+import { EventBus } from '../../src/events/bus.js';
+import type { DomainEvent } from '../../src/events/types.js';
+import { GameLifecycle } from '../../src/services/game-lifecycle.js';
+
+const NOW = '2026-06-01T00:00:00.000Z';
+
+describe('GameLifecycle status transitions', () => {
+  let db: Db;
+  let userId: string;
+
+  beforeAll(async () => {
+    db = (await createTestDb()) as unknown as Db;
+    const [user] = await db
+      .insert(schema.users)
+      .values({ username: 'lifecycle-owner', passwordHash: 'x' })
+      .returning({ id: schema.users.id });
+    if (!user) throw new Error('Failed to insert test user');
+    userId = user.id;
+  });
+
+  /** A lifecycle on a real bus that records every event it carries. */
+  function lifecycleWithLog() {
+    const bus = new EventBus();
+    const events: DomainEvent[] = [];
+    for (const type of ['game.started', 'game.ended', 'snapshot.recorded'] as const) {
+      bus.on(type, (e) => {
+        events.push(e);
+      });
+    }
+    return { lifecycle: new GameLifecycle({ db, bus }), events };
+  }
+
+  async function insertGame(startDate: string, endDate: string, status: 'pending' | 'active' | 'ended' = 'pending') {
+    const [g] = await db
+      .insert(schema.games)
+      .values({ name: 'Test', startDate, endDate, startingBalance: 10000, status, createdBy: userId })
+      .returning();
+    if (!g) throw new Error('Failed to insert test game');
+    await db.insert(schema.gamePlayers).values({ gameId: g.id, userId, cashBalance: 10000 });
+    return g;
+  }
+
+  async function storedStatus(gameId: string) {
+    const [row] = await db.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, gameId));
+    return row?.status;
+  }
+
+  const ofType = (events: DomainEvent[], type: DomainEvent['type'], gameId: string) =>
+    events.filter((e) => e.type === type && 'gameId' in e && e.gameId === gameId);
+
+  it('pending → active writes the status and emits game.started once', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
+    expect(await lifecycle.recomputeStatus(g, NOW)).toBe('active');
+    expect(await storedStatus(g.id)).toBe('active');
+    expect(ofType(events, 'game.started', g.id)).toHaveLength(1);
+  });
+
+  it('active → ended takes the final snapshot and emits game.ended with the ranking', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 'active');
+    expect(await lifecycle.recomputeStatus(g, NOW)).toBe('ended');
+    expect(await storedStatus(g.id)).toBe('ended');
+    const ended = ofType(events, 'game.ended', g.id);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ type: 'game.ended', finalRanking: [{ rank: 1 }] });
+    const snapshots = await db.select().from(schema.portfolioSnapshots).where(eq(schema.portfolioSnapshots.gameId, g.id));
+    expect(snapshots).toHaveLength(1);
+  });
+
+  it('an ended game stays ended and emits nothing', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z', 'ended');
+    expect(await lifecycle.recomputeStatus(g, NOW)).toBe('ended');
+    expect(events).toHaveLength(0);
+  });
+
+  it('a game whose start is in the future stays pending and emits nothing', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2099-01-01T00:00:00.000Z', '2099-06-01T00:00:00.000Z');
+    expect(await lifecycle.recomputeStatus(g, NOW)).toBe('pending');
+    expect(events).toHaveLength(0);
+  });
+
+  // Pinned: a game nobody observed while it ran goes straight to ended, and
+  // no game.started is ever sent for it. Nothing listens to game.started today.
+  it('pending → ended in one observation emits game.ended only', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z');
+    expect(await lifecycle.recomputeStatus(g, NOW)).toBe('ended');
+    expect(ofType(events, 'game.started', g.id)).toHaveLength(0);
+    expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
+  });
+
+  it('concurrent observers of one transition run its effects once', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 'active');
+    const statuses = await Promise.all([
+      lifecycle.recomputeStatus(g, NOW),
+      lifecycle.recomputeStatus(g, NOW),
+      lifecycle.recomputeStatus(g, NOW),
+    ]);
+    expect(statuses).toEqual(['ended', 'ended', 'ended']);
+    expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
+    const snapshots = await db.select().from(schema.portfolioSnapshots).where(eq(schema.portfolioSnapshots.gameId, g.id));
+    expect(snapshots).toHaveLength(1);
+  });
+
+  it('a stale record that another observer already moved is re-read, not re-run', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 'active');
+    await lifecycle.recomputeStatus(g, NOW);
+    // The caller's copy still says active; the row says ended.
+    expect(await lifecycle.recomputeStatus(g, NOW)).toBe('ended');
+    expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
+  });
+
+  it('a stale record behind the row is caught up to the transition it still owes', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    // Stored pending; the caller believes active. The guard on `active` loses,
+    // the row is re-read, and pending → ended is the transition that runs.
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 'pending');
+    expect(await lifecycle.recomputeStatus({ ...g, status: 'active' }, NOW)).toBe('ended');
+    expect(await storedStatus(g.id)).toBe('ended');
+    expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
+  });
+
+  it('recomputeStatuses returns statuses for all games', async () => {
+    const { lifecycle } = lifecycleWithLog();
+    const g1 = await insertGame('2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
+    const g2 = await insertGame('2099-01-01T00:00:00.000Z', '2099-06-01T00:00:00.000Z');
+    const map = await lifecycle.recomputeStatuses([g1, g2], NOW);
+    expect(map.get(g1.id)).toBe('active');
+    expect(map.get(g2.id)).toBe('pending');
+  });
+});

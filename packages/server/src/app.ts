@@ -175,6 +175,15 @@ export async function buildApp(
     );
   }
 
+  // Decorated before any route plugin so one can register its own loop through
+  // app.backgroundWork; nothing starts until background.start() below, which is
+  // after the overrides above have loaded. Stopped from one onClose hook, added
+  // after every other one in this function: Fastify runs onClose hooks
+  // last-added first, so every loop has finished before the analysis service
+  // stops and the bus drains.
+  const background = new BackgroundWork({ enabled: !disablePoller });
+  app.decorate('backgroundWork', background);
+
   // After overrides load, so the first resolved limit already reflects them.
   const limits = createLimits({
     db,
@@ -265,13 +274,6 @@ export async function buildApp(
     liveRoute(db, registry, achievementEngine, env.WS_REVALIDATE_INTERVAL_MS, wsLimits),
   );
   await app.register(globalLiveRoute(db, globalRegistry, env.WS_REVALIDATE_INTERVAL_MS, wsLimits));
-
-  // Registered here, started together below, and stopped from one onClose hook
-  // in reverse order. That hook is added after every other one in this
-  // function, and Fastify runs onClose hooks last-added first, so every loop has
-  // finished before the analysis service stops and the bus drains.
-  const background = new BackgroundWork({ enabled: !disablePoller });
-  app.decorate('backgroundWork', background);
 
   background.add('indices-broadcaster', async () => {
     const broadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry, { logger: app.log });

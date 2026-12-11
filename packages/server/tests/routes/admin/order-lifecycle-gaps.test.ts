@@ -1,0 +1,230 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { and, eq } from 'drizzle-orm';
+import type { FastifyInstance } from 'fastify';
+import type { Db } from '../../../src/db/index.js';
+import { schema } from '../../../src/db/index.js';
+import { createTestAppWithDb, registerAdmin } from '../../helpers/app.js';
+import { MockStockProvider } from '../../helpers/mock-provider.js';
+import { MockMarketStatusProvider } from '../../helpers/mock-market-status.js';
+import { RuntimeConfig } from '../../../src/config/runtime-config.js';
+import { placeWorkingOrder } from '../../../src/services/working-order.js';
+import { reservePendingTrade } from '../../../src/services/pending-trade.js';
+import { expireDayOrders } from '../../../src/services/working-order.js';
+import { executeTrade, fillOpenOrder } from '../../../src/services/trade.js';
+import { runPendingOrdersTick } from '../../../src/workers/pending-orders.js';
+
+const START = 10_000;
+
+/**
+ * Rules of the order lifecycle that today live in one path only. Each test
+ * either pins current behaviour that is an owner decision, or states the
+ * intended behaviour of a defect.
+ */
+describe('order lifecycle — rules that live in one path only', () => {
+  let app: FastifyInstance;
+  let db: Db;
+  let adminToken: string;
+  let symbolSeq = 0;
+  const provider = new MockStockProvider();
+
+  beforeAll(async () => {
+    const built = await createTestAppWithDb(provider);
+    app = built.app;
+    db = built.db as unknown as Db;
+    adminToken = (await registerAdmin(app, `admin-${Math.random().toString(36).slice(2)}`)).token;
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  const auth = () => ({ Authorization: `Bearer ${adminToken}` });
+  const nextSymbol = () => `LG${String.fromCharCode(65 + symbolSeq++)}`;
+
+  async function newGame(): Promise<{ gameId: string; gamePlayerId: string }> {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/games',
+      headers: auth(),
+      payload: {
+        name: `lifecycle-${Math.random().toString(36).slice(2)}`,
+        startDate: '2020-01-01T00:00:00.000Z',
+        endDate: '2099-01-01T00:00:00.000Z',
+        startingBalance: START,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const gameId = res.json<{ id: string }>().id;
+    const [player] = await db
+      .select({ id: schema.gamePlayers.id })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.gameId, gameId))
+      .limit(1);
+    return { gameId, gamePlayerId: player!.id };
+  }
+
+  const endGame = (gameId: string) =>
+    db.update(schema.games).set({ status: 'ended' }).where(eq(schema.games.id, gameId));
+
+  async function tradeOf(id: string) {
+    const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, id)).limit(1);
+    return row!;
+  }
+
+  async function cashOf(gamePlayerId: string): Promise<number> {
+    const [row] = await db
+      .select({ cash: schema.gamePlayers.cashBalance })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.id, gamePlayerId));
+    return Number(row!.cash);
+  }
+
+  async function holdingOf(gamePlayerId: string, symbol: string) {
+    const [row] = await db
+      .select()
+      .from(schema.portfolios)
+      .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, symbol)))
+      .limit(1);
+    return row;
+  }
+
+  const forceExecute = (tradeId: string, price: number) =>
+    app.inject({
+      method: 'POST',
+      url: `/admin/trades/${tradeId}/force-execute`,
+      headers: auth(),
+      payload: { price },
+    });
+
+  async function placeBracket(gamePlayerId: string, symbol: string) {
+    const [entry, tp, sl] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 5,
+      orderType: 'bracket',
+      timeInForce: 'gtc',
+      limitPrice: 100,
+      takeProfitPrice: 120,
+      stopLossPrice: 80,
+    });
+    return { entry: entry!, tp: tp!, sl: sl! };
+  }
+
+  // Defect A: one-cancels-other is an invariant of a bracket, but only the
+  // trigger worker applies it.
+  it.fails('force-executing an armed bracket leg cancels its sibling', async () => {
+    const { gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    const { entry, tp, sl } = await placeBracket(gamePlayerId, symbol);
+    await fillOpenOrder(db, await tradeOf(entry.id), 100);
+
+    const res = await forceExecute(tp.id, 120);
+    expect(res.statusCode, res.body).toBe(200);
+
+    const sibling = await tradeOf(sl.id);
+    expect(sibling.status).toBe('cancelled');
+    expect(sibling.cancelReason).toBe('OCO_SIBLING_FILLED');
+  });
+
+  // Owner decision: the trigger worker never fills a leg whose entry has not
+  // filled, but force-execute does — and the leg sells from what the player
+  // already held before the bracket.
+  it('force-executing an unarmed bracket leg sells shares held before the bracket (pinned)', async () => {
+    const { gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    await executeTrade(db, { gamePlayerId, symbol, direction: 'buy', quantity: 10, price: 50 });
+    const { entry, tp } = await placeBracket(gamePlayerId, symbol);
+
+    const res = await forceExecute(tp.id, 120);
+    expect(res.statusCode, res.body).toBe(200);
+
+    expect((await tradeOf(entry.id)).status).toBe('working');
+    expect((await holdingOf(gamePlayerId, symbol))?.quantity).toBe(5);
+  });
+
+  // Owner decision: the request path refuses GAME_NOT_ACTIVE and both workers
+  // skip ended games, but force-execute fills there.
+  it('force-execute fills an order in an ended game (pinned)', async () => {
+    const { gameId, gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 2,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 50,
+    });
+    await endGame(gameId);
+
+    const res = await forceExecute(order!.id, 50);
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await tradeOf(order!.id)).status).toBe('executed');
+  });
+
+  // Owner decision (defect B): nothing closes open orders when a game ends, so
+  // their cash and shares stay reserved for good.
+  it('open orders keep their reservations after the game ends (pinned)', async () => {
+    const { gameId, gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    await executeTrade(db, { gamePlayerId, symbol, direction: 'buy', quantity: 4, price: 50 });
+    const [buy] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 2,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 10,
+    });
+    const sell = await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'sell',
+      quantity: 3,
+      reservedPrice: 50,
+    });
+    const cashBefore = await cashOf(gamePlayerId);
+    await endGame(gameId);
+
+    provider.setQuote(symbol, { price: 5 });
+    await runPendingOrdersTick({
+      db,
+      provider,
+      marketStatusProvider: new MockMarketStatusProvider(),
+      config: RuntimeConfig.fromEnvironment(),
+    });
+
+    expect((await tradeOf(buy!.id)).status).toBe('working');
+    expect((await tradeOf(sell.id)).status).toBe('pending');
+    expect(await cashOf(gamePlayerId)).toBe(cashBefore);
+    expect((await holdingOf(gamePlayerId, symbol))?.reservedQuantity).toBe(3);
+  });
+
+  // Claim 5: the expiry sweep selects pending rows but cancels through a path
+  // that only matches working ones. Latent: no pending row carries expiresAt.
+  it.fails('an expired pending order is cancelled and refunded', async () => {
+    const { gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    const pending = await reservePendingTrade(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 2,
+      reservedPrice: 100,
+    });
+    await db
+      .update(schema.trades)
+      .set({ expiresAt: '2000-01-01T00:00:00.000Z' })
+      .where(eq(schema.trades.id, pending.id));
+
+    const { cancelledIds, failures } = await expireDayOrders(db);
+
+    expect(failures).toEqual([]);
+    expect(cancelledIds).toContain(pending.id);
+    expect((await tradeOf(pending.id)).status).toBe('cancelled');
+    expect(await cashOf(gamePlayerId)).toBe(START);
+  });
+});

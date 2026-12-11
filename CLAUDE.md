@@ -139,22 +139,42 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   does the reverse proxy. The offer is `[WS_AUTH_SUBPROTOCOL, <access_token>]`
   (`ws/subprotocol.ts`), and `handleProtocols` echoes back the marker only — echoing the token would
   put it straight back into a logged response.
-- **Re-check admitted sockets** — a socket is not a one-time decision. Both routes sweep every
-  `WS_REVALIDATE_INTERVAL_MS` and close (1008 — credentials only) anything whose token has expired
-  or whose account is gone or disabled; `/games/:id/live` also re-checks game membership, which
-  `/ws/live` has no notion of. Per-socket state for the sweep lives in a `WeakMap`, and the timer is
-  `unref`'d and cleared on `onClose`.
+- **One session module for both routes** — `createWsSessions` (`ws/session.ts`) owns what is not
+  route-specific: the listeners, the credential check and live account read, the per-user connection
+  cap, registration paired with removal, inbound frame validation, and the revalidation sweep. A
+  route supplies `name`, `upgradesPerMinute`, a `registry` (`add`/`remove`/`sockets`), `authorize`
+  (its refusal reason becomes the 1008 reason), and optionally `reauthorize` (the sweep's batched
+  re-check), `inbound` (`schema` + `apply`) and `onAdmitted` (the achievement replay). The route
+  handler hands the socket to `sessions.accept(socket, request)` synchronously, with no `await`
+  before it, or the listeners go on late. Frames that arrive during admission queue behind it and are
+  applied in arrival order once it succeeds; none is validated, counted or answered before the
+  credential decision, so a refused socket hears 1008, never 4400. The queue holds
+  `MAX_FRAMES_DURING_ADMISSION` (8 — a browser sends one `subscribe` from `onopen`, plus a debounced
+  re-send if its symbols change meanwhile): past that the session stops buffering, because admission
+  can stall for seconds under SQLite write contention, and an admitted socket is then closed with
+  4400. A frame queued behind a close is dropped, never applied to the dead socket.
+- **Re-check admitted sockets** — a socket is not a one-time decision. Each route's session sweeps
+  that route's registry every `WS_REVALIDATE_INTERVAL_MS` and closes (1008 — credentials only)
+  anything whose token has expired or whose account is gone or disabled; `/games/:id/live` also
+  re-checks game membership through its `reauthorize`, which `/ws/live` has no notion of. The
+  per-socket state the sweep reads (account, grant, token expiry) lives in the session module's
+  `WeakMap`, and the timer is `unref`'d and cleared on `onClose`. A failed sweep only logs — a
+  database blip must not mass-disconnect every player — and the next one revokes.
 - **Attach socket listeners before the first `await`** — `close` fires exactly once, so a listener
-  added after an `await` never hears a peer that vanished during it. That leaks the registry entry
-  for the life of the process (and the revalidation sweep then re-processes the zombie forever), and
-  drops the client's first `subscribe`, which the browser sends from `onopen`.
+  added after an `await` never hears a peer that vanished during it, and a frame that arrives while
+  no `message` listener is attached is dropped. `accept` attaches all three before admission's first
+  `await`, and admission registers nothing once the peer has left. Without that the registry entry
+  leaks for the life of the process (and the sweep re-processes the zombie forever), and the
+  client's first `subscribe`, which the browser sends from `onopen`, is lost.
 - **Bound and validate inbound frames** — `@fastify/websocket` is registered with an explicit
-  `maxPayload` (ws defaults to 100 MiB), and `subscribe` — the only frame a client may send — is
-  Zod-validated with a cap on symbol count and length. Anything else closes the socket with
-  `WS_INVALID_FRAME_CLOSE_CODE` (4400, `ws/close-codes.ts`) — **not** 1008. Keep the two codes
-  disjoint: 1008 means "your credential is no longer good", the client answers it by refreshing its
-  token, and a malformed frame answered that way burns a refresh that cannot help. 4400 rather than
-  1003/1007 because `ws` emits those itself and would re-create the overlap.
+  `maxPayload` (ws defaults to 100 MiB), and `subscribe` — the only frame a client may send, and only
+  on `/games/:id/live` — is Zod-validated with a cap on symbol count and length. Anything else,
+  including any data frame on `/ws/live` (it declares no `inbound`), closes the socket with
+  `WS_INVALID_FRAME_CLOSE_CODE` (4400, `ws/close-codes.ts`), from inside the `message` listener —
+  **not** 1008. Keep the two codes disjoint: 1008 means "your credential is no longer good", the
+  client answers it by refreshing its token, and a malformed frame answered that way burns a refresh
+  that cannot help. 4400 rather than 1003/1007 because `ws` emits those itself and would re-create
+  the overlap.
 - **Per-user socket limits** — a socket past `LIMIT_WS_CONNECTIONS_PER_USER` is closed at upgrade with
   `WS_LIMIT_EXCEEDED_CLOSE_CODE` (4429, `ws/close-codes.ts`, mirrored in `frontend/src/lib/wsAuth.ts`).
   Keep it disjoint from 1008 and 4400: the client treats 4429 as a plain backoff, never a refresh. A

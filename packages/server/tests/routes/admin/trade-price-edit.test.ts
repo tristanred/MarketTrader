@@ -126,8 +126,8 @@ describe('PATCH /admin/trades/:id/price', () => {
     expect(Number((await tradeRow(bought.id)).price)).toBe(100);
   });
 
-  // Defect: the balance is read outside the transaction and written back absolute.
-  it.fails('keeps a cash change that commits between its read and its write', async () => {
+  // Regression: the balance used to be read outside the transaction and written back absolute.
+  it('keeps a cash change that commits between its read and its write', async () => {
     const gamePlayerId = await newPlayer();
     const { trade: bought } = await trade(gamePlayerId, 'buy', 10, 100);
     commitBeforeNextTransaction(async () => {
@@ -144,8 +144,8 @@ describe('PATCH /admin/trades/:id/price', () => {
     expect(await cashOf(gamePlayerId)).toBe(START - 1000 + 500 + 100);
   });
 
-  // Defect: the price write is not guarded on the trade still being executed.
-  it.fails('does not move cash for a trade reversed between its read and its write', async () => {
+  // Regression: the price write used to be unguarded, so it overwrote a reversal's refund.
+  it('does not move cash for a trade reversed between its read and its write', async () => {
     const gamePlayerId = await newPlayer();
     const { trade: bought } = await trade(gamePlayerId, 'buy', 10, 100);
     commitBeforeNextTransaction(async () => {

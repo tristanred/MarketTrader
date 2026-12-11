@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, eq, gte, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
@@ -15,6 +15,7 @@ import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import { TradeError } from '../../providers/index.js';
 import { addShares, removeAvailableShares } from '../../services/holdings.js';
+import { creditCash, debitCash } from '../../services/cash.js';
 import { AdminRefusal } from './refusal.js';
 import type { EventBus } from '../../events/bus.js';
 import type { GameClientRegistry } from '../../ws/registry.js';
@@ -248,18 +249,10 @@ export function adminTradesRoutes(
           }
 
           if (undoingBuy) {
-            await tx
-              .update(gamePlayers)
-              .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${amount}` })
-              .where(eq(gamePlayers.id, trade.gamePlayerId));
+            await creditCash(tx, trade.gamePlayerId, amount);
             await removeAvailableShares(tx, position, trade.quantity);
           } else {
-            const charged = await tx
-              .update(gamePlayers)
-              .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${amount}` })
-              .where(and(eq(gamePlayers.id, trade.gamePlayerId), gte(gamePlayers.cashBalance, amount)))
-              .returning({ id: gamePlayers.id });
-            if (charged.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
+            await debitCash(tx, trade.gamePlayerId, amount);
             // A holding that still exists keeps its average cost. One that the
             // sale closed is re-opened at the sale price: the trade row does
             // not record what the shares it sold had cost.
@@ -286,8 +279,8 @@ export function adminTradesRoutes(
         });
       } catch (err) {
         if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
-        // The guarded share write lost to an order or trade that committed after the read.
-        if (err instanceof TradeError && err.code === 'INSUFFICIENT_SHARES') {
+        // A guarded write lost to an order or trade that committed after the read.
+        if (err instanceof TradeError && (err.code === 'INSUFFICIENT_SHARES' || err.code === 'INSUFFICIENT_FUNDS')) {
           return reply.status(409).send({ error: 'race_lost' });
         }
         throw err;
@@ -316,30 +309,55 @@ export function adminTradesRoutes(
         ? (oldPrice - newPrice) * trade.quantity
         : (newPrice - oldPrice) * trade.quantity;
 
-      const [pl] = await db.select({ cashBalance: gamePlayers.cashBalance }).from(gamePlayers).where(eq(gamePlayers.id, trade.gamePlayerId)).limit(1);
-      if (!pl) return reply.status(404).send({ error: 'Player not found for this trade' });
-      const newCash = Number(pl.cashBalance) + cashDelta;
-      if (newCash < 0) {
-        return reply.status(409).send({
-          error: 'would_violate_invariants',
-          message: 'Editing price would push cash negative.',
-          projected: { cashBalance: newCash },
-        });
-      }
+      try {
+        await db.transaction(async (tx) => {
+          // Read inside the transaction, so the refusal describes the balance
+          // the guarded write below is about to change.
+          const [pl] = await tx
+            .select({ cashBalance: gamePlayers.cashBalance })
+            .from(gamePlayers)
+            .where(eq(gamePlayers.id, trade.gamePlayerId))
+            .limit(1);
+          if (!pl) throw new AdminRefusal(404, { error: 'Player not found for this trade' });
+          const newCash = Number(pl.cashBalance) + cashDelta;
+          if (newCash < 0) {
+            throw new AdminRefusal(409, {
+              error: 'would_violate_invariants',
+              message: 'Editing price would push cash negative.',
+              projected: { cashBalance: newCash },
+            });
+          }
 
-      await db.transaction(async (tx) => {
-        await tx.update(gamePlayers).set({ cashBalance: newCash }).where(eq(gamePlayers.id, trade.gamePlayerId));
-        await tx.update(trades).set({ price: newPrice }).where(eq(trades.id, id));
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'trade.edit_price',
-          targetType: 'trade',
-          targetId: id,
-          before: { price: oldPrice },
-          after: { price: newPrice },
-          metadata: { cashDelta },
+          if (cashDelta >= 0) await creditCash(tx, trade.gamePlayerId, cashDelta);
+          else await debitCash(tx, trade.gamePlayerId, -cashDelta);
+
+          // Guarded on the status and price the delta was computed from, so an
+          // edit cannot apply to a trade a reversal or another edit changed since.
+          const edited = await tx
+            .update(trades)
+            .set({ price: newPrice })
+            .where(and(eq(trades.id, id), eq(trades.status, 'executed'), eq(trades.price, oldPrice)))
+            .returning({ id: trades.id });
+          if (edited.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
+
+          await recordAdminAction(tx, {
+            adminUserId: adminId,
+            action: 'trade.edit_price',
+            targetType: 'trade',
+            targetId: id,
+            before: { price: oldPrice },
+            after: { price: newPrice },
+            metadata: { cashDelta },
+          });
         });
-      });
+      } catch (err) {
+        if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
+        // The guarded debit lost to a trade that committed after the read.
+        if (err instanceof TradeError && err.code === 'INSUFFICIENT_FUNDS') {
+          return reply.status(409).send({ error: 'race_lost' });
+        }
+        throw err;
+      }
 
       return reply.status(204).send();
     });

@@ -9,6 +9,7 @@ import { recomputeGameStatus } from '../../services/game-status.js';
 import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
 import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
 import { deleteHoldingsAlongWithOrders } from '../../services/holdings.js';
+import { resetGameCash } from '../../services/cash.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -262,10 +263,7 @@ export function adminGamesRoutes(db: Db) {
         if (playerIds.length > 0) {
           await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
           await deleteHoldingsAlongWithOrders(tx, playerIds);
-          await tx
-            .update(gamePlayers)
-            .set({ cashBalance: Number(game.startingBalance) })
-            .where(eq(gamePlayers.gameId, id));
+          await resetGameCash(tx, id, Number(game.startingBalance));
         }
         await recordAdminAction(tx, {
           adminUserId: adminId,

@@ -574,7 +574,8 @@ export type EvaluateOutcome =
  *    emits a `triggered` outcome so the caller can broadcast),
  *  - cancels OCO siblings when a bracket child fills,
  *  - cancels resting buys whose fill price exceeded the cash they had
- *    reserved + available (`INSUFFICIENT_FUNDS_AT_FILL`).
+ *    reserved + available (`INSUFFICIENT_FUNDS_AT_FILL`), with a `cancelled`
+ *    outcome for each bracket child cancelled along with its entry.
  *
  * Concurrency: every state-changing UPDATE is guarded by `status='working'`
  * so a user cancel that beats the worker silently wins.
@@ -734,8 +735,16 @@ export async function evaluateTriggers(
       const reason =
         err.code === 'INSUFFICIENT_SHARES' ? 'INSUFFICIENT_SHARES_AT_FILL' : 'INSUFFICIENT_FUNDS_AT_FILL';
       try {
-        await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason);
-        outcomes.push({ kind: 'cancelled', tradeId: row.id, reason, gamePlayerId: row.gamePlayerId });
+        const { cancelledIds } = await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason);
+        // A bracket entry takes its unfilled children with it; each is an outcome of its own.
+        for (const id of cancelledIds) {
+          outcomes.push({
+            kind: 'cancelled',
+            tradeId: id,
+            reason: id === row.id ? reason : 'PARENT_CANCELLED',
+            gamePlayerId: row.gamePlayerId,
+          });
+        }
       } catch (cancelErr) {
         // Not found: already cancelled by a concurrent request.
         if (!(cancelErr instanceof WorkingOrderNotFoundError)) outcomes.push(failed(cancelErr));

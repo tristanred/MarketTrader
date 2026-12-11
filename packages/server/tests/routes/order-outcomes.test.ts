@@ -301,7 +301,7 @@ describe('order outcomes — what each transition announces', () => {
       expect(settledOutcomes()).toContain('cancelled');
     });
 
-    it('a bracket whose entry cannot fill announces the entry but not its children (gap 6)', async () => {
+    it('a bracket whose entry cannot fill announces the entry and its children', async () => {
       const { gameId, headers } = await seedGame();
       const res = await place(gameId, headers, {
         symbol: 'AAPL', direction: 'buy', quantity: 60, orderType: 'bracket',
@@ -313,8 +313,11 @@ describe('order outcomes — what each transition announces', () => {
       broadcast.mockClear();
       provider.setQuote('AAPL', { price: 200 });
       await tick();
-      const cancelled = socketEvents(gameId).flatMap((e) => (e.event === 'order_cancelled' ? [e.data.tradeId] : []));
-      expect(cancelled).toEqual([entry.id]);
+      const cancelled = socketEvents(gameId).flatMap((e) => (e.event === 'order_cancelled' ? [e.data] : []));
+      expect(cancelled).toEqual(orders.map((o) => expect.objectContaining({
+        tradeId: o.id,
+        reason: o.id === entry.id ? 'INSUFFICIENT_FUNDS_AT_FILL' : 'PARENT_CANCELLED',
+      })));
       const rows = await db.select().from(schema.trades);
       expect(rows.filter((r) => orders.some((o) => o.id === r.id)).map((r) => r.status)).toEqual([
         'cancelled', 'cancelled', 'cancelled',

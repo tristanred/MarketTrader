@@ -87,7 +87,7 @@ export type CountFor<K extends LimitKey> =
         : MemoryCount | UnreadCount;
 
 /** Trade statuses that count as open orders — both are re-quoted every tick. */
-export const OPEN_ORDER_STATUSES = ['working', 'pending'] as const;
+const OPEN_ORDER_STATUSES = ['working', 'pending'] as const;
 
 const one = async (rows: Promise<{ n: number }[]>): Promise<number> => Number((await rows)[0]?.n ?? 0);
 // ISO, because Retry-After parses it and the stored SQLite format would be read as local time.

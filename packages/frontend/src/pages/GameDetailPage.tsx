@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useGame } from '@/api/games';
 import { usePortfolio, useTradeHistory } from '@/api/trades';
 import { useGameSocket } from '@/hooks/useGameSocket';
+import { usePositionView } from '@/hooks/usePositionView';
 import { useLiveStore } from '@/stores/liveStore';
 import { useWatchlists } from '@/api/watchlists';
 import { useWatchlistUiStore } from '@/stores/watchlistUiStore';
@@ -190,32 +191,26 @@ function ArenaBody({
 
   // Selected-symbol quote: subscribe only to the selected symbol's live tick
   // (not the whole prices map) so ticks on other symbols don't re-render
-  // the parent. Fall back to a fresh REST quote when no live tick exists.
+  // the parent. The price follows the position view's precedence; the day's
+  // change and O/H/L/V come from whichever quote object is current — the live
+  // tick, else the REST quote — and are absent while only the holding prices it.
   const liveTick = useLiveStore((s) =>
     selectedSymbol ? s.pricesBySymbol[selectedSymbol] : undefined,
   );
   const freshQuote = useStockQuote(selectedSymbol ?? '');
+  const { price } = usePositionView(selectedSymbol, {
+    portfolio: portfolioData,
+    quote: freshQuote.data?.price,
+  });
+  const quoted = liveTick ?? freshQuote.data;
   const quoteData:
-    | { last: number; changeAbs: number; changePct: number }
-    | undefined = liveTick
+    | { last: number; changeAbs?: number; changePct?: number }
+    | undefined = price
     ? {
-        last: liveTick.price,
-        changeAbs: liveTick.change ?? 0,
-        changePct: liveTick.changePercent ?? 0,
+        last: price.value,
+        ...(quoted ? { changeAbs: quoted.change ?? 0, changePct: quoted.changePercent ?? 0 } : {}),
       }
-    : freshQuote.data
-      ? {
-          last: freshQuote.data.price,
-          changeAbs: freshQuote.data.change,
-          changePct: freshQuote.data.changePercent,
-        }
-      : undefined;
-
-  // O/H/L/V for the strip below the chart. Same source preference as quoteData
-  // (live tick, else the REST quote), but passed to <OhlcStrip> directly rather
-  // than widened into quoteData — quoteData is spread into <QuoteHeader>, which
-  // has no use for these fields.
-  const ohlcv = liveTick ?? freshQuote.data;
+    : undefined;
 
   const achievementsView = useAchievements(gameId);
 
@@ -331,7 +326,7 @@ function ArenaBody({
             : {})}
         />
         <ChartPanel symbol={selectedSymbol} gameId={gameId} />
-        <OhlcStrip open={ohlcv?.open} high={ohlcv?.high} low={ohlcv?.low} volume={ohlcv?.volume} />
+        <OhlcStrip open={quoted?.open} high={quoted?.high} low={quoted?.low} volume={quoted?.volume} />
         <OpenOrdersList gameId={gameId} />
       </section>
 

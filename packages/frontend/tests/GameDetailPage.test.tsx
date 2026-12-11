@@ -254,9 +254,9 @@ describe('GameDetailPage', () => {
     });
   });
 
-  // The quote strip for the selected symbol (AAPL: portfolio row prices it at
-  // 189.42). Live 101, REST quote 102.
-  describe('quote strip price precedence', () => {
+  // The quote strip's wiring into the position view (whose own suite carries
+  // the precedence rule). AAPL: live 101, REST quote 102, portfolio row 189.42.
+  describe('quote strip price', () => {
     const tick = (price: number): StockQuote => ({
       symbol: 'AAPL',
       price,
@@ -265,21 +265,24 @@ describe('GameDetailPage', () => {
       fetchedAt: '2026-05-14T00:00:00Z',
     });
 
-    function stripPrice() {
+    function strip() {
       // Label span → PanelHeader → Panel.
       const panel = screen.getByText(/^Quote · AAPL$/).parentElement!.parentElement!;
-      return panel.querySelector('.text-xl')?.textContent ?? null;
+      return {
+        price: panel.querySelector('.text-xl')?.textContent ?? null,
+        change: panel.querySelector('span.text-xs.text-gain, span.text-xs.text-loss')?.textContent ?? null,
+      };
     }
 
     it.each([
-      { live: true, quote: true, shown: '101.00' },
-      { live: false, quote: true, shown: '102.00' },
-      { live: false, quote: false, shown: null },
-    ])('live=$live quote=$quote → $shown', ({ live, quote, shown }) => {
+      { live: true, quote: true, price: '101.00', change: '+1.50 (+0.50%)' },
+      { live: false, quote: true, price: '102.00', change: '+1.50 (+0.50%)' },
+      { live: false, quote: false, price: '189.42', change: null },
+    ])('live=$live quote=$quote → $price', ({ live, quote, price, change }) => {
       if (live) useLiveStore.setState({ pricesBySymbol: { AAPL: tick(101) } });
       if (quote) quoteFixture.data = tick(102);
       render(wrap());
-      expect(stripPrice()).toBe(shown);
+      expect(strip()).toEqual({ price, change });
     });
   });
 });

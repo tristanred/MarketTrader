@@ -7,8 +7,11 @@ test.describe('WebSocket live updates', () => {
   // still cannot observe it. A market fill is value-neutral — cash falls by
   // exactly the shares' worth — and the mock provider's prices never move, so
   // the row's rank, value and P&L read the same afterwards; the arena row
-  // shows no cash column. Un-fixme once the e2e server can move a price
-  // between the page load and the assertion.
+  // shows no cash column, and the activity feed lists only the viewer's own
+  // trades. The row's sparkline does gain a point, but the socket refreshed
+  // that before this fix too, so it cannot tell the defect apart. Un-fixme
+  // once the e2e server can move a price between the page load and the
+  // assertion.
   test.fixme(
     'leaderboard reacts when another player trades',
     async ({

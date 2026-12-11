@@ -54,16 +54,7 @@ export function resolveCurrentPrice(
   prices: PriceInputs,
   holding?: EnrichedHolding,
 ): CurrentPrice | null {
-  const candidates: ReadonlyArray<[PriceSource, number | undefined]> = [
-    ['live', prices.live],
-    ['quote', prices.quote],
-    ['details', prices.details],
-    ['portfolio', holding?.currentPrice],
-  ];
-  for (const [source, value] of candidates) {
-    if (value !== undefined) return { value, source };
-  }
-  return null;
+  return resolveQuotedPrice(prices) ?? (holding ? portfolioPrice(holding) : null);
 }
 
 /**
@@ -75,8 +66,18 @@ export function derivePositionView(
   holding: EnrichedHolding | undefined,
   prices: PriceInputs,
 ): PositionView {
-  const price = resolveCurrentPrice(prices, holding);
-  if (!holding || !price) return { price, position: null };
+  return holding ? valueHolding(holding, prices) : { price: resolveQuotedPrice(prices), position: null };
+}
+
+/**
+ * {@link derivePositionView} for a holding the caller already has, so neither
+ * field can be null: the holding's own server price is the last resort.
+ */
+export function valueHolding(
+  holding: EnrichedHolding,
+  prices: PriceInputs,
+): { price: CurrentPrice; position: Position } {
+  const price = resolveQuotedPrice(prices) ?? portfolioPrice(holding);
   const { quantity: owned, reservedQuantity: reserved, avgCostBasis: avgCost } = holding;
   return {
     price,
@@ -91,6 +92,17 @@ export function derivePositionView(
       unrealizedPnLPercent: avgCost !== 0 ? ((price.value - avgCost) / avgCost) * 100 : 0,
     },
   };
+}
+
+function resolveQuotedPrice({ live, quote, details }: PriceInputs): CurrentPrice | null {
+  if (live !== undefined) return { value: live, source: 'live' };
+  if (quote !== undefined) return { value: quote, source: 'quote' };
+  if (details !== undefined) return { value: details, source: 'details' };
+  return null;
+}
+
+function portfolioPrice(holding: EnrichedHolding): CurrentPrice {
+  return { value: holding.currentPrice, source: 'portfolio' };
 }
 
 export function findHolding(

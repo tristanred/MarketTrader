@@ -5,8 +5,28 @@ import { HoldingsPanel, type HoldingRow } from '@/components/game/arena/Holdings
 import { useLiveStore } from '@/stores/liveStore';
 
 const ROWS: HoldingRow[] = [
-  { symbol: 'AAPL', name: 'Apple Inc.', quantity: 120, reservedQuantity: 0, avgCost: 175, marketValue: 22730.4, pnlPct: 8.24 },
-  { symbol: 'NVDA', name: 'Nvidia', quantity: 40, reservedQuantity: 0, avgCost: 950, marketValue: 47132, pnlPct: 24.03 },
+  {
+    symbol: 'AAPL',
+    name: 'Apple Inc.',
+    quantity: 120,
+    reservedQuantity: 0,
+    avgCostBasis: 175,
+    currentPrice: 189.42,
+    marketValue: 22730.4,
+    unrealizedPnL: 1730.4,
+    unrealizedPnLPercent: 8.24,
+  },
+  {
+    symbol: 'NVDA',
+    name: 'Nvidia',
+    quantity: 40,
+    reservedQuantity: 0,
+    avgCostBasis: 950,
+    currentPrice: 1178.3,
+    marketValue: 47132,
+    unrealizedPnL: 9132,
+    unrealizedPnLPercent: 24.03,
+  },
 ];
 
 describe('HoldingsPanel', () => {
@@ -49,7 +69,8 @@ describe('HoldingsPanel', () => {
   });
 
   it('uses loss color for negative P&L', () => {
-    render(<HoldingsPanel rows={[{ ...ROWS[0]!, pnlPct: -3.5 }]} />);
+    // $175 cost basis priced at $168.875 is −3.5%.
+    render(<HoldingsPanel rows={[{ ...ROWS[0]!, currentPrice: 168.875 }]} />);
     expect(screen.getByText('−3.50%').className).toMatch(/text-loss/);
   });
 

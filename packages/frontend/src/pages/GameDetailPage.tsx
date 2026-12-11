@@ -178,21 +178,14 @@ function ArenaBody({
     return { symbol, ...(note ? { note } : {}) };
   });
 
-  // Holdings rows: ship the server-side last-known price + P&L as a baseline.
-  // <HoldingsPanel> rows subscribe to their own symbol's live tick to override
-  // marketValue/pnlPct on the fly without re-rendering siblings.
+  // <HoldingsPanel> rows subscribe to their own symbol's live tick, so a tick
+  // re-values one row without re-rendering its siblings or this page.
   const holdingRows =
     portfolioData?.holdings.map((h) => ({
-      symbol: h.symbol,
+      ...h,
       // Server doesn't return company names with holdings yet; HoldingsPanel
       // suppresses the name line while it equals the symbol.
       name: h.symbol,
-      quantity: h.quantity,
-      reservedQuantity: h.reservedQuantity,
-      avgCost: h.avgCostBasis,
-      marketValue: h.currentPrice * h.quantity,
-      pnlPct:
-        h.avgCostBasis > 0 ? ((h.currentPrice - h.avgCostBasis) / h.avgCostBasis) * 100 : 0,
     })) ?? [];
 
   // Selected-symbol quote: subscribe only to the selected symbol's live tick

@@ -1,20 +1,16 @@
 import { memo } from 'react';
+import type { EnrichedHolding } from '@markettrader/shared';
 import { Panel, PanelHeader, PanelBody } from '@/components/panel';
-import { useLiveStore } from '@/stores/liveStore';
+import { useLivePrice } from '@/hooks/usePositionView';
+import { valueHolding } from '@/lib/positionView';
 import { cn } from '@/lib/utils';
 
-export interface HoldingRow {
-  symbol: string;
+/**
+ * A portfolio holding as the server priced it, plus a display name. Each row
+ * re-values itself at its symbol's live tick through {@link valueHolding}.
+ */
+export interface HoldingRow extends EnrichedHolding {
   name: string;
-  /** Shares owned, including those open sell orders hold. */
-  quantity: number;
-  /** How many of `quantity` open sell orders hold. */
-  reservedQuantity: number;
-  avgCost: number;
-  /** Last-known market value (qty × price). Live ticks override this per-row. */
-  marketValue: number;
-  /** Last-known P&L percent. Live ticks override this per-row. */
-  pnlPct: number;
 }
 
 export interface HoldingsPanelProps {
@@ -41,8 +37,8 @@ const WHOLE_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
  * update for one holding doesn't re-render the others.
  */
 export function HoldingsPanel({ rows, onSelect, className }: HoldingsPanelProps) {
-  // Ranking and the weight-bar denominators come from the baseline `marketValue`
-  // props, never the live store: reading prices here would re-render every row
+  // Ranking and the weight-bar denominators come from the server's `marketValue`,
+  // never the live store: reading prices here would re-render every row
   // on every tick and defeat the per-row subscription below.
   const ranked = [...rows].sort((a, b) => b.marketValue - a.marketValue);
   const totalValue = ranked.reduce((sum, r) => sum + r.marketValue, 0);
@@ -81,22 +77,14 @@ const HoldingRowItem = memo(function HoldingRowItem({
   onSelect,
 }: {
   row: HoldingRow;
-  /** Largest position's baseline value — the weight bar's full-width mark. */
+  /** Largest position's server value — the weight bar's full-width mark. */
   maxValue: number;
-  /** Baseline sum of all positions, for the announced allocation share. */
+  /** Server sum of all positions, for the announced allocation share. */
   totalValue: number;
   onSelect?: (symbol: string) => void;
 }) {
-  // Subscribe to the live price *for this symbol only*. Returns a primitive
-  // so Object.is equality means the row re-renders only when its own price
-  // changes — ticks on other symbols don't re-render this row.
-  const livePrice = useLiveStore((s) => s.pricesBySymbol[row.symbol]?.price);
-  const marketValue = livePrice !== undefined ? livePrice * row.quantity : row.marketValue;
-  const pnlPct =
-    livePrice !== undefined && row.avgCost > 0
-      ? ((livePrice - row.avgCost) / row.avgCost) * 100
-      : row.pnlPct;
-  const pnlAbs = marketValue - row.avgCost * row.quantity;
+  const { position } = valueHolding(row, { live: useLivePrice(row.symbol) });
+  const { marketValue, unrealizedPnL: pnlAbs, unrealizedPnLPercent: pnlPct } = position;
   const tone = pnlPct >= 0 ? 'text-gain' : 'text-loss';
 
   const barPct = maxValue > 0 ? clampPct((marketValue / maxValue) * 100) : 0;
@@ -122,10 +110,10 @@ const HoldingRowItem = memo(function HoldingRowItem({
               <span aria-hidden className="text-muted"> · </span>
             </>
           ) : null}
-          <span className="text-text">{row.quantity}</span>
-          <span className="text-muted"> @ {PRICE_FMT.format(row.avgCost)}</span>
-          {row.reservedQuantity > 0 ? (
-            <span className="text-muted"> · {row.reservedQuantity} in orders</span>
+          <span className="text-text">{position.owned}</span>
+          <span className="text-muted"> @ {PRICE_FMT.format(position.avgCost)}</span>
+          {position.reserved > 0 ? (
+            <span className="text-muted"> · {position.reserved} in orders</span>
           ) : null}
         </span>
         <span className="shrink-0">
@@ -143,7 +131,7 @@ const HoldingRowItem = memo(function HoldingRowItem({
           type="button"
           onClick={() => onSelect(row.symbol)}
           aria-label={`${row.symbol}, ${sharePct.toFixed(0)}% of holdings, ${fmtPct(pnlPct)}${
-            row.reservedQuantity > 0 ? `, ${row.reservedQuantity} shares in open orders` : ''
+            position.reserved > 0 ? `, ${position.reserved} shares in open orders` : ''
           }`}
           className="block w-full rounded-chip px-1 py-1.5 text-left hover:bg-hairline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
         >

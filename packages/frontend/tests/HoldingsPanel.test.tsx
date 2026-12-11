@@ -94,6 +94,22 @@ describe('HoldingsPanel', () => {
       expect(aaplRow()).toHaveTextContent('+$3,000');
       expect(aaplRow()).toHaveTextContent('+14.29%');
     });
+
+    // While the socket is down the store keeps its last tick; a portfolio
+    // refetched since carries a newer server price.
+    it.each([
+      { tickAt: 1_000, portfolioAt: 61_000, value: '$22,730.40', pnl: '+8.24%' },
+      { tickAt: 61_000, portfolioAt: 1_000, value: '$24,000.00', pnl: '+14.29%' },
+    ])('tick at $tickAt, portfolio at $portfolioAt → $value', ({ tickAt, portfolioAt, value, pnl }) => {
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z', observedAt: tickAt },
+        },
+      });
+      render(<HoldingsPanel rows={ROWS} portfolioObservedAt={portfolioAt} onSelect={vi.fn()} />);
+      expect(aaplRow()).toHaveTextContent(value);
+      expect(aaplRow()).toHaveTextContent(pnl);
+    });
   });
 
   describe('price status', () => {

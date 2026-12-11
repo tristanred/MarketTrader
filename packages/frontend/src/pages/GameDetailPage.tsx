@@ -107,6 +107,7 @@ export function GameDetailPage() {
       gameId={gameId}
       gameData={game.data}
       portfolioData={portfolio.data}
+      portfolioObservedAt={portfolio.dataUpdatedAt}
       watchlistSymbols={watchlistSymbols}
       watchlistNotes={watchlistNotes}
       watchlists={watchlists.data ?? []}
@@ -121,6 +122,8 @@ interface ArenaBodyProps {
   gameId: string;
   gameData: NonNullable<ReturnType<typeof useGame>['data']>;
   portfolioData: ReturnType<typeof usePortfolio>['data'];
+  /** The portfolio query's `dataUpdatedAt`, which the holdings' server prices are observed at. */
+  portfolioObservedAt: number;
   watchlistSymbols: string[];
   /** Notes keyed by symbol for the active list; empty when none are written. */
   watchlistNotes: Record<string, string>;
@@ -135,6 +138,7 @@ function ArenaBody({
   gameId,
   gameData,
   portfolioData,
+  portfolioObservedAt,
   watchlistSymbols,
   watchlistNotes,
   watchlists,
@@ -194,17 +198,18 @@ function ArenaBody({
   // the parent. The price follows the position view's precedence; the day's
   // change and O/H/L/V come from the quote object that won it, so a tick kept
   // through a reconnect does not pair its old change with a fresher quote's
-  // price. They are absent while only the holding prices it.
+  // price. They are absent while the holding's server price wins, which carries none.
   const liveTick = useLiveStore((s) =>
     selectedSymbol ? s.pricesBySymbol[selectedSymbol] : undefined,
   );
   const freshQuote = useStockQuote(selectedSymbol ?? '');
   const { price, position } = usePositionView(selectedSymbol, {
     portfolio: portfolioData,
+    portfolioObservedAt,
     quote: freshQuote.data,
     quoteObservedAt: freshQuote.dataUpdatedAt,
   });
-  const quoted = price?.source === 'quote' ? freshQuote.data : (liveTick ?? freshQuote.data);
+  const quoted = price?.source === 'quote' ? freshQuote.data : price?.source === 'live' ? liveTick : undefined;
   const quoteData:
     | { last: number; changeAbs?: number; changePct?: number; delayed: boolean }
     | { noQuote: true }
@@ -292,11 +297,15 @@ function ArenaBody({
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
-        <LivePortfolioPanel portfolio={portfolioData} startingBalance={gameData.startingBalance} />
+        <LivePortfolioPanel
+          portfolio={portfolioData}
+          portfolioObservedAt={portfolioObservedAt}
+          startingBalance={gameData.startingBalance}
+        />
         {/* Totals first, then the positions they're made of. The pair stays in
             this order when the grid collapses to one column, so holdings is
             always directly beneath the portfolio. */}
-        <HoldingsPanel rows={holdingRows} onSelect={setSelectedSymbol} />
+        <HoldingsPanel rows={holdingRows} portfolioObservedAt={portfolioObservedAt} onSelect={setSelectedSymbol} />
         {/* On narrow viewports the grid collapses to one column, so surface
             the search bar at the foot of this rail (above the quote). At
             lg+ the right rail owns it. */}
@@ -359,12 +368,14 @@ function ArenaBody({
  */
 function LivePortfolioPanel({
   portfolio,
+  portfolioObservedAt,
   startingBalance,
 }: {
   portfolio: PlayerPortfolio | undefined;
+  portfolioObservedAt: number;
   startingBalance: number;
 }) {
-  const value = useLiveTotalValue(portfolio) ?? startingBalance;
+  const value = useLiveTotalValue(portfolio, portfolioObservedAt) ?? startingBalance;
   const atCost = useHoldingsAtCost(portfolio);
   const pnlPct = startingBalance > 0 ? ((value - startingBalance) / startingBalance) * 100 : 0;
   return (

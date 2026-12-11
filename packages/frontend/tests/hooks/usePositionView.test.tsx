@@ -66,6 +66,24 @@ describe('usePositionView', () => {
       act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 116)]));
       expect(result.current.price).toEqual({ value: 116, source: 'live', delayed: false });
     });
+
+    it("shows the holding's server price from a portfolio refetched after the last tick", () => {
+      vi.setSystemTime(1_000_000);
+      act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 110)]));
+      const { result, rerender } = renderHook(
+        (portfolioObservedAt: number) => usePositionView('AAPL', { portfolio: PORTFOLIO, portfolioObservedAt }),
+        { initialProps: 940_000 },
+      );
+      expect(result.current.price).toEqual({ value: 110, source: 'live', delayed: false });
+
+      rerender(1_060_000);
+      expect(result.current.price).toEqual({ value: 104, source: 'portfolio', delayed: false });
+      expect(result.current.position?.value).toBe(1_040);
+
+      vi.setSystemTime(1_065_000);
+      act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 116)]));
+      expect(result.current.price).toEqual({ value: 116, source: 'live', delayed: false });
+    });
   });
 
   it("labels a stale tick's price as delayed", () => {

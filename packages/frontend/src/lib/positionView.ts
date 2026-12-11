@@ -24,6 +24,11 @@ export interface PriceInputs {
   quote?: QuotedPrice | undefined;
   /** REST details (`useStockDetails`). */
   details?: QuotedPrice | undefined;
+  /**
+   * The portfolio query's `dataUpdatedAt`: when the holding's server price was
+   * received. Absent counts as oldest, so that price then only fills in for the others.
+   */
+  portfolioObservedAt?: number | undefined;
 }
 
 /** A quoted market price. Never a cost basis standing in for one. */
@@ -71,13 +76,26 @@ export interface PositionView {
 }
 
 /**
- * The one precedence rule: of the live tick, REST quote and REST details, the
- * most recently observed wins, ties in that order. Only when none holds a price
- * does the holding's server price count, and only if the server quoted it
- * (`priceStatus` other than `unavailable`).
+ * The one precedence rule: of the live tick, REST quote, REST details and the
+ * holding's server price, the most recently observed wins, ties in that order.
+ * The server price takes part only if the server quoted it (`priceStatus` other than `unavailable`).
  */
 export function resolveMarketPrice(prices: PriceInputs, holding?: EnrichedHolding): MarketPrice | null {
-  return resolveQuotedPrice(prices) ?? (holding ? portfolioPrice(holding) : null);
+  const portfolio = holding ? portfolioPrice(holding) : null;
+  let best: { price: MarketPrice; observedAt: number } | null = null;
+  // Tie-break order; a later candidate must be strictly newer to win.
+  for (const [input, source] of [
+    [prices.live, 'live'],
+    [prices.quote, 'quote'],
+    [prices.details, 'details'],
+    [portfolio && { ...portfolio, observedAt: prices.portfolioObservedAt }, 'portfolio'],
+  ] as const) {
+    if (input?.price === undefined) continue;
+    const observedAt = input.observedAt ?? -Infinity;
+    if (best && observedAt <= best.observedAt) continue;
+    best = { price: { value: input.price, source, delayed: input.stale === true }, observedAt };
+  }
+  return best?.price ?? null;
 }
 
 /**
@@ -86,7 +104,7 @@ export function resolveMarketPrice(prices: PriceInputs, holding?: EnrichedHoldin
  * portfolio price the result equals the row the server sent.
  */
 export function derivePositionView(holding: EnrichedHolding | undefined, prices: PriceInputs): PositionView {
-  return holding ? valueHolding(holding, prices) : { price: resolveQuotedPrice(prices), position: null };
+  return holding ? valueHolding(holding, prices) : { price: resolveMarketPrice(prices), position: null };
 }
 
 /** {@link derivePositionView} for a holding the caller already has, so the position is never null. */
@@ -116,25 +134,9 @@ export function valueHolding(
   };
 }
 
-function resolveQuotedPrice({ live, quote, details }: PriceInputs): MarketPrice | null {
-  let best: { price: MarketPrice; observedAt: number } | null = null;
-  // Tie-break order; a later candidate must be strictly newer to win.
-  for (const [input, source] of [
-    [live, 'live'],
-    [quote, 'quote'],
-    [details, 'details'],
-  ] as const) {
-    if (input?.price === undefined) continue;
-    const observedAt = input.observedAt ?? -Infinity;
-    if (best && observedAt <= best.observedAt) continue;
-    best = { price: { value: input.price, source, delayed: input.stale === true }, observedAt };
-  }
-  return best?.price ?? null;
-}
-
-function portfolioPrice(holding: EnrichedHolding): MarketPrice | null {
+function portfolioPrice(holding: EnrichedHolding): QuotedPrice | null {
   if (holding.priceStatus === 'unavailable') return null;
-  return { value: holding.currentPrice, source: 'portfolio', delayed: holding.priceStatus === 'delayed' };
+  return { price: holding.currentPrice, stale: holding.priceStatus === 'delayed' };
 }
 
 /** The portfolio's holding in `symbol`, if any. */
@@ -156,19 +158,26 @@ type LivePrices = Readonly<Record<string, QuotedPrice | undefined>>;
 /**
  * The server's `totalValue` re-valued at live ticks. That total already holds
  * cash and the cash open buys reserved (Business Rule 6), so only each held
- * symbol's market value is swapped for its value at the live price.
+ * symbol's market value is swapped for its value at whichever of the tick and
+ * the server price was observed later (`portfolioObservedAt`: the portfolio query's `dataUpdatedAt`).
  */
-export function liveTotalValue(portfolio: PlayerPortfolio, livePrices: LivePrices): number {
+export function liveTotalValue(
+  portfolio: PlayerPortfolio,
+  livePrices: LivePrices,
+  portfolioObservedAt?: number,
+): number {
   return portfolio.holdings.reduce((total, h) => {
     const live = livePrices[h.symbol];
-    return live?.price === undefined ? total : total - h.marketValue + valueHolding(h, { live }).position.value;
+    if (live?.price === undefined) return total;
+    return total - h.marketValue + valueHolding(h, { live, portfolioObservedAt }).position.value;
   }, portfolio.totalValue);
 }
 
 /**
  * How many holdings have no market price and are carried at cost: the server
  * had no quote and no live tick has priced them since. Without `livePrices`,
- * counts what the server's own totals carry at cost.
+ * counts what the server's own totals carry at cost. Takes no observation time:
+ * recency picks among prices, and a holding at cost has none to pick.
  */
 export function holdingsAtCost(portfolio: PlayerPortfolio | undefined, livePrices: LivePrices = {}): number {
   if (!portfolio) return 0;

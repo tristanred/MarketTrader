@@ -385,6 +385,22 @@ describe('the WebSocket session', () => {
       expect(applied.get(user.userId)).toBeUndefined();
     });
 
+    it('applies nothing queued behind a frame that closed the socket', async () => {
+      const user = await makeUser('session-window-after-close');
+      authorizeHold = new Hold();
+      const client = connect(user.token);
+      await waitForOpen(client);
+      await authorizeHold.reached;
+
+      const closed = waitForClose(client);
+      await sendAndDeliver(client, ['not json', note('behind the close')]);
+      authorizeHold.open();
+
+      expect((await closed).code).toBe(WS_INVALID_FRAME_CLOSE_CODE);
+      await serverSocketsDrained();
+      expect(applied.get(user.userId)).toBeUndefined();
+    });
+
     it('never registers a socket whose peer left during admission', async () => {
       const user = await makeUser('session-window-left');
       authorizeHold = new Hold();

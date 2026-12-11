@@ -227,7 +227,9 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
         frames = frames
           .then(() => admission.catch(() => null))
           .then(async (session) => {
-            if (!session) return;
+            // A frame queued behind a close — an invalid frame's, the sweep's,
+            // or the peer's — must not spend the route's budget on a dead socket.
+            if (!session || socket.readyState !== 1 /* OPEN */) return;
             const frame = decodeFrame(inbound.schema, raw);
             if (frame === undefined) {
               // No legitimate client sends one, and answering nothing lets a

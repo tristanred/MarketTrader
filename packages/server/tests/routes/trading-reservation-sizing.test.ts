@@ -11,6 +11,7 @@ import { RuntimeConfig } from '../../src/config/runtime-config.js';
 // so a reservation rule changed here without the ticket fails one side or the other.
 interface ReservationCase {
   name: string;
+  cash?: number;
   marketClosed?: boolean;
   shares?: { held: number; inOrders: number };
   order: {
@@ -56,7 +57,7 @@ async function appFor(marketClosed: boolean): Promise<FastifyInstance> {
   return app;
 }
 
-async function playerIn(app: FastifyInstance, username: string) {
+async function playerIn(app: FastifyInstance, username: string, cash: number) {
   const reg = await app.inject({
     method: 'POST',
     url: '/auth/register',
@@ -71,7 +72,7 @@ async function playerIn(app: FastifyInstance, username: string) {
       name: 'sizing',
       startDate: '2020-01-01T00:00:00.000Z',
       endDate: '2099-01-01T00:00:00.000Z',
-      startingBalance: table.cash,
+      startingBalance: cash,
       allowLimitOrders: true,
       allowStopOrders: true,
       allowBracketOrders: true,
@@ -101,7 +102,8 @@ describe('what the server reserves, per order type (shared with the trade ticket
   table.cases.forEach((c, i) => {
     it(c.name, async () => {
       const app = await appFor(c.marketClosed === true);
-      const { place, portfolio } = await playerIn(app, `sizing-${i}`);
+      const cash = c.cash ?? table.cash;
+      const { place, portfolio } = await playerIn(app, `sizing-${i}`, cash);
 
       if (c.shares) {
         expect((await place({ direction: 'buy', quantity: c.shares.held })).statusCode).toBe(201);
@@ -127,8 +129,8 @@ describe('what the server reserves, per order type (shared with the trade ticket
       if (c.order.direction === 'buy') {
         const spent = (c.unitPrice ?? Number.NaN) * c.maxQuantity;
         const after = await portfolio();
-        expect(after.cashBalance).toBe(table.cash - spent);
-        expect(after.reservedCash).toBe(atMax.statusCode === 202 ? spent : 0);
+        expect(after.cashBalance).toBeCloseTo(cash - spent, 9);
+        expect(after.reservedCash).toBeCloseTo(atMax.statusCode === 202 ? spent : 0, 9);
       }
     });
   });

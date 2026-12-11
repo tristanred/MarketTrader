@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import type { OrderType, TradeDirection } from '@markettrader/shared';
 import {
   allowedOrderTypes,
   describeOutcome,
@@ -9,6 +10,7 @@ import {
   type OrderTicketDraft,
   type OrderTicketPosition,
 } from '../../src/lib/orderTicket';
+import reservationTable from '../../../shared/fixtures/order-reservation-cases.json?raw';
 
 const draft = (over: Partial<OrderTicketDraft> = {}): OrderTicketDraft => ({
   direction: 'buy',
@@ -83,7 +85,88 @@ describe('price fields', () => {
   });
 });
 
+// The same table drives the server's route test (trading-reservation-sizing), so
+// a reservation rule changed on one side without the other fails one of them.
+interface ReservationCase {
+  name: string;
+  cash?: number;
+  shares?: { held: number; inOrders: number };
+  order: {
+    direction: TradeDirection;
+    orderType: OrderType;
+    limitPrice?: number;
+    stopPrice?: number;
+    takeProfitPrice?: number;
+    stopLossPrice?: number;
+  };
+  unitPrice?: number;
+  maxQuantity: number;
+}
+const reservations = JSON.parse(reservationTable) as {
+  quote: number;
+  cash: number;
+  cases: ReservationCase[];
+};
+
+describe('sizing at what the server reserves (shared with the server)', () => {
+  it.each(reservations.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    const text = (n: number | undefined) => (n === undefined ? '' : String(n));
+    const ticket = evaluateOrderTicket(
+      draft({
+        direction: c.order.direction,
+        orderType: c.order.orderType,
+        limitPrice: text(c.order.limitPrice),
+        stopPrice: text(c.order.stopPrice),
+        takeProfitPrice: text(c.order.takeProfitPrice),
+        stopLossPrice: text(c.order.stopLossPrice),
+      }),
+      {
+        cashBalance: c.cash ?? reservations.cash,
+        availableShares: c.shares ? c.shares.held - c.shares.inOrders : 0,
+        quotePrice: reservations.quote,
+      },
+      0,
+    );
+    expect(ticket.ready).toBe(true);
+    expect(ticket.maxQuantity).toBe(c.maxQuantity);
+    if (c.order.direction === 'buy') expect(ticket.unitPrice).toBe(c.unitPrice);
+  });
+});
+
 describe('sizing', () => {
+  it.each([
+    ['limit', { limitPrice: '' }],
+    ['limit', { limitPrice: '0' }],
+    ['stop', { stopPrice: '' }],
+    ['stop_limit', { stopPrice: '120', limitPrice: '' }],
+  ] as const)('cannot size a %s buy until its price is valid (%j)', (orderType, prices) => {
+    const ticket = evaluate({ orderType, quantity: 40, ...prices });
+    expect(ticket.maxQuantity).toBe(0);
+    expect(ticket.total).toBeUndefined();
+  });
+
+  it('totals a buy at its reservation price, and names where that price comes from', () => {
+    const at = (over: Partial<OrderTicketDraft>) => {
+      const t = evaluate({ quantity: 10, ...over });
+      return [t.unitPrice, t.total, t.priceBasis];
+    };
+    expect(at({})).toEqual([100, 1_000, 'quote']);
+    expect(at({ orderType: 'limit', limitPrice: '80' })).toEqual([80, 800, 'limit']);
+    expect(at({ orderType: 'stop', stopPrice: '125' })).toEqual([125, 1_250, 'stop']);
+    expect(at({ orderType: 'stop_limit', stopPrice: '125', limitPrice: '126' })).toEqual([126, 1_260, 'limit']);
+    expect(at({ orderType: 'bracket', takeProfitPrice: '110', stopLossPrice: '90' })).toEqual([100, 1_000, 'quote']);
+    expect(at({ orderType: 'bracket', limitPrice: '95', takeProfitPrice: '110', stopLossPrice: '90' })).toEqual([
+      95,
+      950,
+      'limit',
+    ]);
+  });
+
+  it('estimates a sell at the quote, whatever its order type', () => {
+    const t = evaluate({ direction: 'sell', orderType: 'limit', limitPrice: '125', quantity: 10 });
+    expect([t.unitPrice, t.total, t.priceBasis]).toEqual([100, 1_000, 'quote']);
+  });
+
   it('caps a sell at the shares no order holds', () => {
     expect(evaluate({ direction: 'sell' }, { availableShares: 20 }).maxQuantity).toBe(20);
   });

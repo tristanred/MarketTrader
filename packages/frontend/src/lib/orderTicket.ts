@@ -4,9 +4,14 @@
  * request it sends, and the copy for each outcome. No React: the dialog
  * ({@link TradeOrderDialog}) holds the draft and renders what this returns.
  *
- * The price-field rules mirror the Zod refinements on `POST /games/:id/trades`
- * (`packages/server/src/routes/trading.ts`) and `validateWorkingOrderShape`
- * (`services/working-order.ts`). Nothing but the tests keeps them in step.
+ * Two server rules are mirrored here, and nothing but the tests keeps them in step:
+ * - the price-field rules: the Zod refinements on `POST /games/:id/trades`
+ *   (`packages/server/src/routes/trading.ts`) and `validateWorkingOrderShape`
+ *   (`services/working-order.ts`);
+ * - the price a buy reserves cash at ({@link buyReservationPrice}):
+ *   `computeBuyReservation` and the bracket branch of `placeWorkingOrder`
+ *   (`services/working-order.ts`), and `reservePendingTrade` (`services/pending-trade.ts`).
+ *   `packages/shared/fixtures/order-reservation-cases.json` is the table both sides test against.
  */
 import type {
   OrderType,
@@ -56,14 +61,22 @@ export interface PriceFieldState {
   invalid: boolean;
 }
 
+/** The price an estimate is made at: the quote, or a price the player set on the order. */
+export type PriceBasis = 'quote' | 'limit' | 'stop';
+
 /** Everything the dialog renders from a draft. */
 export interface OrderTicket {
   /** The most shares this order may ask for; 0 when none can be afforded or held. */
   maxQuantity: number;
   /** The quantity the order goes out with: the draft's, clamped to `[1, max(1, maxQuantity)]`. */
   quantity: number;
-  /** Price per share the estimate uses; `undefined` until it is known. */
+  /**
+   * Price per share the estimate uses: for a buy, the price the server reserves
+   * cash at ({@link buyReservationPrice}); for a sell, the quote. `undefined` until known.
+   */
   unitPrice: number | undefined;
+  /** Where `unitPrice` comes from. */
+  priceBasis: PriceBasis;
   /** `unitPrice × quantity + commission`; `undefined` while `unitPrice` is. */
   total: number | undefined;
   fields: {
@@ -144,7 +157,10 @@ export function evaluateOrderTicket(
     }
   })();
 
-  const unitPrice = position.quotePrice;
+  const { unitPrice, basis: priceBasis } =
+    direction === 'buy'
+      ? buyReservationPrice(orderType, fields.limitPrice.price, fields.stopPrice.price, position.quotePrice)
+      : { unitPrice: position.quotePrice, basis: 'quote' as const };
   const maxQuantity =
     direction === 'buy'
       ? maxAffordable(position.cashBalance - commission, unitPrice)
@@ -156,6 +172,7 @@ export function evaluateOrderTicket(
     maxQuantity,
     quantity,
     unitPrice,
+    priceBasis,
     total,
     fields,
     bracketError,
@@ -163,9 +180,41 @@ export function evaluateOrderTicket(
   };
 }
 
+/**
+ * The price per share a buy holds cash at when placed, as the server computes
+ * it: the limit for limit and stop-limit orders, the stop for stops, the entry
+ * limit for a bracket that has one, and otherwise the quote (a market order,
+ * filled now or queued while the market is closed, or a bracket's market
+ * entry). `undefined` when the order's own price is not yet valid.
+ */
+export function buyReservationPrice(
+  orderType: OrderType,
+  limitPrice: number | null,
+  stopPrice: number | null,
+  quotePrice: number | undefined,
+): { unitPrice: number | undefined; basis: PriceBasis } {
+  switch (orderType) {
+    case 'limit':
+    case 'stop_limit':
+      return { unitPrice: limitPrice ?? undefined, basis: 'limit' };
+    case 'stop':
+      return { unitPrice: stopPrice ?? undefined, basis: 'stop' };
+    case 'bracket':
+      return limitPrice !== null
+        ? { unitPrice: limitPrice, basis: 'limit' }
+        : { unitPrice: quotePrice, basis: 'quote' };
+    case 'market':
+      return { unitPrice: quotePrice, basis: 'quote' };
+  }
+}
+
+// The largest q with `unitPrice × q ≤ spendable`, in the server's arithmetic:
+// it refuses when `unitPrice × q > cash`, and floor(spendable / unitPrice) can
+// land one above that when the division rounds up to a whole number.
 function maxAffordable(spendable: number, unitPrice: number | undefined): number {
   if (unitPrice === undefined || unitPrice <= 0 || spendable <= 0) return 0;
-  return Math.floor(spendable / unitPrice);
+  const q = Math.floor(spendable / unitPrice);
+  return unitPrice * q > spendable ? q - 1 : q;
 }
 
 /** A press on one of the ticket's sizing buttons. */

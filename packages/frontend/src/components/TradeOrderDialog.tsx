@@ -17,6 +17,7 @@ import {
   prefillPrices,
   toPlaceTradeRequest,
   type OrderTicketDraft,
+  type PriceBasis,
   type QuantityAction,
 } from '@/lib/orderTicket';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
@@ -47,6 +48,12 @@ interface TradeOrderDialogProps {
 }
 
 const COMMISSION_USD = 0;
+
+const ESTIMATE_BASIS_NOTE: Record<PriceBasis, string> = {
+  quote: 'Estimate at current quote price',
+  limit: 'Cash held at your limit price',
+  stop: 'Cash held at your stop price',
+};
 
 /**
  * Rich trade-entry dialog launched from {@link QuoteInfoDialog}'s "Trade" button.
@@ -584,7 +591,7 @@ export function TradeOrderDialog({
                 <div className="rounded-md border border-hairline-strong bg-panel font-mono">
                   <SummaryRow
                     label="Price per share"
-                    value={displayPrice !== undefined ? formatUSD(displayPrice) : '—'}
+                    value={ticket.unitPrice !== undefined ? formatUSD(ticket.unitPrice) : '—'}
                   />
                   <SummaryRow label="Quantity" value={String(effectiveQuantity)} />
                   <SummaryRow label="Commission" value={formatUSD(COMMISSION_USD)} />
@@ -601,7 +608,7 @@ export function TradeOrderDialog({
                   />
                 </div>
                 <p className="text-right text-[10px] uppercase tracking-[0.14em] text-muted">
-                  * Estimate at current quote price
+                  * {ESTIMATE_BASIS_NOTE[ticket.priceBasis]}
                 </p>
               </section>
             </>

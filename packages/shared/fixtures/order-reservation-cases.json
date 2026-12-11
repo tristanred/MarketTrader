@@ -1,5 +1,5 @@
 {
-  "$comment": "What the server holds back when an order is placed, and so the largest quantity the trade ticket may offer. Read by packages/server/tests/routes/trading-reservation-sizing.test.ts (places each case against the real route) and packages/frontend/tests/lib/orderTicket.test.ts (evaluates each case with lib/orderTicket.ts). Nothing else keeps the two sides in step: change a rule on one side and that side's test fails here. Every case uses a $100 quote and $10,000 of cash.",
+  "$comment": "What the server holds back when an order is placed, and so the largest quantity the trade ticket may offer. Read by packages/server/tests/routes/trading-reservation-sizing.test.ts (places each case against the real route) and packages/frontend/tests/lib/orderTicket.test.ts (evaluates each case with lib/orderTicket.ts). Nothing else keeps the two sides in step: change a rule on one side and that side's test fails here. Every case uses the quote and cash below unless it names its own cash.",
   "quote": 100,
   "cash": 10000,
   "cases": [
@@ -33,6 +33,13 @@
       "order": { "direction": "buy", "orderType": "limit", "limitPrice": 30 },
       "unitPrice": 30,
       "maxQuantity": 333
+    },
+    {
+      "name": "a limit buy stops one share short where cash / price rounds up past what the cash covers",
+      "cash": 0.63,
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 0.07 },
+      "unitPrice": 0.07,
+      "maxQuantity": 8
     },
     {
       "name": "a stop buy is reserved at its stop",

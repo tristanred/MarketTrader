@@ -398,6 +398,59 @@ describe('TradeOrderDialog', () => {
     );
   });
 
+  describe('sizing a buy at the price the server reserves', () => {
+    function cash(cashBalance: number) {
+      vi.mocked(usePortfolio).mockReturnValue({
+        data: { cashBalance, holdings: [], totalValue: cashBalance, reservedCash: 0 } satisfies PlayerPortfolio,
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof usePortfolio>);
+    }
+
+    it('offers no more than the limit price affords when the limit is above the quote', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '125' } });
+
+      expect(screen.getByRole('button', { name: /^max 80$/i })).toBeEnabled();
+    });
+
+    it('offers what the limit price affords when the limit is below the quote', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+
+      expect(screen.getByRole('button', { name: /^max 125$/i })).toBeEnabled();
+    });
+
+    it('totals a limit buy at its limit price', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Price per share').parentElement).toHaveTextContent('$80.00');
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$800.00');
+      expect(screen.getByText(/cash held at your limit price/i)).toBeInTheDocument();
+    });
+
+    it('totals a market buy at the quote', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$1,000.00');
+      expect(screen.getByText(/estimate at current quote price/i)).toBeInTheDocument();
+    });
+  });
+
   describe('quick-fill quantity buttons', () => {
     it('jumps to the increment on the first press instead of adding to the default', async () => {
       const user = userEvent.setup();

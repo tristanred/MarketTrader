@@ -17,6 +17,7 @@ import { EventBus } from '../../src/events/bus.js';
 import { SystemSettingsService } from '../../src/services/system-settings.js';
 import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
 import type { Db } from '../../src/db/index.js';
+import { wsLimitsFor } from '../helpers/ws-limits.js';
 
 /**
  * The upgrade handler registers the socket, then awaits the achievement-replay
@@ -176,9 +177,10 @@ describe('the connect-time replay window', () => {
     );
     // A sweep would issue its own SELECTs and throw the gate's count off; an
     // hour-long interval keeps it out of the way.
-    await wsApp.register(liveRoute(gate.wrap(db), registry, engine, 3_600_000));
     globalRegistry = new GlobalClientRegistry();
-    await wsApp.register(globalLiveRoute(gate.wrap(db), globalRegistry, 3_600_000));
+    const wsLimits = wsLimitsFor(db, [registry, globalRegistry]);
+    await wsApp.register(liveRoute(gate.wrap(db), registry, engine, wsLimits, 3_600_000));
+    await wsApp.register(globalLiveRoute(gate.wrap(db), globalRegistry, wsLimits, 3_600_000));
     await wsApp.listen({ port: 0, host: '127.0.0.1' });
     port = (wsApp.server.address() as AddressInfo).port;
   });

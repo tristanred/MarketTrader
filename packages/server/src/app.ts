@@ -250,9 +250,9 @@ export async function buildApp(
   await app.register(adminAchievementsRoutes(db, achievementEngine, systemSettings));
   const wsLimits = { limits, config: runtimeConfig, countUserSockets };
   await app.register(
-    liveRoute(db, registry, achievementEngine, env.WS_REVALIDATE_INTERVAL_MS, wsLimits),
+    liveRoute(db, registry, achievementEngine, wsLimits, env.WS_REVALIDATE_INTERVAL_MS),
   );
-  await app.register(globalLiveRoute(db, globalRegistry, env.WS_REVALIDATE_INTERVAL_MS, wsLimits));
+  await app.register(globalLiveRoute(db, globalRegistry, wsLimits, env.WS_REVALIDATE_INTERVAL_MS));
 
   if (!disablePoller) {
     // Keeps idle sockets from being reaped by an intermediary, and reaps peers

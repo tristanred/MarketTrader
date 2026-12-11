@@ -90,15 +90,15 @@ async function revalidateSockets(
  * same shape as the per-game socket — see {@link extractSubprotocolToken}.
  * Admitted sockets are re-checked on the interval below.
  *
+ * @param wsLimits - Per-user socket limits (`wsConnections`).
  * @param revalidateIntervalMs - Overrides `WS_REVALIDATE_INTERVAL_MS`; tests
  *   pass a small value to observe a sweep without waiting.
- * @param wsLimits - Per-user socket limits; omitted only by tests that mount the bare route.
  */
 export function globalLiveRoute(
   db: Db,
   registry: GlobalClientRegistry,
+  wsLimits: WsLimitDeps,
   revalidateIntervalMs: number = env.WS_REVALIDATE_INTERVAL_MS,
-  wsLimits?: WsLimitDeps,
 ) {
   return async function (app: FastifyInstance): Promise<void> {
     // WeakMap rather than a plain Map: a socket that vanishes without firing
@@ -125,9 +125,7 @@ export function globalLiveRoute(
       {
         websocket: true,
         config: {
-          rateLimit: wsLimits
-            ? withPrivilegedIp(wsLimits.config, { max: 20, timeWindow: '1 minute' })
-            : { max: 20, timeWindow: '1 minute' },
+          rateLimit: withPrivilegedIp(wsLimits.config, { max: 20, timeWindow: '1 minute' }),
           otel: false,
         },
       },
@@ -161,7 +159,7 @@ export function globalLiveRoute(
           return;
         }
 
-        if (wsLimits && !(await admitConnection(wsLimits, { account, ip: request.ip }))) {
+        if (!(await admitConnection(wsLimits, { account, ip: request.ip }))) {
           socket.close(WS_LIMIT_EXCEEDED_CLOSE_CODE, 'Connection limit reached');
           return;
         }

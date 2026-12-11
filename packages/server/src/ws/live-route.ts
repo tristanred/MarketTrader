@@ -126,17 +126,16 @@ async function revalidateSockets(
  * On connect, replays any unlocked achievements the player has not yet
  * acknowledged.
  *
+ * @param wsLimits - Per-user socket limits (`wsConnections`, `wsSubscribes`).
  * @param revalidateIntervalMs - Overrides `WS_REVALIDATE_INTERVAL_MS`; tests
  *   pass a small value to observe a sweep without waiting.
- * @param wsLimits - Per-user socket limits (`wsConnections`, `wsSubscribes`).
- *   Omitted only by tests that mount the bare route.
  */
 export function liveRoute(
   db: Db,
   registry: GameClientRegistry,
   engine: AchievementEngine,
+  wsLimits: WsLimitDeps,
   revalidateIntervalMs: number = env.WS_REVALIDATE_INTERVAL_MS,
-  wsLimits?: WsLimitDeps,
 ) {
   return async function (app: FastifyInstance): Promise<void> {
     // WeakMap rather than a field on ClientEntry: a socket that vanishes
@@ -170,9 +169,7 @@ export function liveRoute(
       {
         websocket: true,
         config: {
-          rateLimit: wsLimits
-            ? withPrivilegedIp(wsLimits.config, { max: 10, timeWindow: '1 minute' })
-            : { max: 10, timeWindow: '1 minute' },
+          rateLimit: withPrivilegedIp(wsLimits.config, { max: 10, timeWindow: '1 minute' }),
           otel: false,
         },
       },
@@ -221,7 +218,7 @@ export function liveRoute(
             .from(schema.gamePlayers)
             .where(and(eq(schema.gamePlayers.gameId, gameId), eq(schema.gamePlayers.userId, payload.id)))
             .limit(1),
-          wsLimits ? admitConnection(wsLimits, subject) : Promise.resolve(true),
+          admitConnection(wsLimits, subject),
         ]);
 
         if (!membership) {
@@ -270,7 +267,7 @@ export function liveRoute(
 
           // Dropped rather than closed: a close hands the client a fresh socket
           // whose first act is to re-subscribe, which throttles nothing.
-          if (wsLimits && !(await admitSubscribe(wsLimits, subscribeCounter, subject))) {
+          if (!(await admitSubscribe(wsLimits, subscribeCounter, subject))) {
             registry.sendToSocket(socket, {
               event: 'error',
               data: { code: 'LIMIT_EXCEEDED', limit: 'wsSubscribes' },

@@ -18,6 +18,7 @@ import { AchievementEngine } from '../../src/achievements/engine.js';
 import { EventBus } from '../../src/events/bus.js';
 import { SystemSettingsService } from '../../src/services/system-settings.js';
 import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
+import { wsLimitsFor } from '../helpers/ws-limits.js';
 
 /**
  * F8 — a live socket's authorization was decided once at upgrade and never
@@ -94,8 +95,9 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
       new SystemSettingsService(db),
       [],
     );
-    await wsApp.register(liveRoute(db, registry, engine, SWEEP_MS));
-    await wsApp.register(globalLiveRoute(db, globalRegistry, SWEEP_MS));
+    const wsLimits = wsLimitsFor(db, [registry, globalRegistry]);
+    await wsApp.register(liveRoute(db, registry, engine, wsLimits, SWEEP_MS));
+    await wsApp.register(globalLiveRoute(db, globalRegistry, wsLimits, SWEEP_MS));
     await wsApp.listen({ port: 0, host: '127.0.0.1' });
     port = (wsApp.server.address() as AddressInfo).port;
   });
@@ -243,8 +245,9 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
       new SystemSettingsService(db),
       [],
     );
-    await local.register(liveRoute(db, localRegistry, engine, SWEEP_MS));
-    await local.register(globalLiveRoute(db, localGlobalRegistry, SWEEP_MS));
+    const localLimits = wsLimitsFor(db, [localRegistry, localGlobalRegistry]);
+    await local.register(liveRoute(db, localRegistry, engine, localLimits, SWEEP_MS));
+    await local.register(globalLiveRoute(db, localGlobalRegistry, localLimits, SWEEP_MS));
     await local.listen({ port: 0, host: '127.0.0.1' });
     const localPort = (local.server.address() as AddressInfo).port;
 

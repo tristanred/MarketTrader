@@ -87,6 +87,36 @@
       "shares": { "held": 50, "inOrders": 30 },
       "order": { "direction": "sell", "orderType": "market" },
       "maxQuantity": 20
+    },
+    {
+      "name": "a market sell placed while the market is closed is capped by the shares no open order holds",
+      "marketClosed": true,
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "market" },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a stop sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "stop", "stopPrice": 80 },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a stop-limit sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "stop_limit", "stopPrice": 80, "limitPrice": 79 },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a bracket sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": {
+        "direction": "sell",
+        "orderType": "bracket",
+        "takeProfitPrice": 50,
+        "stopLossPrice": 150
+      },
+      "maxQuantity": 20
     }
   ]
 }

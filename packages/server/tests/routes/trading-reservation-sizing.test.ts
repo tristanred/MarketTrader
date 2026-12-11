@@ -43,18 +43,18 @@ afterAll(async () => {
   await Promise.all(apps.map((a) => a.close()));
 });
 
-async function appFor(marketClosed: boolean): Promise<FastifyInstance> {
+// Pending mode throughout, so a case can buy its shares while the market is
+// open and then close it before placing the order under test.
+async function appFor(): Promise<{ app: FastifyInstance; marketStatus: MockMarketStatusProvider }> {
   const provider = new MockStockProvider();
   provider.setQuote('AAPL', { price: table.quote });
   const marketStatus = new MockMarketStatusProvider();
-  marketStatus.setResult({ state: marketClosed ? 'CLOSED' : 'REGULAR' });
+  marketStatus.setResult({ state: 'REGULAR' });
   const app = await createTestApp(provider, marketStatus, {
-    runtimeConfig: RuntimeConfig.fromEnvironment({
-      MARKET_HOURS_MODE: marketClosed ? 'pending' : 'instant',
-    }),
+    runtimeConfig: RuntimeConfig.fromEnvironment({ MARKET_HOURS_MODE: 'pending' }),
   });
   apps.push(app);
-  return app;
+  return { app, marketStatus };
 }
 
 async function playerIn(app: FastifyInstance, username: string, cash: number) {
@@ -101,7 +101,7 @@ async function playerIn(app: FastifyInstance, username: string, cash: number) {
 describe('what the server reserves, per order type (shared with the trade ticket)', () => {
   table.cases.forEach((c, i) => {
     it(c.name, async () => {
-      const app = await appFor(c.marketClosed === true);
+      const { app, marketStatus } = await appFor();
       const cash = c.cash ?? table.cash;
       const { place, portfolio } = await playerIn(app, `sizing-${i}`, cash);
 
@@ -116,6 +116,7 @@ describe('what the server reserves, per order type (shared with the trade ticket
         });
         expect(holding.statusCode).toBe(202);
       }
+      if (c.marketClosed === true) marketStatus.setResult({ state: 'CLOSED' });
 
       const over = await place({ ...c.order, quantity: c.maxQuantity + 1 });
       expect(over.statusCode).toBe(422);
@@ -124,7 +125,11 @@ describe('what the server reserves, per order type (shared with the trade ticket
       );
 
       const atMax = await place({ ...c.order, quantity: c.maxQuantity });
-      expect([201, 202]).toContain(atMax.statusCode);
+      // Filled now only for a market order while the market is open; anything
+      // else rests or queues, which is what the reservedCash check below relies on.
+      const fillsNow = c.order.orderType === 'market' && c.marketClosed !== true;
+      expect(atMax.statusCode).toBe(fillsNow ? 201 : 202);
+      if (c.marketClosed === true) expect(atMax.json()).toHaveProperty('pending');
 
       if (c.order.direction === 'buy') {
         const spent = (c.unitPrice ?? Number.NaN) * c.maxQuantity;
@@ -138,7 +143,7 @@ describe('what the server reserves, per order type (shared with the trade ticket
 
 describe('an optional bracket entry limit', () => {
   it('is refused when it is not positive, before anything is reserved', async () => {
-    const app = await appFor(false);
+    const { app } = await appFor();
     const { place, portfolio } = await playerIn(app, 'sizing-entry', table.cash);
 
     const res = await place({

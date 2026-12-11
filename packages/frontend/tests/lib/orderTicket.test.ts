@@ -10,6 +10,7 @@ import {
   type OrderTicketDraft,
   type OrderTicketPosition,
 } from '../../src/lib/orderTicket';
+import type { MarketPrice } from '../../src/lib/positionView';
 import reservationTable from '../../../shared/fixtures/order-reservation-cases.json?raw';
 
 const draft = (over: Partial<OrderTicketDraft> = {}): OrderTicketDraft => ({
@@ -24,10 +25,12 @@ const draft = (over: Partial<OrderTicketDraft> = {}): OrderTicketDraft => ({
   ...over,
 });
 
+const quoted = (value: number, delayed = false): MarketPrice => ({ value, source: 'live', delayed });
+
 const position = (over: Partial<OrderTicketPosition> = {}): OrderTicketPosition => ({
   cashBalance: 100_000,
   availableShares: 50,
-  quotePrice: 100,
+  price: quoted(100),
   ...over,
 });
 
@@ -131,7 +134,7 @@ describe('sizing at what the server reserves (shared with the server)', () => {
       {
         cashBalance: c.cash ?? reservations.cash,
         availableShares: c.shares ? c.shares.held - c.shares.inOrders : 0,
-        quotePrice: reservations.quote,
+        price: quoted(reservations.quote),
       },
       0,
     );
@@ -186,10 +189,42 @@ describe('sizing', () => {
     expect(ticket.ready).toBe(false);
   });
 
-  it('cannot size a buy before the first quote', () => {
-    const ticket = evaluate({}, { quotePrice: undefined });
+  // The position view's price is null when no source quotes the symbol,
+  // including a holding the server carries at cost. A limit or stop buy needs
+  // no quote at the server, but the ticket sizes no buy it cannot price.
+  it.each([
+    ['market', {}],
+    ['limit', { limitPrice: '80' }],
+    ['stop', { stopPrice: '125' }],
+    ['stop_limit', { stopPrice: '125', limitPrice: '126' }],
+    ['bracket', { limitPrice: '95', takeProfitPrice: '110', stopLossPrice: '90' }],
+    ['bracket', { takeProfitPrice: '110', stopLossPrice: '90' }],
+  ] as const)('cannot size or price a %s buy without a market price (%j)', (orderType, prices) => {
+    const ticket = evaluate({ orderType, quantity: 10, ...prices }, { price: null });
     expect(ticket.maxQuantity).toBe(0);
+    expect(ticket.ready).toBe(false);
+    expect(ticket.unitPrice).toBeUndefined();
     expect(ticket.total).toBeUndefined();
+  });
+
+  it('still sizes a sell from its shares without a market price, but prices nothing', () => {
+    const ticket = evaluate({ direction: 'sell', quantity: 10 }, { price: null, availableShares: 50 });
+    expect(ticket.maxQuantity).toBe(50);
+    expect(ticket.ready).toBe(true);
+    expect(ticket.unitPrice).toBeUndefined();
+    expect(ticket.total).toBeUndefined();
+  });
+
+  it('treats a delayed price like any other: the server decides', () => {
+    const live = evaluate({ quantity: 10 });
+    const delayed = evaluate({ quantity: 10 }, { price: quoted(100, true) });
+    expect(delayed).toEqual(live);
+  });
+
+  it('offers no negative size when a broken reservation leaves fewer than zero shares free', () => {
+    const ticket = evaluate({ direction: 'sell' }, { availableShares: -5 });
+    expect(ticket.maxQuantity).toBe(0);
+    expect(ticket.ready).toBe(false);
   });
 
   it('holds the commission back from the cash a buy may spend', () => {

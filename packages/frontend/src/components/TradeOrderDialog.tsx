@@ -154,7 +154,7 @@ export function TradeOrderDialog({
   };
   const ticket = evaluateOrderTicket(
     draft,
-    { cashBalance, availableShares: availableQuantity, quotePrice: displayPrice },
+    { cashBalance, availableShares: availableQuantity, price },
     COMMISSION_USD,
   );
   const { maxQuantity, quantity: effectiveQuantity, fields } = ticket;

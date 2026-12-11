@@ -574,6 +574,19 @@ describe('TradeOrderDialog', () => {
       expect(submitBtn()).toBeDisabled();
     });
 
+    it('cannot size or submit a limit buy either, though its limit is typed', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+
+      expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
+      expect(submitBtn()).toBeDisabled();
+      expect(summary('Price per share')).toBe('—');
+      expect(summary('Total')).toBe('—*');
+    });
+
     it('draws no allocation and no position values', () => {
       unpricedHolding();
       render(wrap(<TradeOrderDialog {...baseProps} />));

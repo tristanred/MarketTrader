@@ -20,6 +20,7 @@ import type {
   TradeDirection,
 } from '@markettrader/shared';
 import type { PlaceTradeResponse } from '@/api/trades';
+import type { MarketPrice } from '@/lib/positionView';
 import { formatUSD } from '@/lib/utils';
 
 /** An order as the player is filling it in. Price fields hold the text as typed. */
@@ -39,10 +40,16 @@ export interface OrderTicketDraft {
 export interface OrderTicketPosition {
   /** Cash not already held by open buy orders (the portfolio's `cashBalance`). */
   cashBalance: number;
-  /** Shares owned and not held by an open sell order. */
+  /**
+   * Shares owned and not held by an open sell order (the position view's
+   * `available`). Passed as is: a negative count from a broken reservation sizes as 0.
+   */
   availableShares: number;
-  /** Last known price; `undefined` until the first quote lands. */
-  quotePrice: number | undefined;
+  /**
+   * The position view's market price. `null` when no source quotes the symbol
+   * (a holding carried at cost included): no buy is sized and nothing is priced.
+   */
+  price: MarketPrice | null;
 }
 
 /** The game's settings that decide which order types the ticket offers. */
@@ -112,8 +119,8 @@ function field(shown: boolean, text: string): PriceFieldState {
 }
 
 /**
- * Evaluates a draft against the player's position. `commission` is charged per
- * order and held back from the cash a buy may spend.
+ * Evaluates a draft against the player's position and the position view's
+ * price. `commission` is charged per order and held back from the cash a buy may spend.
  */
 export function evaluateOrderTicket(
   draft: OrderTicketDraft,
@@ -158,10 +165,16 @@ export function evaluateOrderTicket(
     }
   })();
 
-  const { unitPrice, basis: priceBasis } =
+  const quote = position.price?.value;
+  const reservation =
     direction === 'buy'
-      ? buyReservationPrice(orderType, fields.limitPrice.price, fields.stopPrice.price, position.quotePrice)
-      : { unitPrice: position.quotePrice, basis: 'quote' as const };
+      ? buyReservationPrice(orderType, fields.limitPrice.price, fields.stopPrice.price, quote)
+      : { unitPrice: quote, basis: 'quote' as const };
+  const priceBasis = reservation.basis;
+  // Without a market price the player cannot judge any order against the
+  // market, so even a limit buy, which the server would reserve without a
+  // quote, is neither sized nor priced.
+  const unitPrice = position.price === null ? undefined : reservation.unitPrice;
   // A negative count is a reservation that broke the server's reserved ≤ owned
   // invariant: the dialog prints it as is, but sizing floors at 0.
   const maxQuantity =

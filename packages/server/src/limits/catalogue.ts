@@ -27,8 +27,8 @@ export interface LimitDescriptor {
 
 /**
  * Every enforced limit. Adding a `LimitKey` in `shared` without an entry here
- * fails typecheck; adding one also needs a `LIMIT_*` live option and an
- * enforcement point.
+ * fails typecheck; adding one also needs a `LIMIT_*` live option, a
+ * `LIMIT_COUNTS` entry and an enforcement point.
  */
 export const LIMIT_CATALOGUE = {
   apiRequests: {

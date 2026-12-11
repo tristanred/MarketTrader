@@ -1,27 +1,19 @@
-import { eq, and, gte, inArray, sql, isNull, or } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type {
   BracketRole,
   OrderType,
   TimeInForce,
-  Trade,
   TradeDirection,
   WorkingOrder,
 } from '@markettrader/shared';
-import type { StockProvider } from '../providers/index.js';
 import { TradeError } from '../providers/index.js';
-import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
-import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
-import {
-  availableShares as availableSharesOf,
-  HoldingInvariantError,
-  releaseShares,
-  reserveShares,
-} from './holdings.js';
+import { reserveForOrder } from './order-reservation.js';
+import { availableShares as availableSharesOf } from './holdings.js';
 
 type TradeRow = typeof schema.trades.$inferSelect;
 
@@ -212,7 +204,7 @@ export async function placeWorkingOrder(
 ): Promise<WorkingOrder[]> {
   validateWorkingOrderShape(input);
 
-  const { gamePlayers, trades } = schema;
+  const { trades } = schema;
   const {
     gamePlayerId,
     symbol,
@@ -271,19 +263,6 @@ export async function placeWorkingOrder(
   return db.transaction(async (tx) => {
     await assertOpenOrderCapacity(tx, gamePlayerId, orderType === 'bracket' ? 3 : 1, openOrderLimit);
 
-    const reservedCash =
-      direction === 'buy' && orderType !== 'bracket' ? computeBuyReservation(input) : null;
-
-    // For non-bracket buys, deduct cash from the player.
-    if (direction === 'buy' && orderType !== 'bracket') {
-      await deductCashReservation(tx, reservedCash ?? 0, 'Insufficient cash to reserve order');
-    }
-
-    // For non-bracket sells, commit the shares on the holding.
-    if (direction === 'sell' && orderType !== 'bracket') {
-      await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares to reserve order');
-    }
-
     if (orderType === 'bracket') {
       // Insert parent (entry) — uses `limit` semantics if limitPrice is set,
       // otherwise `market` (executes at next available quote when triggered).
@@ -318,18 +297,11 @@ export async function placeWorkingOrder(
         })
         .returning();
       if (!parent) throw new Error('Failed to insert bracket parent');
-
-      // Deduct cash for buy-entry / reserve shares for sell-entry
-      // (same operations as the non-bracket branches, on the parent's reservation).
-      if (direction === 'buy') {
-        await deductCashReservation(
-          tx,
-          Number(parent.reservedCash ?? 0),
-          'Insufficient cash for bracket entry',
-        );
-      } else {
-        await reserveShares(tx, { gamePlayerId, symbol }, quantity, 'Insufficient shares for bracket entry');
-      }
+      // Only the entry reserves; the legs below take nothing of their own.
+      await reserveForOrder(tx, parent, {
+        funds: 'Insufficient cash for bracket entry',
+        shares: 'Insufficient shares for bracket entry',
+      });
 
       // Children: opposite direction. They become eligible only after parent fills.
       const childDirection: TradeDirection = direction === 'buy' ? 'sell' : 'buy';
@@ -385,410 +357,17 @@ export async function placeWorkingOrder(
         limitPrice: limitPrice ?? null,
         stopPrice: stopPrice ?? null,
         reservedPrice: limitPrice ?? stopPrice ?? input.referencePrice ?? null,
-        reservedCash,
+        reservedCash: direction === 'buy' ? computeBuyReservation(input) : null,
         expiresAt: expiresAt ?? null,
       })
       .returning();
     if (!row) throw new Error('Failed to insert working order');
+    await reserveForOrder(tx, row, {
+      funds: 'Insufficient cash to reserve order',
+      shares: 'Insufficient shares to reserve order',
+    });
     return [rowToWorkingOrder(row)];
-
-    /**
-     * Deducts `amount` from cash inside the txn, throwing `INSUFFICIENT_FUNDS`
-     * (with `errMsg`) if the player can't cover it.
-     *
-     * The write is relative and carries its own affordability predicate, so it
-     * can neither overwrite a concurrently-committed balance nor go negative.
-     * Re-reading and writing an absolute value would still lose updates under
-     * PostgreSQL READ COMMITTED, where a blocked UPDATE resumes against the
-     * newer row.
-     */
-    async function deductCashReservation(
-      txn: typeof tx,
-      amount: number,
-      errMsg: string,
-    ): Promise<void> {
-      const deducted = await txn
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${amount}` })
-        .where(and(eq(gamePlayers.id, gamePlayerId), gte(gamePlayers.cashBalance, amount)))
-        .returning({ id: gamePlayers.id });
-      if (deducted.length === 0) {
-        throw new TradeError('INSUFFICIENT_FUNDS', errMsg);
-      }
-    }
   });
-}
-
-/** A working order was not found, or was not owned by the caller. */
-export class WorkingOrderNotFoundError extends Error {
-  constructor() {
-    super('Working order not found');
-    this.name = 'WorkingOrderNotFoundError';
-  }
-}
-
-/**
- * Cancels a working order and reverses its reservation: refunds cash for a
- * buy or releases the reserved shares of a sell. If the order is a bracket parent
- * that hasn't filled, the two children are cancelled in the same transaction.
- * Cancelling a bracket child leaves the sibling and parent untouched.
- *
- * @throws {WorkingOrderNotFoundError} if no matching working row exists.
- * @throws {HoldingInvariantError} if a sell's shares are not reserved on its holding.
- */
-export async function cancelWorkingOrder(
-  db: Db,
-  gamePlayerId: string,
-  tradeId: string,
-  reason = 'USER_CANCELLED',
-): Promise<{ cancelledIds: string[] }> {
-  const { gamePlayers, trades } = schema;
-  const cancelledIds: string[] = [];
-
-  await db.transaction(async (tx) => {
-    const [row] = await tx
-      .select()
-      .from(trades)
-      .where(
-        and(
-          eq(trades.id, tradeId),
-          eq(trades.gamePlayerId, gamePlayerId),
-          eq(trades.status, 'working'),
-        ),
-      )
-      .limit(1);
-    if (!row) throw new WorkingOrderNotFoundError();
-
-    await releaseReservation(tx, row);
-    const updated = await tx
-      .update(trades)
-      .set({
-        status: 'cancelled',
-        cancelledAt: new Date().toISOString(),
-        cancelReason: reason,
-      })
-      .where(and(eq(trades.id, tradeId), eq(trades.status, 'working')))
-      .returning({ id: trades.id });
-    if (updated.length === 0) throw new WorkingOrderNotFoundError();
-    cancelledIds.push(tradeId);
-
-    // If this is a bracket parent that never filled, cancel both children.
-    if (row.bracketRole === 'entry') {
-      const children = await tx
-        .select()
-        .from(trades)
-        .where(and(eq(trades.parentTradeId, tradeId), eq(trades.status, 'working')));
-      for (const c of children) {
-        await tx
-          .update(trades)
-          .set({
-            status: 'cancelled',
-            cancelledAt: new Date().toISOString(),
-            cancelReason: 'PARENT_CANCELLED',
-          })
-          .where(and(eq(trades.id, c.id), eq(trades.status, 'working')));
-        cancelledIds.push(c.id);
-      }
-    }
-  });
-
-  return { cancelledIds };
-
-  /**
-   * Refunds cash (buy) or releases reserved shares (sell) for a working row.
-   * No-op for bracket take-profit/stop-loss children: only the entry ever
-   * reserves, so a child has nothing of its own to give back.
-   */
-  async function releaseReservation(
-    tx: Parameters<Parameters<Db['transaction']>[0]>[0],
-    row: TradeRow,
-  ): Promise<void> {
-    // Bracket children rest without a reservation of their own — placement
-    // neither deducts cash nor reserves shares for them (see the insert block
-    // in `placeWorkingOrder`), and `fillOpenOrder` takes their shares at fill
-    // from the same predicate. Gating on the *parent's* status instead would
-    // release shares/cash the row never took.
-    if (!holdsOwnReservation(row)) return;
-
-    if (row.direction === 'buy' && row.reservedCash != null) {
-      const refund = Number(row.reservedCash);
-      await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
-        .where(eq(gamePlayers.id, row.gamePlayerId));
-    } else if (row.direction === 'sell') {
-      try {
-        await releaseShares(tx, { gamePlayerId: row.gamePlayerId, symbol: row.symbol }, row.quantity);
-      } catch (err) {
-        // A fill that committed first has already sold these shares; that is
-        // the ordinary lost race, not a broken holding.
-        if (err instanceof HoldingInvariantError && !(await isOrderOpen(tx, row.id))) {
-          throw new WorkingOrderNotFoundError();
-        }
-        throw err;
-      }
-    }
-  }
-}
-
-/**
- * Returns true when `quote` satisfies the trigger condition of a working row.
- * Caller is responsible for skipping rows whose parent isn't yet executed.
- */
-function isTriggered(row: TradeRow, quote: number): boolean {
-  const orderType = row.orderType as OrderType;
-  const direction = row.direction as TradeDirection;
-  switch (orderType) {
-    case 'market':
-      // Market bracket-parents fill immediately on the next tick.
-      return true;
-    case 'limit':
-      return direction === 'buy' ? quote <= Number(row.limitPrice) : quote >= Number(row.limitPrice);
-    case 'stop':
-      return direction === 'buy' ? quote >= Number(row.stopPrice) : quote <= Number(row.stopPrice);
-    case 'stop_limit': {
-      if (row.stopTriggeredAt == null) {
-        return direction === 'buy' ? quote >= Number(row.stopPrice) : quote <= Number(row.stopPrice);
-      }
-      return direction === 'buy' ? quote <= Number(row.limitPrice) : quote >= Number(row.limitPrice);
-    }
-    case 'bracket':
-      return false;
-  }
-}
-
-/** Outcome of a single trigger evaluation. */
-export type EvaluateOutcome =
-  | { kind: 'filled'; trade: Trade; row: TradeRow; result: ExecuteTradeResult }
-  | { kind: 'cancelled'; tradeId: string; reason: string; gamePlayerId: string }
-  | { kind: 'triggered'; tradeId: string; gamePlayerId: string; triggerPrice: number }
-  /** The fill threw something unexpected; the order is still working and will be retried. */
-  | { kind: 'failed'; tradeId: string; gamePlayerId: string; error: unknown };
-
-/**
- * Walks every eligible `working` row in active games, fetches a fresh quote
- * per symbol, and:
- *  - fills orders whose trigger condition is met (through `fillOpenOrder`, so
- *    reservations are released atomically),
- *  - flips a stop_limit's `stopTriggeredAt` on first cross (no fill yet —
- *    emits a `triggered` outcome so the caller can broadcast),
- *  - cancels OCO siblings when a bracket child fills,
- *  - cancels resting buys whose fill price exceeded the cash they had
- *    reserved + available (`INSUFFICIENT_FUNDS_AT_FILL`), with a `cancelled`
- *    outcome for each bracket child cancelled along with its entry.
- *
- * Concurrency: every state-changing UPDATE is guarded by `status='working'`
- * so a user cancel that beats the worker silently wins.
- *
- * One order never blocks another: an unexpected error (a
- * {@link HoldingInvariantError} included) becomes a `failed` outcome for the
- * caller to report, and the loop moves on.
- */
-export async function evaluateTriggers(
-  db: Db,
-  provider: StockProvider,
-): Promise<EvaluateOutcome[]> {
-  const { games, trades } = schema;
-  const outcomes: EvaluateOutcome[] = [];
-
-  // Pull every working row whose game is active. Bracket children whose
-  // parent hasn't filled yet are filtered in JS (cheaper than a self-join
-  // here and the volume is small).
-  const rows = await db
-    .select({
-      row: trades,
-      gameId: schema.gamePlayers.gameId,
-      gameStatus: games.status,
-    })
-    .from(trades)
-    .innerJoin(schema.gamePlayers, eq(trades.gamePlayerId, schema.gamePlayers.id))
-    .innerJoin(games, eq(schema.gamePlayers.gameId, games.id))
-    .where(and(eq(trades.status, 'working'), eq(games.status, 'active')));
-
-  if (rows.length === 0) return outcomes;
-
-  // Resolve parent statuses for any child rows.
-  const parentIds = Array.from(
-    new Set(rows.map((r) => r.row.parentTradeId).filter((v): v is string => v != null)),
-  );
-  const parentStatusById = new Map<string, string>();
-  if (parentIds.length > 0) {
-    const parents = await db
-      .select({ id: trades.id, status: trades.status })
-      .from(trades)
-      .where(inArray(trades.id, parentIds));
-    for (const p of parents) parentStatusById.set(p.id, p.status);
-  }
-
-  const eligible = rows.filter(({ row }) => {
-    if (row.parentTradeId == null) return true;
-    return parentStatusById.get(row.parentTradeId) === 'executed';
-  });
-
-  // One quote per symbol, fetched in parallel.
-  const symbols = Array.from(new Set(eligible.map((e) => e.row.symbol)));
-  const quoteEntries = await Promise.all(
-    symbols.map(async (s) => {
-      try {
-        const q = await provider.getQuote(s);
-        return [s, q.price] as const;
-      } catch {
-        return [s, null] as const;
-      }
-    }),
-  );
-  const quoteBySymbol = new Map<string, number>();
-  for (const [s, p] of quoteEntries) if (p != null) quoteBySymbol.set(s, p);
-
-  for (const { row } of eligible) {
-    const quote = quoteBySymbol.get(row.symbol);
-    if (quote == null) continue;
-    if (!isTriggered(row, quote)) continue;
-
-    // Stop-limit: first crossing flips stopTriggeredAt; fill happens on a
-    // subsequent tick when the limit condition is met.
-    if (row.orderType === 'stop_limit' && row.stopTriggeredAt == null) {
-      const triggeredAt = new Date().toISOString();
-      const updated = await db
-        .update(trades)
-        .set({ stopTriggeredAt: triggeredAt })
-        .where(and(eq(trades.id, row.id), eq(trades.status, 'working'), isNull(trades.stopTriggeredAt)))
-        .returning({ id: trades.id });
-      if (updated.length > 0) {
-        outcomes.push({
-          kind: 'triggered',
-          tradeId: row.id,
-          gamePlayerId: row.gamePlayerId,
-          triggerPrice: quote,
-        });
-      }
-      continue;
-    }
-
-    // Attempt the fill. The price is the triggering quote, per the design
-    // decision (real-exchange "next available" semantics).
-    try {
-      const result = await fillOpenOrder(db, row, quote);
-      outcomes.push({ kind: 'filled', trade: result.trade, row, result });
-
-      // OCO: if this was a bracket child, cancel its sibling. Same transaction
-      // is not strictly required because each side's guard predicate
-      // (`status='working'`) makes the cancel race-safe.
-      if (row.parentTradeId != null && row.bracketRole != null && row.bracketRole !== 'entry') {
-        const siblings = await db
-          .select({ id: trades.id })
-          .from(trades)
-          .where(
-            and(
-              eq(trades.parentTradeId, row.parentTradeId),
-              eq(trades.status, 'working'),
-              // any non-self
-              sql`${trades.id} != ${row.id}`,
-            ),
-          );
-        for (const s of siblings) {
-          const upd = await db
-            .update(trades)
-            .set({
-              status: 'cancelled',
-              cancelledAt: new Date().toISOString(),
-              cancelReason: 'OCO_SIBLING_FILLED',
-            })
-            .where(and(eq(trades.id, s.id), eq(trades.status, 'working')))
-            .returning({ id: trades.id });
-          if (upd.length > 0) {
-            outcomes.push({
-              kind: 'cancelled',
-              tradeId: s.id,
-              reason: 'OCO_SIBLING_FILLED',
-              gamePlayerId: row.gamePlayerId,
-            });
-          }
-        }
-      }
-
-      // Bracket parent fill activates children — they are already `working`,
-      // so no state change is needed. The next tick will pick them up.
-    } catch (err) {
-      const failed = (error: unknown): EvaluateOutcome => ({
-        kind: 'failed',
-        tradeId: row.id,
-        gamePlayerId: row.gamePlayerId,
-        error,
-      });
-      if (!(err instanceof TradeError)) {
-        outcomes.push(failed(err));
-        continue;
-      }
-      // Concurrent user cancel won the race — silent skip.
-      if (err.code === 'ORDER_NOT_WORKING') continue;
-      if (
-        err.code !== 'INSUFFICIENT_FUNDS' &&
-        err.code !== 'INSUFFICIENT_SHARES' &&
-        err.code !== 'INSUFFICIENT_FUNDS_AT_FILL'
-      ) {
-        outcomes.push(failed(err));
-        continue;
-      }
-
-      // The order can no longer fill: cancel it and release its reservation.
-      const reason =
-        err.code === 'INSUFFICIENT_SHARES' ? 'INSUFFICIENT_SHARES_AT_FILL' : 'INSUFFICIENT_FUNDS_AT_FILL';
-      try {
-        const { cancelledIds } = await cancelWorkingOrder(db, row.gamePlayerId, row.id, reason);
-        // A bracket entry takes its unfilled children with it; each is an outcome of its own.
-        for (const id of cancelledIds) {
-          outcomes.push({
-            kind: 'cancelled',
-            tradeId: id,
-            reason: id === row.id ? reason : 'PARENT_CANCELLED',
-            gamePlayerId: row.gamePlayerId,
-          });
-        }
-      } catch (cancelErr) {
-        // Not found: already cancelled by a concurrent request.
-        if (!(cancelErr instanceof WorkingOrderNotFoundError)) outcomes.push(failed(cancelErr));
-      }
-    }
-  }
-
-  return outcomes;
-}
-
-/**
- * Marks every `working` or `pending` order whose `expiresAt` is in the past
- * as cancelled, releasing reservations. Called at the top of each worker tick.
- * An order that cannot be cancelled is returned in `failures` and does not stop
- * the others from expiring.
- */
-export async function expireDayOrders(
-  db: Db,
-  now = new Date().toISOString(),
-): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
-  const { trades } = schema;
-  const expired = await db
-    .select()
-    .from(trades)
-    .where(
-      and(
-        or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-        sql`${trades.expiresAt} IS NOT NULL`,
-        sql`${trades.expiresAt} < ${now}`,
-      ),
-    );
-
-  const cancelledIds: string[] = [];
-  const failures: Array<{ tradeId: string; error: unknown }> = [];
-  for (const row of expired) {
-    try {
-      const result = await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'TIF_EXPIRED');
-      cancelledIds.push(...result.cancelledIds);
-    } catch (err) {
-      if (err instanceof WorkingOrderNotFoundError) continue;
-      failures.push({ tradeId: row.id, error: err });
-    }
-  }
-  return { cancelledIds, failures };
 }
 
 /**
@@ -807,25 +386,4 @@ export async function listWorkingOrders(
   return rows
     .sort((a, b) => a.placedAt.localeCompare(b.placedAt))
     .map(rowToWorkingOrder);
-}
-
-/**
- * Returns the distinct symbols that have at least one open order (working or
- * pending) in an active game. Used by the price-poller to make sure stops/
- * limits get evaluated even when their owner is offline.
- */
-export async function getOpenOrderSymbols(db: Db): Promise<string[]> {
-  const { games, trades } = schema;
-  const rows = await db
-    .selectDistinct({ symbol: trades.symbol })
-    .from(trades)
-    .innerJoin(schema.gamePlayers, eq(trades.gamePlayerId, schema.gamePlayers.id))
-    .innerJoin(games, eq(schema.gamePlayers.gameId, games.id))
-    .where(
-      and(
-        eq(games.status, 'active'),
-        or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-      ),
-    );
-  return rows.map((r) => r.symbol);
 }

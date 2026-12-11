@@ -4,27 +4,31 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useStockSearch, useStockDetails, useStockQuote } from '@/api/stocks';
 import { usePlaceTrade, usePortfolio } from '@/api/trades';
-import { useLiveStore } from '@/stores/liveStore';
+import { useLivePrice, usePositionView } from '@/hooks/usePositionView';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { holdingsAtCost } from '@/lib/positionView';
+import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import { toast } from '@/components/ui/toast';
 import { extractApiMessage } from '@/lib/extractApiMessage';
 import { cn, formatPct, formatUSD, SYMBOL_RE } from '@/lib/utils';
 import { projectAllocation, projectPositionAfter, type PositionSnapshot } from '@/lib/positionMath';
+import {
+  allowedOrderTypes,
+  describeOutcome,
+  evaluateOrderTicket,
+  nextQuantity,
+  prefillPrices,
+  toPlaceTradeRequest,
+  type OrderTicketDraft,
+  type PriceBasis,
+  type QuantityAction,
+} from '@/lib/orderTicket';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { EtfBadge } from '@/components/search/EtfBadge';
 import { capture } from '@/lib/posthog';
-import type { OrderType, PlaceTradeRequest, TradeDirection } from '@markettrader/shared';
+import type { OrderType, TimeInForce, TradeDirection } from '@markettrader/shared';
 
-type Term = 'DAY' | 'GTC';
-type PriceType = 'MARKET' | 'LIMIT' | 'STOP' | 'STOP_LIMIT' | 'BRACKET';
 type DirectionTab = 'buy' | 'sell-short' | 'sell' | 'buy-to-cover';
-
-const PRICE_TYPE_TO_ORDER_TYPE: Record<PriceType, OrderType> = {
-  MARKET: 'market',
-  LIMIT: 'limit',
-  STOP: 'stop',
-  STOP_LIMIT: 'stop_limit',
-  BRACKET: 'bracket',
-};
 
 interface TradeOrderDialogProps {
   open: boolean;
@@ -47,6 +51,20 @@ interface TradeOrderDialogProps {
 }
 
 const COMMISSION_USD = 0;
+
+// A buy holds cash at its price; a sell holds shares, so its figure is only an estimate.
+const ESTIMATE_BASIS_NOTE: Record<TradeDirection, Record<PriceBasis, string>> = {
+  buy: {
+    quote: 'Estimate at current quote price',
+    limit: 'Cash held at your limit price',
+    stop: 'Cash held at your stop price',
+  },
+  sell: {
+    quote: 'Estimate at current quote price',
+    limit: 'Estimate at your limit price or better',
+    stop: 'Estimate at your stop price',
+  },
+};
 
 /**
  * Rich trade-entry dialog launched from {@link QuoteInfoDialog}'s "Trade" button.
@@ -75,8 +93,8 @@ export function TradeOrderDialog({
   // `null` = the user has not sized the order yet: the field shows the default 1,
   // and the first quick-fill press jumps straight to its amount instead of adding.
   const [quantity, setQuantity] = useState<number | null>(null);
-  const [term, setTerm] = useState<Term>('DAY');
-  const [priceType, setPriceType] = useState<PriceType>('MARKET');
+  const [timeInForce, setTimeInForce] = useState<TimeInForce>('day');
+  const [orderType, setOrderType] = useState<OrderType>('market');
   const [limitPrice, setLimitPrice] = useState<string>('');
   const [stopPrice, setStopPrice] = useState<string>('');
   const [takeProfitPrice, setTakeProfitPrice] = useState<string>('');
@@ -89,8 +107,8 @@ export function TradeOrderDialog({
       setShowSuggestions(false);
       setDirection(initialDirection);
       setQuantity(null);
-      setTerm('DAY');
-      setPriceType('MARKET');
+      setTimeInForce('day');
+      setOrderType('market');
       setLimitPrice('');
       setStopPrice('');
       setTakeProfitPrice('');
@@ -101,72 +119,70 @@ export function TradeOrderDialog({
   const debouncedQuery = useDebouncedValue(searchQuery, 250);
   const search = useStockSearch(debouncedQuery);
   const details = useStockDetails(activeSymbol ?? '');
-  const livePrice = useLiveStore((s) =>
-    activeSymbol ? s.pricesBySymbol[activeSymbol]?.price : undefined,
-  );
-  // Skip the REST /stocks/:symbol fetch when a live WebSocket tick already
-  // gives us the current price. We still fetch when livePrice is undefined
-  // (e.g. dialog opens before the first tick lands).
-  const quote = useStockQuote(activeSymbol ?? '', { enabled: livePrice === undefined });
+  // The REST quote is redundant only while the game socket is live and has
+  // ticked this symbol. A tick kept through a reconnect stops moving, and only
+  // this query's poll can replace it, so any other socket state fetches.
+  const livePrice = useLivePrice(activeSymbol);
+  const gameSocketLive = useConnectionStore((s) => s.game === 'live');
+  const quote = useStockQuote(activeSymbol ?? '', { enabled: !(gameSocketLive && livePrice !== undefined) });
   const portfolio = usePortfolio(gameId);
   const place = usePlaceTrade(gameId);
+  const { price, position } = usePositionView(activeSymbol, {
+    portfolio: portfolio.data,
+    portfolioObservedAt: portfolio.dataUpdatedAt,
+    quote: quote.data,
+    quoteObservedAt: quote.dataUpdatedAt,
+    details: details.data,
+    detailsObservedAt: details.dataUpdatedAt,
+  });
 
-  const displayPrice = livePrice ?? quote.data?.price ?? details.data?.price;
-
-  // Helper: pick a sane default for the conditional price field that this
-  // price type needs. Invoked from the pill onClick so the field is filled
-  // synchronously rather than via a post-render effect (which would re-run
-  // every time the user typed in the field).
-  const pickPriceType = (next: PriceType) => {
-    setPriceType(next);
-    if (displayPrice === undefined || displayPrice <= 0) return;
-    const fmt = (n: number) => n.toFixed(2);
-    if (next === 'LIMIT' && limitPrice === '') setLimitPrice(fmt(displayPrice));
-    else if (next === 'STOP' && stopPrice === '') setStopPrice(fmt(displayPrice));
-    else if (next === 'STOP_LIMIT') {
-      if (limitPrice === '') setLimitPrice(fmt(displayPrice));
-      if (stopPrice === '') setStopPrice(fmt(displayPrice));
-    } else if (next === 'BRACKET') {
-      const isBuySide = direction === 'buy';
-      const offset = displayPrice * 0.05;
-      const tpDefault = isBuySide ? displayPrice + offset : displayPrice - offset;
-      const slDefault = isBuySide ? displayPrice - offset : displayPrice + offset;
-      if (takeProfitPrice === '') setTakeProfitPrice(fmt(tpDefault));
-      if (stopLossPrice === '') setStopLossPrice(fmt(slDefault));
-    }
-  };
+  // Undefined unless some source holds a market price: a holding carried at
+  // cost has none, so nothing below sizes or estimates from its cost basis.
+  const displayPrice = price?.value;
 
   const cashBalance = portfolio.data?.cashBalance ?? 0;
   const totalPortfolioValue = portfolio.data?.totalValue ?? 0;
-  const holding = useMemo(
-    () => (activeSymbol ? portfolio.data?.holdings.find((h) => h.symbol === activeSymbol) : undefined),
-    [portfolio.data, activeSymbol],
-  );
+  // The bar splits the server's total, which carries an unquoted holding at
+  // cost, so it is drawn only when every number in it is a market value.
+  const allocationPriced = displayPrice !== undefined && holdingsAtCost(portfolio.data) === 0;
   // Owned shares drive the Current → After preview; only the ones no open
   // sell order holds can go into this order.
-  const heldQuantity = holding?.quantity ?? 0;
-  const heldAvgCost = holding?.avgCostBasis ?? 0;
-  const reservedQuantity = holding?.reservedQuantity ?? 0;
-  const availableQuantity = Math.max(0, heldQuantity - reservedQuantity);
+  const heldQuantity = position?.owned ?? 0;
+  const heldAvgCost = position?.avgCost ?? 0;
+  const reservedQuantity = position?.reserved ?? 0;
+  const availableQuantity = position?.available ?? 0;
 
   const isBuy = direction === 'buy';
   const tradeDirection: TradeDirection = isBuy ? 'buy' : 'sell';
 
-  const maxQuantity = useMemo(() => {
-    if (isBuy) {
-      if (!displayPrice || displayPrice <= 0) return 0;
-      // Reserve the commission from the available cash so the suggested
-      // max never overspends once a non-zero commission lands.
-      const spendable = cashBalance - COMMISSION_USD;
-      if (spendable <= 0) return 0;
-      return Math.max(0, Math.floor(spendable / displayPrice));
-    }
-    return availableQuantity;
-  }, [isBuy, displayPrice, cashBalance, availableQuantity]);
+  const draft: OrderTicketDraft = {
+    direction: tradeDirection,
+    orderType,
+    timeInForce,
+    quantity,
+    limitPrice,
+    stopPrice,
+    takeProfitPrice,
+    stopLossPrice,
+  };
+  const ticket = evaluateOrderTicket(
+    draft,
+    { cashBalance, availableShares: availableQuantity, price },
+    COMMISSION_USD,
+  );
+  const { maxQuantity, quantity: effectiveQuantity, fields } = ticket;
+  const orderValue = ticket.notional ?? 0;
 
-  const effectiveQuantity = Math.min(Math.max(1, quantity ?? 1), Math.max(1, maxQuantity));
-  const orderValue = (displayPrice ?? 0) * effectiveQuantity;
-  const total = orderValue + COMMISSION_USD;
+  // Fills the new type's price fields from the quote here, in the pill's
+  // onClick, rather than in an effect that would re-run on every keystroke.
+  const pickOrderType = (next: OrderType) => {
+    setOrderType(next);
+    const fill = prefillPrices(next, tradeDirection, displayPrice, draft);
+    if (fill.limitPrice !== undefined) setLimitPrice(fill.limitPrice);
+    if (fill.stopPrice !== undefined) setStopPrice(fill.stopPrice);
+    if (fill.takeProfitPrice !== undefined) setTakeProfitPrice(fill.takeProfitPrice);
+    if (fill.stopLossPrice !== undefined) setStopLossPrice(fill.stopLossPrice);
+  };
 
   const currentPosition: PositionSnapshot = useMemo(
     () => ({
@@ -176,10 +192,13 @@ export function TradeOrderDialog({
     }),
     [heldQuantity, heldAvgCost, displayPrice],
   );
-  const afterPosition = useMemo(
-    () => projectPositionAfter(currentPosition, tradeDirection, effectiveQuantity, displayPrice ?? 0),
-    [currentPosition, tradeDirection, effectiveQuantity, displayPrice],
-  );
+  // The new shares cost the ticket's price, but the position is still worth
+  // the market's: a limit buy fills at or below its limit, then trades at the quote.
+  const fillPrice = ticket.unitPrice ?? 0;
+  const afterPosition = useMemo(() => {
+    const after = projectPositionAfter(currentPosition, tradeDirection, effectiveQuantity, fillPrice);
+    return { ...after, value: after.shares * (displayPrice ?? 0) };
+  }, [currentPosition, tradeDirection, effectiveQuantity, fillPrice, displayPrice]);
   const allocation = useMemo(
     () =>
       projectAllocation({
@@ -188,16 +207,11 @@ export function TradeOrderDialog({
         currentPositionValue: currentPosition.value,
         direction: tradeDirection,
         tradeNotional: orderValue,
-        positionValueAfter: afterPosition.value,
+        // The shares change hands at the ticket's price, so cash and position
+        // move by the same amount and the bar still splits the total before.
+        positionValueAfter: currentPosition.value + (isBuy ? orderValue : -orderValue),
       }),
-    [
-      totalPortfolioValue,
-      cashBalance,
-      currentPosition.value,
-      tradeDirection,
-      orderValue,
-      afterPosition.value,
-    ],
+    [totalPortfolioValue, cashBalance, currentPosition.value, tradeDirection, orderValue, isBuy],
   );
 
   const handlePickSymbol = (next: string) => {
@@ -207,55 +221,25 @@ export function TradeOrderDialog({
     setQuantity(null);
   };
 
-  const handleQuickAdd = (delta: number) => {
-    const next = quantity === null ? delta : effectiveQuantity + delta;
-    setQuantity(Math.min(Math.max(1, next), Math.max(1, maxQuantity)));
-  };
+  const size = (action: QuantityAction) => setQuantity(nextQuantity(quantity, ticket, action));
 
   const handleClear = () => {
     setDirection('buy');
     setQuantity(null);
-    setTerm('DAY');
-    setPriceType('MARKET');
+    setTimeInForce('day');
+    setOrderType('market');
     setLimitPrice('');
     setStopPrice('');
     setTakeProfitPrice('');
     setStopLossPrice('');
   };
 
-  const showLimitPrice = priceType === 'LIMIT' || priceType === 'STOP_LIMIT' || priceType === 'BRACKET';
-  const showStopPrice = priceType === 'STOP' || priceType === 'STOP_LIMIT';
-  const showBracket = priceType === 'BRACKET';
-  const limitPriceRequired = priceType === 'LIMIT' || priceType === 'STOP_LIMIT';
-
-  const { parsedLimit, parsedStop, parsedTP, parsedSL } = useMemo(
-    () => ({
-      parsedLimit: parseFloat(limitPrice),
-      parsedStop: parseFloat(stopPrice),
-      parsedTP: parseFloat(takeProfitPrice),
-      parsedSL: parseFloat(stopLossPrice),
-    }),
-    [limitPrice, stopPrice, takeProfitPrice, stopLossPrice],
-  );
-
-  const priceFieldsValid = (() => {
-    if (priceType === 'MARKET') return true;
-    if (priceType === 'LIMIT') return parsedLimit > 0;
-    if (priceType === 'STOP') return parsedStop > 0;
-    if (priceType === 'STOP_LIMIT') return parsedLimit > 0 && parsedStop > 0;
-    if (priceType === 'BRACKET') {
-      if (!(parsedTP > 0) || !(parsedSL > 0)) return false;
-      return tradeDirection === 'buy' ? parsedTP > parsedSL : parsedTP < parsedSL;
-    }
-    return false;
-  })();
+  const showBracket = orderType === 'bracket';
 
   const canSubmit =
     !!activeSymbol &&
     (direction === 'buy' || direction === 'sell') &&
-    effectiveQuantity >= 1 &&
-    maxQuantity >= 1 &&
-    priceFieldsValid &&
+    ticket.ready &&
     !place.isPending;
 
   const submitLabel = (() => {
@@ -273,60 +257,18 @@ export function TradeOrderDialog({
   const handleSubmit = async () => {
     if (!activeSymbol || !canSubmit) return;
     try {
-      const payload: PlaceTradeRequest = {
-        symbol: activeSymbol,
-        direction: tradeDirection,
-        quantity: effectiveQuantity,
-        orderType: PRICE_TYPE_TO_ORDER_TYPE[priceType],
-        timeInForce: term === 'GTC' ? 'gtc' : 'day',
-        ...(showLimitPrice && limitPrice.length > 0 && { limitPrice: parsedLimit }),
-        ...(showStopPrice && { stopPrice: parsedStop }),
-        ...(showBracket && {
-          takeProfitPrice: parsedTP,
-          stopLossPrice: parsedSL,
-        }),
-      };
+      const payload = toPlaceTradeRequest(activeSymbol, draft, ticket);
       const result = await place.mutateAsync(payload);
       capture('trade_order_submitted', {
         direction: tradeDirection,
-        order_type: payload.orderType,
-        time_in_force: payload.timeInForce,
+        order_type: orderType,
+        time_in_force: timeInForce,
         result_kind: result.kind,
       });
-      if (result.kind === 'pending') {
-        const verb = tradeDirection === 'buy' ? 'Buy' : 'Sell';
-        toast({
-          title: `${verb} ${effectiveQuantity} ${activeSymbol} queued`,
-          description: `Order will execute at next market open (~ ${formatUSD(result.pending.reservedPrice * effectiveQuantity)}).`,
-          variant: 'success',
-        });
-      } else if (result.kind === 'working') {
-        const verb = tradeDirection === 'buy' ? 'Buy' : 'Sell';
-        const label =
-          priceType === 'BRACKET'
-            ? 'bracket'
-            : priceType === 'STOP_LIMIT'
-              ? 'stop-limit'
-              : priceType.toLowerCase();
-        toast({
-          title: `${verb} ${effectiveQuantity} ${activeSymbol} placed`,
-          description: `${label} ${term} order resting — will fill when the price condition is met.`,
-          variant: 'success',
-        });
-      } else {
-        const verb = tradeDirection === 'buy' ? 'Bought' : 'Sold';
-        let description: string | undefined =
-          displayPrice !== undefined ? `~ ${formatUSD(orderValue)}` : undefined;
-        if (result.priceWasStale === true) {
-          const ageSec = Math.round((result.priceAgeMs ?? 0) / 1000);
-          description = `Filled at last known price (${ageSec}s old) — live data was rate-limited.`;
-        }
-        toast({
-          title: `${verb} ${effectiveQuantity} ${activeSymbol}`,
-          ...(description !== undefined ? { description } : {}),
-          variant: 'success',
-        });
-      }
+      toast({
+        ...describeOutcome(result, payload),
+        variant: 'success',
+      });
       onOpenChange(false);
     } catch (err) {
       toast({
@@ -340,20 +282,14 @@ export function TradeOrderDialog({
   const isValidSearchSymbol = SYMBOL_RE.test(searchQuery.trim().toUpperCase());
   const changeUp = (details.data?.change ?? 0) >= 0;
 
-  // Enabled order-type pills derived from per-game flags. Market is always
-  // present. Stop-limit requires both limit AND stop. Hidden when disabled.
-  const enabledTypes: PriceType[] = ['MARKET'];
-  if (allowLimitOrders) enabledTypes.push('LIMIT');
-  if (allowStopOrders) enabledTypes.push('STOP');
-  if (allowLimitOrders && allowStopOrders) enabledTypes.push('STOP_LIMIT');
-  if (allowBracketOrders) enabledTypes.push('BRACKET');
+  const enabledTypes = allowedOrderTypes({ allowLimitOrders, allowStopOrders, allowBracketOrders });
 
   // Term row visibility:
   //   - hidden entirely when GTC is not allowed (only Day exists, no choice)
   //   - visible-disabled when current type is Market (TIF doesn't apply)
   //   - visible-active otherwise
   const termRowVisible = allowGTC;
-  const termRowDisabled = priceType === 'MARKET';
+  const termRowDisabled = orderType === 'market';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -382,11 +318,18 @@ export function TradeOrderDialog({
                   )}
                 </div>
               </div>
+              {displayPrice === undefined && position?.valuedAt === 'cost' && (
+                <div className="text-right">
+                  <div className="font-mono text-xl font-bold leading-none tabular-nums">—</div>
+                  <NoQuoteTag className="mt-1 block text-[10px] uppercase tracking-[0.14em]" />
+                </div>
+              )}
               {displayPrice !== undefined && (
                 <div className="text-right">
                   <div className="font-mono text-xl font-bold leading-none tabular-nums">
                     {formatUSD(displayPrice)}
                   </div>
+                  {price?.delayed && <DelayedTag className="text-[10px] uppercase tracking-[0.14em]" />}
                   {details.data && (
                     <div
                       className={cn(
@@ -511,13 +454,13 @@ export function TradeOrderDialog({
                         ≈ Amount
                       </div>
                       <div className="mt-1 font-mono text-lg font-semibold tabular-nums">
-                        {displayPrice !== undefined ? formatUSD(orderValue) : '—'}
+                        {ticket.notional !== undefined ? formatUSD(ticket.notional) : '—'}
                       </div>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setQuantity(Math.max(1, maxQuantity))}
+                    onClick={() => size({ kind: 'max' })}
                     disabled={maxQuantity < 1}
                     className="rounded-md border border-hairline-strong bg-panel px-4 text-[11px] font-semibold uppercase tracking-[0.14em] text-accent hover:bg-accent-bg disabled:opacity-50 disabled:hover:bg-panel"
                   >
@@ -537,16 +480,16 @@ export function TradeOrderDialog({
                 />
 
                 <div className="flex gap-2">
-                  <QuickFill label="+10" onClick={() => handleQuickAdd(10)} disabled={maxQuantity < 1} />
-                  <QuickFill label="+25" onClick={() => handleQuickAdd(25)} disabled={maxQuantity < 1} />
-                  <QuickFill label="+100" onClick={() => handleQuickAdd(100)} disabled={maxQuantity < 1} />
-                  <QuickFill label="25%" onClick={() => setQuantity(Math.max(1, Math.floor(maxQuantity * 0.25)))} disabled={maxQuantity < 1} />
-                  <QuickFill label="50%" onClick={() => setQuantity(Math.max(1, Math.floor(maxQuantity * 0.5)))} disabled={maxQuantity < 1} />
+                  <QuickFill label="+10" onClick={() => size({ kind: 'add', shares: 10 })} disabled={maxQuantity < 1} />
+                  <QuickFill label="+25" onClick={() => size({ kind: 'add', shares: 25 })} disabled={maxQuantity < 1} />
+                  <QuickFill label="+100" onClick={() => size({ kind: 'add', shares: 100 })} disabled={maxQuantity < 1} />
+                  <QuickFill label="25%" onClick={() => size({ kind: 'fraction', of: 0.25 })} disabled={maxQuantity < 1} />
+                  <QuickFill label="50%" onClick={() => size({ kind: 'fraction', of: 0.5 })} disabled={maxQuantity < 1} />
                 </div>
               </section>
 
               {/* PORTFOLIO ALLOCATION */}
-              {totalPortfolioValue > 0 && (
+              {totalPortfolioValue > 0 && allocationPriced && (
                 <section className="space-y-2">
                   <div className="text-[10px] uppercase tracking-[0.14em] text-muted">
                     Portfolio after this trade
@@ -571,7 +514,12 @@ export function TradeOrderDialog({
                       Current → After
                     </span>
                   </div>
-                  <PositionCompare current={currentPosition} after={afterPosition} />
+                  <PositionCompare
+                    current={currentPosition}
+                    after={afterPosition}
+                    priced={displayPrice !== undefined}
+                    afterCostKnown={!isBuy || ticket.unitPrice !== undefined}
+                  />
                 </section>
               )}
 
@@ -589,37 +537,37 @@ export function TradeOrderDialog({
                 {/* Type pill row */}
                 <PillRow label="Type">
                   {enabledTypes.map((t) => (
-                    <Pill key={t} active={priceType === t} onClick={() => pickPriceType(t)}>
+                    <Pill key={t} active={orderType === t} onClick={() => pickOrderType(t)}>
                       {labelForType(t)}
                     </Pill>
                   ))}
                 </PillRow>
 
                 {/* Conditional price fields */}
-                {(showLimitPrice || showStopPrice) && (
+                {(fields.limitPrice.shown || fields.stopPrice.shown) && (
                   <div className="grid grid-cols-2 gap-3">
-                    {showLimitPrice && (
+                    {fields.limitPrice.shown && (
                       <PriceField
                         id="limit-price"
                         label={showBracket ? 'Entry limit (optional)' : 'Limit price'}
                         value={limitPrice}
                         onChange={setLimitPrice}
-                        {...(displayPrice !== undefined && parsedLimit > 0 && {
-                          deltaVsLast: { last: displayPrice, value: parsedLimit },
+                        {...(displayPrice !== undefined && fields.limitPrice.price !== null && {
+                          deltaVsLast: { last: displayPrice, value: fields.limitPrice.price },
                         })}
-                        invalid={limitPriceRequired && limitPrice.length > 0 && !(parsedLimit > 0)}
+                        error={fields.limitPrice.error}
                       />
                     )}
-                    {showStopPrice && (
+                    {fields.stopPrice.shown && (
                       <PriceField
                         id="stop-price"
                         label="Stop price"
                         value={stopPrice}
                         onChange={setStopPrice}
-                        {...(displayPrice !== undefined && parsedStop > 0 && {
-                          deltaVsLast: { last: displayPrice, value: parsedStop },
+                        {...(displayPrice !== undefined && fields.stopPrice.price !== null && {
+                          deltaVsLast: { last: displayPrice, value: fields.stopPrice.price },
                         })}
-                        invalid={stopPrice.length > 0 && !(parsedStop > 0)}
+                        error={fields.stopPrice.error}
                       />
                     )}
                   </div>
@@ -632,22 +580,15 @@ export function TradeOrderDialog({
                       label="Take profit"
                       value={takeProfitPrice}
                       onChange={setTakeProfitPrice}
+                      error={fields.takeProfitPrice.error}
                     />
                     <PriceField
                       id="sl-price"
                       label="Stop loss"
                       value={stopLossPrice}
                       onChange={setStopLossPrice}
+                      error={fields.stopLossPrice.error}
                     />
-                    {parsedTP > 0 &&
-                      parsedSL > 0 &&
-                      (tradeDirection === 'buy' ? parsedTP <= parsedSL : parsedTP >= parsedSL) && (
-                        <p className="col-span-2 text-xs text-loss">
-                          {tradeDirection === 'buy'
-                            ? 'Take profit must be greater than stop loss for a long bracket.'
-                            : 'Take profit must be less than stop loss for a short bracket.'}
-                        </p>
-                      )}
                   </div>
                 )}
 
@@ -658,10 +599,10 @@ export function TradeOrderDialog({
                     disabled={termRowDisabled}
                     {...(termRowDisabled && { reason: 'Not used for market orders' })}
                   >
-                    <Pill active={term === 'DAY'} disabled={termRowDisabled} onClick={() => setTerm('DAY')}>
+                    <Pill active={timeInForce === 'day'} disabled={termRowDisabled} onClick={() => setTimeInForce('day')}>
                       Day
                     </Pill>
-                    <Pill active={term === 'GTC'} disabled={termRowDisabled} onClick={() => setTerm('GTC')}>
+                    <Pill active={timeInForce === 'gtc'} disabled={termRowDisabled} onClick={() => setTimeInForce('gtc')}>
                       Good til canceled
                     </Pill>
                   </PillRow>
@@ -674,7 +615,7 @@ export function TradeOrderDialog({
                 <div className="rounded-md border border-hairline-strong bg-panel font-mono">
                   <SummaryRow
                     label="Price per share"
-                    value={displayPrice !== undefined ? formatUSD(displayPrice) : '—'}
+                    value={ticket.unitPrice !== undefined ? formatUSD(ticket.unitPrice) : '—'}
                   />
                   <SummaryRow label="Quantity" value={String(effectiveQuantity)} />
                   <SummaryRow label="Commission" value={formatUSD(COMMISSION_USD)} />
@@ -682,7 +623,7 @@ export function TradeOrderDialog({
                     label="Total"
                     value={
                       <span>
-                        {displayPrice !== undefined ? formatUSD(total) : '—'}
+                        {ticket.total !== undefined ? formatUSD(ticket.total) : '—'}
                         <sup>*</sup>
                       </span>
                     }
@@ -691,7 +632,7 @@ export function TradeOrderDialog({
                   />
                 </div>
                 <p className="text-right text-[10px] uppercase tracking-[0.14em] text-muted">
-                  * Estimate at current quote price
+                  * {ESTIMATE_BASIS_NOTE[tradeDirection][ticket.priceBasis]}
                 </p>
               </section>
             </>
@@ -733,17 +674,17 @@ export function TradeOrderDialog({
   );
 }
 
-function labelForType(t: PriceType): string {
+function labelForType(t: OrderType): string {
   switch (t) {
-    case 'MARKET':
+    case 'market':
       return 'Market';
-    case 'LIMIT':
+    case 'limit':
       return 'Limit';
-    case 'STOP':
+    case 'stop':
       return 'Stop';
-    case 'STOP_LIMIT':
+    case 'stop_limit':
       return 'Stop limit';
-    case 'BRACKET':
+    case 'bracket':
       return 'Bracket';
   }
 }
@@ -870,14 +811,15 @@ const PriceField = memo(function PriceField({
   value,
   onChange,
   deltaVsLast,
-  invalid,
+  error,
 }: {
   id: string;
   label: string;
   value: string;
   onChange: (v: string) => void;
   deltaVsLast?: { last: number; value: number };
-  invalid?: boolean;
+  /** The rule the typed value breaks, from the ticket; shown in place of the delta. */
+  error: string | null;
 }) {
   return (
     <div className="rounded-md border border-hairline-strong bg-panel px-3 py-2.5">
@@ -895,8 +837,8 @@ const PriceField = memo(function PriceField({
         onChange={(e) => onChange(e.target.value)}
         className="mt-1 h-auto border-0 bg-transparent p-0 font-mono !text-lg font-bold focus-visible:ring-0"
       />
-      {invalid && <p className="mt-1 text-[10px] text-loss">Must be greater than 0</p>}
-      {!invalid && deltaVsLast && (
+      {error !== null && <p className="mt-1 text-[10px] text-loss">{error}</p>}
+      {error === null && deltaVsLast && (
         <DeltaVsLast last={deltaVsLast.last} value={deltaVsLast.value} />
       )}
     </div>
@@ -997,15 +939,21 @@ const AllocationBar = memo(function AllocationBar({
 const PositionCompare = memo(function PositionCompare({
   current,
   after,
+  priced,
+  afterCostKnown,
 }: {
   current: PositionSnapshot;
   after: PositionSnapshot;
+  /** False without a market price: both positions' values are then unknown. */
+  priced: boolean;
+  /** False while the price the new shares cost is unknown: a buy sized at a missing quote. */
+  afterCostKnown: boolean;
 }) {
   return (
     <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-3">
-      <PositionCard label="Current" snapshot={current} />
+      <PositionCard label="Current" snapshot={current} priced={priced} costKnown />
       <div className="flex items-center justify-center text-muted">→</div>
-      <PositionCard label="After" snapshot={after} highlight />
+      <PositionCard label="After" snapshot={after} priced={priced} costKnown={afterCostKnown} highlight />
     </div>
   );
 });
@@ -1013,10 +961,14 @@ const PositionCompare = memo(function PositionCompare({
 const PositionCard = memo(function PositionCard({
   label,
   snapshot,
+  priced,
+  costKnown,
   highlight = false,
 }: {
   label: string;
   snapshot: PositionSnapshot;
+  priced: boolean;
+  costKnown: boolean;
   highlight?: boolean;
 }) {
   return (
@@ -1039,9 +991,9 @@ const PositionCard = memo(function PositionCard({
       <CompareRow label="Shares" value={String(snapshot.shares)} />
       <CompareRow
         label="Avg cost"
-        value={snapshot.shares > 0 ? formatUSD(snapshot.avgCost) : '—'}
+        value={snapshot.shares > 0 && costKnown ? formatUSD(snapshot.avgCost) : '—'}
       />
-      <CompareRow label="Value" value={formatUSD(snapshot.value)} bold />
+      <CompareRow label="Value" value={priced ? formatUSD(snapshot.value) : '—'} bold />
     </div>
   );
 });

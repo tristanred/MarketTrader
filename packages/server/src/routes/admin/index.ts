@@ -5,6 +5,7 @@ import type { SystemSettingsService } from '../../services/system-settings.js';
 import type { ConfigOverridesService } from '../../services/config-overrides.js';
 import type { OrderAnnouncer } from '../../services/order-announcer.js';
 import type { Limits } from '../../limits/index.js';
+import type { GameLifecycle } from '../../services/game-lifecycle.js';
 import { adminUsersRoutes } from './users.js';
 import { adminGamesRoutes } from './games.js';
 import { adminPortfoliosRoutes } from './portfolios.js';
@@ -21,6 +22,7 @@ import { adminLimitsRoutes } from './limits.js';
  *
  * `configOverrides` backs `/admin/config` and must be the service that loaded
  * this app's runtime config, so an override lands on the config the app reads.
+ * `lifecycle` backs the game routes' status transitions.
  * `limits` and `wsConnectionCount` back `/admin/limits` and
  * `/admin/users/:id/limits`; the counter reads the live socket registries.
  *
@@ -34,11 +36,12 @@ export function adminRoutes(
   configOverrides: ConfigOverridesService,
   limits: Limits,
   wsConnectionCount: (userId: string) => number,
+  lifecycle: GameLifecycle,
   announcer: OrderAnnouncer,
 ) {
   return async function (app: FastifyInstance): Promise<void> {
     await app.register(adminUsersRoutes(db));
-    await app.register(adminGamesRoutes(db, announcer));
+    await app.register(adminGamesRoutes(db, lifecycle, announcer));
     await app.register(adminPortfoliosRoutes(db, provider));
     await app.register(adminTradesRoutes(db, provider, announcer));
     await app.register(adminSystemRoutes(db, systemSettings));

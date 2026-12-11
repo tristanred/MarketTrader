@@ -19,7 +19,8 @@ User picks a username and password. JWT token returned. No email required (MVP).
 
 ### 2. Create a game
 - Set a name, start date, end date, and starting balance (e.g. $100,000)
-- Game status: `pending` until start date, `active` during the trading window, `ended` after end date
+- The end date must be in the future (`POST /games` answers 400 otherwise). A start date in the past is accepted and the game starts at once, which is how "start now" works
+- Game status: `pending` until start date, `active` during the trading window, `ended` after end date. The status is derived from the dates and written by `GameLifecycle` (`services/game-lifecycle.ts`) whenever something observes the game: a request that reports or checks it, or the pending-orders worker's sweep on every tick
 - While `pending`, members can open the game page to research symbols and see who has joined. It shows when the game starts with a countdown, the status strip reads NOT STARTED rather than a day count, and the Buy/Sell buttons stay disabled. The page polls `GET /games/:id`, and re-reads it when the tab regains focus, and unlocks by itself when the server reports `active`; the server still refuses early trades with `GAME_NOT_ACTIVE`
 - Choose public (listed for everyone) or private (invite-only); public is the default
 - Share the invite link from the game info modal
@@ -29,7 +30,7 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Anyone with an invite code can enter it under "Join with code" in the games-list menu instead of following the link. The dialog takes a bare code (case, spaces and dashes don't matter) or a pasted `/join/:code` link, then opens the same `/join/:code` page so the game is shown before the viewer joins. Nothing is joined from the dialog itself
 - Public games can also be joined directly by raw ID; private games require the current invite code (validated server-side on join, not just at lookup) — a public listing seen before the game went private does not grant access
 - Balance starts fresh even if the game has been running
-- Joining is rejected once the game has ended
+- Joining is rejected once the game has ended (409). Join brings the status up to date first, so a game whose end date has just passed is refused even if nothing had marked it ended yet. Per-user seat quotas run after every refusal the game itself gives, just before the seat insert
 
 ### 4. Trade
 - Search for a stock or ETF ticker (e.g. "AAPL", "QQQ"). Yahoo search keeps quote types `EQUITY` and `ETF` only (mutual funds price once a day at NAV, indices are not tradable, crypto trades outside market hours), and the dropdowns mark ETF rows with an ETF badge (`assetType` on `StockSearchResult`). Discover movers stay equities only
@@ -37,15 +38,51 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Server fetches current price, validates (enough cash to buy, enough shares to sell), executes immediately
 - Balance and portfolio updated atomically
 
+**The order ticket** (`frontend/src/lib/orderTicket.ts`, no React) holds the trade dialog's rules;
+`TradeOrderDialog` only renders what it returns. It takes the position view's `MarketPrice | null`
+and the shares no open sell holds, and decides Max, Total, the dollar Amount, the allocation bar,
+which price fields are valid, and the request body. A buy is sized and priced at the price the
+server reserves cash at; a sell, which holds shares rather than cash, is estimated at the price it
+fills at or better:
+
+| Order | Price a buy is sized at | A sell is estimated at | A sell is capped by |
+|---|---|---|---|
+| Market (filled now, or queued while closed) | the quote | the quote | shares owned − shares in open sells |
+| Limit, stop-limit | the limit | the limit | the same |
+| Stop | the stop | the quote (it sells at the market once triggered) | the same |
+| Bracket | the entry limit, or the quote for a market entry | the same as a buy | the same |
+
+With no market price, an order whose price column reads "the quote" has nothing to be sized or
+estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, and
+a market or stop sell is still sized from its shares but shows no figure. Every other order is
+sized, totalled and submittable from the price the player typed, exactly as with a quote, since the
+server reserves it there without one; only what needs the market price is withheld — the
+positions' Value, the allocation bar and the distance of a typed price from the last price. A cost
+basis is never used in place of the quote. The dialog's REST quote query is skipped only while the
+game socket is live and has ticked the symbol; in any other socket state it polls, so a tick kept
+through a reconnect can be replaced. Max is
+the largest quantity the server's own `price × quantity > cash` test accepts, in the same
+floating-point arithmetic. `packages/shared/fixtures/order-reservation-cases.json` is one table
+read by a server route test and the ticket's test, so a change to what the server reserves fails
+one of them until the table and the ticket follow. Field errors name the rule broken; a bracket's
+take profit must be above its stop loss on a buy and below it on a sell, the only ordering
+`validateWorkingOrderShape` checks (it does not compare either with the entry). A market order is
+sent without a term. The confirmation is built from the response alone: a fill at the price and
+quantity the server filled, a resting order at the prices it stored, a queued order with the cash
+it held.
+
 ### 5. Monitor portfolio
-- View current holdings with unrealized P&L
+- View current holdings with unrealized P&L; a holding whose price cannot be fetched is shown at cost, with no price and no P&L (see *Pricing a holding*)
 - View trade history
 - See leaderboard ranking in real-time
 
 ### 6. Game ends
-- Status flips to `ended` at `endDate`
+- Status flips to `ended` at `endDate`, at the latest on the next pending-orders tick (`PENDING_ORDERS_TICK_MS`), even if nobody opens the game
+- Orders still open are cancelled (`GAME_ENDED`) and their cash and shares released, first in the finale and then, for any it missed, by every pending-orders tick (see *Open orders*)
+- The finale runs once, in whichever caller wins the guarded status write: the open-order cancel, a final portfolio snapshot, the final ranking, the day-counter flush, then `game.ended` (which awards the end-of-game achievements). It runs after the write commits, so it is at-most-once: a crash in between loses it, and nothing re-runs it
 - Final leaderboard snapshot is preserved
 - No more trades accepted
+- `ended` is final. An admin can end a game early (`POST /admin/games/:id/status` with `ended`), which runs the same finale. Leaving `ended` is refused with 409 `game_ended`; forcing `pending` or `active` against what the dates say is refused with 409 `status_contradicts_dates` (edit the dates instead). An admin date edit that puts the end in the past ends the game at once, with its finale. `POST /admin/games/:id/reset` wipes trading but leaves the status and the finale's rows (snapshots, stats, achievements), so it does not reopen an ended game
 
 ---
 
@@ -89,8 +126,8 @@ to another order.
   asserts it after every order test.
 - **One writer.** Every insert, update and delete on `portfolios` is in
   `services/holdings.ts` (`reserveShares`, `releaseShares`,
-  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`),
-  as guarded relative writes inside the caller's transaction. A row is deleted
+  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`,
+  `repriceBuyInHolding`), as guarded writes inside the caller's transaction. A row is deleted
   only there, when `quantity` reaches 0, together with the position's
   `position_high_water` marks.
 - **Fills.** A sell reads cost basis and open date from the row its own write
@@ -116,6 +153,139 @@ puts them back once, from the player's executed trades, and records that it ran
 in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
+
+### Cash and what an open order holds
+
+`game_players.cash_balance` is the cash a player can spend now. ADR-021 gives it
+one writer, `services/cash.ts`, as ADR-020 does for holdings:
+
+- **Relative, guarded writes.** `debitCash` takes an amount only where the
+  balance still covers it (`INSUFFICIENT_FUNDS` otherwise), `creditCash` adds
+  one; both run inside the caller's transaction. The absolute writes are
+  `resetGameCash` (`GameLifecycle.reset`, which deletes the players' trades and
+  holdings in the same transaction) and `setCashBalance` (the admin's chosen
+  balance). A seat's starting balance is part of the insert that creates it.
+- **What an open order holds** moves through `services/order-reservation.ts`. A
+  resting buy takes its `reservedCash` out of the balance at placement, a resting
+  sell raises the holding's `reserved_quantity`; a bracket's take-profit and
+  stop-loss legs take nothing. `reserveForOrder` runs right after the order's
+  insert, on the row it returned, so it debits the stored figure (rounded to the
+  cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
+  `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
+  order reserved, so a fill below the reserved price refunds the difference.
+- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
+  take the cash row, then the holding, then the existing `trades` row being
+  flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,
+  then the holdings, then resets the cash, so on Postgres it can deadlock with a
+  concurrent fill in that game (one transaction is aborted; no money moves).
+- **Test invariant.** `expectCashInvariant` replays a player's balance from the
+  starting cash, executed trades and open buys after the order and admin tests.
+
+**Admin trade edits.** `POST /admin/trades/:id/reverse` undoes an executed
+trade's cash and shares (`reverseFill`); `PATCH /admin/trades/:id/price` moves
+cash by the price difference and, for a buy, re-derives the holding's average
+cost by replaying the position's executed trades at the new price. Both read
+the balance and holding inside their transaction and are guarded on the trade's
+status and price, so a reversal and an edit that race cannot both apply: the
+loser answers 409 `race_lost`. A buy edit on a holding that is not what its
+trades replay to (an admin share grant or removal, or a cost basis from before
+v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
+achievements are not re-derived, nor is the average after a reversal (*Known
+Gaps*).
+
+### Open orders
+
+An order that does not fill at once is a `trades` row in one of two open
+statuses: `working` (limit, stop, stop-limit and bracket orders, placed by
+`services/working-order.ts`) or `pending` (a market order placed while the
+market is closed, placed by `services/pending-trade.ts`). "Open" is defined once,
+`orderIsOpen` in `services/open-order.ts`. Everything after placement is one
+module, `services/order-lifecycle.ts`, for both statuses:
+
+- **Cancel.** `cancelOpenOrder` gives back what the order holds
+  (`releaseOrderHold`) and flips it in one transaction, guarded on the row still
+  being open; a bracket entry takes its legs with it (`PARENT_CANCELLED`). A
+  cancel and a fill that race are both guarded flips: whichever commits second
+  rolls back, so nothing is released or paid twice. Both player routes —
+  `DELETE /games/:id/trades/:tradeId` and `DELETE /games/:id/trades/pending/:id`
+  — cancel any open order of the caller's, whichever status it is in; each keeps
+  its own 404 body, and they share one `orderCancels` budget. The admin cancel and
+  bulk cancel go through the same function.
+- **Sweep.** Each pending-orders tick, while the market is open,
+  `sweepOpenOrders` fills every open order of a game that is `active` and before
+  its end date: pending orders first, at the current quote, then working orders
+  whose trigger is met (a bracket leg once its entry has filled). Every fill goes
+  through `fillOpenOrder`, and filling a bracket leg cancels its sibling in the
+  same transaction (`OCO_SIBLING_FILLED`) — for an admin force-execute as for the
+  worker. An order the player can no longer cover is cancelled
+  (`INSUFFICIENT_FUNDS_AT_SETTLE` / `_AT_FILL`, `INSUFFICIENT_SHARES_AT_…`); any
+  other failure is reported and the order stays open for the next tick. Quotes
+  come through the batch `getQuotes` path, at most `PRICE_POLLER_MAX_SYMBOLS`
+  symbols per tick; past that, a rotation takes the rest on the following ticks.
+- **Expiry.** `expireDayOrders` cancels every open order past its `expiresAt`
+  (`TIF_EXPIRED`), market open or not.
+- **Game end.** An ended game holds no open orders: `GameLifecycle.finish`
+  cancels them (`GAME_ENDED`) before the final snapshot, and each tick cancels any
+  that are still open in an ended game, so a failed or skipped finale, and games
+  that ended before this rule, are cleaned up within a tick.
+- **Market status unknown means closed**, on the trade route as in the worker.
+  In `pending` market-hours mode an order placed while the status cannot be read
+  is queued (202 with the pending order) and settles at the next confirmed open;
+  in `disabled` mode it is refused (409 `MARKET_CLOSED`).
+- **Admin force-execute** (`POST /admin/trades/:id/force-execute`) fills an open
+  order now, at the quote or an override price, through `fillOpenOrder`. It is
+  refused with 409 `game_not_active` when the game's dates say it is not running,
+  and with 409 `bracket_entry_not_filled` for a take-profit or stop-loss leg
+  whose entry has not filled.
+
+### Pricing a holding
+
+A position always has a carrying value, but a number is only called a price if
+it is one. `loadPlayerPortfolio` (`services/portfolio.ts`) quotes every held
+symbol and gives each `EnrichedHolding` a `priceStatus`:
+
+- **`live`** — a fresh quote.
+- **`delayed`** — `CachedProvider` served a recent cached quote because the
+  upstream is rate-limiting (`StockQuote.stale`). A real market price: it values
+  the holding and its P&L, and the UI labels it "Delayed".
+- **`unavailable`** — the quote failed with a `StockProviderError`. The holding
+  is carried at its average cost (`currentPrice = avgCostBasis`, `marketValue =
+  quantity × avgCostBasis`, P&L 0) so `totalValue` does not collapse, but that
+  figure is not a price. The UI shows "—" and "No quote" where the price would
+  be, marks the value "at cost", shows P&L as "—", and adds a note under any
+  total that carries such a holding. Nothing sizes, estimates or caps an order
+  from it. Any error other than `StockProviderError` propagates.
+
+Both portfolio reads declare `playerPortfolioSchema` (`routes/_common-schemas.ts`)
+as their response schema, so the field and its meaning are in the OpenAPI
+contract.
+
+**The position view** (`frontend/src/lib/positionView.ts`, hook
+`hooks/usePositionView.ts`) is the one place the frontend joins a holding with
+prices. Of the market-price sources — the symbol's live WebSocket tick, the REST
+quote, REST details and the holding's server price — the one this browser
+observed most recently wins: a tick's time is when `liveStore` applied the
+frame (`observedAt`), a query's is its `dataUpdatedAt` (the portfolio query's
+for the holding's server price), and server timestamps are never compared with
+client ones. Ties, and sources passed without a time (which count as oldest),
+fall back to the order tick, quote, details, server price. This matters while
+the game socket is down: the store keeps its last tick through a reconnect, and
+a quote or portfolio refetched since then must not lose to it, so the holdings
+rail, the portfolio total and the quote strip agree. While the socket is live, a
+portfolio refetched after a tick (after a trade, say) prices the holding until
+the next tick, a few seconds at most. The holding's server price takes part only
+when the server quoted it (`priceStatus` `live` or `delayed`); a holding carried
+at cost is never a price, however recent. Each source carries its own staleness,
+so `delayed` follows whichever won. The result is a
+`MarketPrice | null` and a `Position` that is either `valuedAt: 'market'` (with
+P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller cannot trade on a carrying
+value without a type error or an explicit null check.
+The holdings rail, the arena quote strip and portfolio total, the quote window,
+the trade dialog and the admin portfolio view all read prices through it.
+
+The leaderboard, portfolio snapshots and the final ranking value holdings from
+`stock_price_cache` instead, with their own silent cost-basis fallback (see
+*Known Gaps*).
 
 ### Watchlist symbol notes
 
@@ -287,8 +457,8 @@ override is a `system_settings` row keyed `config.override.<KEY>`, audited as
 `system.config.override` / `system.config.reset`, applied from the next read, re-applied at boot
 (which logs a warning listing them), and wins over the environment until reset. A wait already in
 progress finishes first: an active rate-limit backoff or login lockout keeps its expiry. Worker
-intervals are the exception — `startIntervalWorker` re-reads its interval at least every 10 s, so
-lowering one takes effect within that window. Override bounds are
+intervals are the exception — `startIntervalWorker`, which every `BackgroundWork` loop runs on,
+re-reads its interval at least every 10 s, so lowering one takes effect within that window. Override bounds are
 tighter than environment parsing so a mis-click cannot, say, set a 1 ms cache TTL. Restart-only
 options are read-only and say why. The panel also shows the bundle's `VITE_*` build-time values.
 
@@ -323,9 +493,10 @@ Every abuse control is a **limit** with a key (`LimitKey`, `packages/shared/src/
 - Trades, cancels and code lookups: `@fastify/rate-limit`, keyed per user, sized by the resolver (`rateLimitFor`). The two cancel routes share one `app.rateLimit` handler, so they draw on one budget.
 - API requests: the in-memory `UsageTracker`, from a global `preHandler`.
 - `subscribe` frames: a per-user `SlidingWindowCounter` inside the `/games/:id/live` route, shared across that user's sockets.
-- Quotas and the game/watchlist caps: `limits.enforcer.enforce(...)`, counting the real rows (`limits/quota-counts.ts`).
-- Stock analyses: `limits.enforcer.enforceFor(...)` over the user's `ok` rows in `stock_analyses`. It runs with no transaction, while the user is marked busy for the whole generation (ADR-019).
-- Open orders: `assertOpenOrderCapacity` inside the order's transaction, with the resolver's max, on both the working and the pending path.
+- Every key has one entry in `LIMIT_COUNTS` (`limits/quota-counts.ts`) saying how it is counted. Enforcement and the admin usage figure both read it, so they cannot drift apart.
+- Quotas and the game/watchlist caps: `limits.enforcer.enforceCount(request, key, reader, ids)`, which counts the real rows through the key's entry and takes `Retry-After` from the oldest row still in the window. The watchlist caps count and insert under a per-user `KeyedLock`, as registration does per address. Game create and join are enforced just before the insert, with no lock (one user racing their own requests can overshoot by one).
+- Stock analyses: `limits.enforcer.enforceCountFor(...)` over the user's `ok` rows in `stock_analyses`. It runs with no transaction, while the user is marked busy for the whole generation (ADR-019).
+- Open orders: `assertOpenOrderCapacity` inside the order's transaction, with the resolver's max, on both the working and the pending path. It counts through the `openOrders` entry but checks `open + rows to insert`, because a bracket inserts three.
 - Sockets: `admitConnection` (`ws/limits.ts`) against both live registries at upgrade.
 
 **How a refusal looks:**
@@ -343,7 +514,7 @@ Every abuse control is a **limit** with a key (`LimitKey`, `packages/shared/src/
 - `GAME_MAX_START_DELAY_DAYS`
 - `GAME_MAX_PLAYERS` (409 `GAME_FULL`)
 
-The first three are checked on `POST /games` (400 `{ error }`, an input error rather than `LIMIT_EXCEEDED`); the player cap is checked on join (409 `GAME_FULL`). Admin edits through `PATCH /admin/games/:id` and admin seating are not checked.
+The first three are checked on `POST /games` (400 `{ error }`, an input error rather than `LIMIT_EXCEEDED`), together with the rule that the end date is in the future; the player cap is checked on join (409 `GAME_FULL`). Admin edits through `PATCH /admin/games/:id` and admin seating are not checked.
 
 `/games/browse` is paginated. `/public/featured-games` only considers public games with at least two players; it takes the newest qualifying active games, then orders them by the mean percentage return of their top entries, so a huge starting balance cannot buy the top slot on the login page.
 
@@ -355,7 +526,7 @@ The first three are checked on `POST /games` (400 `{ error }`, an input error ra
   - the top consumers over 24 h or 7 d, by requests or by denials
   - every active override
 - Each user's admin page has a "Limits & usage" card:
-  - effective limit, basis, and usage. `used` is null where it cannot be attributed to the user: the plugin-backed rates (trades, cancels, code lookups), `wsSubscribes`, and the per-IP registration quota. `apiRequests` is the only rate with a value.
+  - effective limit, basis, and usage. `used` is the count enforcement reads (`usedBy`), one query per key. A per-game or per-list cap shows its fullest scope, and open orders count only games still running, since an ended game refuses every order. `used` is null where no count can be read: the plugin-backed rates (trades, cancels, code lookups), `wsSubscribes`, and the per-IP registration quota for an account with no recorded registration address. `apiRequests` is the only rate with a value.
   - the override editor
   - the registration IP, with the other accounts registered from it
   - 7-day request volume by route
@@ -406,7 +577,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 3. **No fractional shares.** Quantity must be a positive integer.
 4. **Cash balance must cover the purchase.** `quantity × price ≤ cashBalance` must hold at execution time.
 5. **Trades only accepted while game is `active`.** Rejected with 409 if the game is `pending` or `ended`.
-6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back.
+6. **Portfolio value** = `cashBalance + Σ(quantity × currentPrice)` for all holdings, plus the cash open buy orders took out of `cashBalance` at placement (`reservedCash`). Shares held by open sell orders are still in the holding and are valued there — never add open sells back. A holding whose quote cannot be fetched is carried at average cost and marked `priceStatus: 'unavailable'`; that figure is never shown as a price or used to size an order.
 7. **Leaderboard rank** = descending order of portfolio value.
 
 ---
@@ -415,15 +586,33 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 The server maintains a set of "watched symbols" per active game (union of all symbols any player holds). A price polling loop (configurable interval, default 5s) fetches prices for all watched symbols and broadcasts `price_update` events to all connected clients in that game's WebSocket channel.
 
-After each trade, the server rebroadcasts a `leaderboard_update` event recalculated with the latest prices.
+After a trade, the server broadcasts a `leaderboard_update` event recalculated with the latest prices — from the trade route at most once per second per game, and from the settler once per game it touched in a tick. An admin force-execute broadcasts the fill but no `leaderboard_update`.
+
+### Live updates in the browser
+
+What a game event does to the browser's caches is decided in one function, `applyGameEvent` (`packages/frontend/src/api/game-events.ts`). The game socket hands it every frame except `price_update` (which goes to `liveStore`) and `error`; the trade mutations hand it their own confirmed outcome as the event it amounts to — a fill as `trade_executed`, a resting or queued order as `order_placed`, a cancel as `order_cancelled` — as soon as the request succeeds, so the screen does not depend on the socket being up. The socket's later echo of the same outcome only marks the same entries stale again.
+
+| Event | Viewer's own | Another player's |
+|---|---|---|
+| `leaderboard_update` | writes the standings into the game-detail cache (restarting a game GET already in flight), marks this game's leaderboard history stale | same |
+| `trade_executed` | open orders (working, pending), trade history, portfolio, game detail | nothing |
+| `order_placed`, `order_cancelled` | open orders (working, pending), portfolio, game detail | ignored |
+| `order_triggered` | working orders, plus a "Stop triggered" toast | ignored |
+| `achievement_unlocked` | every achievement view of this game | same |
+
+The standings live in the game-detail query cache that `LeaderboardPanel` reads; `liveStore` holds prices only. The leaderboard moves on fills, through the `leaderboard_update` that follows them, not on every price tick. The standalone leaderboard page (`/games/:id/leaderboard`) does not open the game socket and refreshes only when it refetches.
+
+Order events are private to the order's owner. The server still broadcasts them to the whole game with the owner's `playerId`; the client ignores one that names another player — no cache effect, no toast — and nothing in the UI shows another player's resting orders. A server change will send them to the owner's sockets only (fills stay game-wide). Each socket's frames apply only to the game it was opened for, and each trade mutation applies its outcome to the game it was sent for, even when the player has switched games before the answer arrives.
 
 ### Connection lifecycle
 
 The server pings every connected socket every `WS_HEARTBEAT_INTERVAL_MS` (default 30s) and terminates any client that missed the previous round trip. This keeps an idle socket from being reaped unannounced by a reverse proxy or NAT table, and clears peers that disappeared without a close frame.
 
-Both browser hooks (`useGameSocket`, `useIndicesSocket`) reconnect through `ReconnectController` in `packages/frontend/src/lib/reconnect.ts`: exponential backoff from 1s to a 30s ceiling, jittered into the lower half of each window, and capped at 10 consecutive attempts. The attempt counter clears only once a connection has stayed open for 30s — clearing it on `open` instead pins a socket that opens and immediately drops to the base delay forever, which is what produced ~15k reconnects/day on the self-hosted instance (issue #27).
+Both browser sockets — `useGameSocket` on `/games/:id/live` and `useIndicesSocket` on `/ws/live` — run on one module, `openLiveSocket` in `packages/frontend/src/lib/liveSocket.ts` (mounted through `useLiveSocket`). It owns the authenticated connect, close classification, the refresh-or-backoff decision, resume, and connection status; the hooks keep their path, channel and frame handling. It reconnects through `ReconnectController` in `packages/frontend/src/lib/reconnect.ts`: exponential backoff from 1s to a 30s ceiling, jittered into the lower half of each window, and capped at 10 consecutive attempts. The attempt counter clears only once a connection has stayed open for 30s — clearing it on `open` instead pins a socket that opens and immediately drops to the base delay forever, which is what produced ~15k reconnects/day on the self-hosted instance (issue #27).
 
-Once the attempt budget is spent the hook stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
+Once the attempt budget is spent the socket stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
+
+A 1008 close on a socket open for at least 5s means the access token expired: the socket refreshes the token instead of reconnecting, and a new socket opens on the new one. The game's live prices in `liveStore` belong to the game, not to one socket: it is kept through a reconnect or a token renewal, with the pill showing the connection state, and cleared only when the player switches game or leaves the page. A frame handler that throws is reported to PostHog error tracking once; the socket stays open and keeps handling frames.
 
 ### Price chart
 
@@ -457,6 +646,15 @@ These are candidates for future design cycles. None are committed.
 
 ## Known Gaps
 
+### The leaderboard values an unquoted holding at cost without saying so
+
+`computeLeaderboard` (`services/leaderboard.ts`), and through it the portfolio
+snapshot worker and the final ranking at game end, prices each holding from its
+`stock_price_cache` row whatever the row's age, and falls back to
+`avgCostBasis` when there is no row. Neither case is marked. The portfolio
+endpoint labels the same situation (*Pricing a holding*); the leaderboard does
+not yet.
+
 ### Open orders are capped per game-player
 
 `LIMIT_OPEN_ORDERS_PER_PLAYER` (live, default 50, overridable per user) caps `working` + `pending` rows per
@@ -481,9 +679,9 @@ or scoping the open-order set — changes poller semantics and is left for its o
 ### Day orders are the default time-in-force
 
 `timeInForce` defaults to `day`, so a client that omits it gets an order that dies at the next
-session close. (Until 2026-10 the pending-orders worker — which runs `expireDayOrders` and
-`evaluateTriggers` — started only in `pending` market-hours mode, so on a default `instant`
-server resting orders never filled or expired. It now runs in every mode.)
+session close. (Until 2026-10 the pending-orders worker — which expires and fills resting
+orders — started only in `pending` market-hours mode, so on a default `instant` server resting
+orders never filled or expired. It now runs in every mode.)
 
 ### Order symbol validation fails open when the provider is unavailable
 
@@ -492,9 +690,10 @@ server resting orders never filled or expired. It now runs in every mode.)
 upstream fetch. `RATE_LIMITED` and other provider errors deliberately do NOT
 reject — a provider outage must not block trading. The tradeoff is real and
 one-sided: during a rate-limit window, junk symbols can still be stored, and a
-GTC order gets no `expiresAt`, so those rows are immortal. The price-poller leg
-is bounded by `PRICE_POLLER_MAX_SYMBOLS`, but `evaluateTriggers` fetches one
-symbol at a time with no cap.
+GTC order gets no `expiresAt`, so those rows are immortal (until the game
+ends, which cancels them). The price poller and the order sweep each quote at
+most `PRICE_POLLER_MAX_SYMBOLS` symbols per tick, so such rows cost a share of
+that budget, not an unbounded fetch.
 
 Not implemented from the finding's own list: negative caching of
 `SYMBOL_NOT_FOUND`, cancel-after-N-consecutive-failures, a minimum reservation
@@ -508,13 +707,51 @@ NYSE half-day early closes. A day order placed the day after Thanksgiving
 expires roughly three hours late. Bounded and documented at the call site;
 fixing it means teaching the market calendar about early closes.
 
-### Ended games depend on a status write to seal off
+### Admin trade edits leave statistics and achievements as they were
 
-`settlePendingTrades` and `evaluateTriggers` both refuse to fill orders in games
-whose status is not `active`. Nothing sweeps `games.status` on a timer —
-`recomputeGameStatus` runs only from route handlers — so a game whose end date
-has passed but which nobody has requested still reads `active` and its queued
-orders can still fill. Ranking-neutral today; a scheduled sweeper would close it.
+`TODO(admin-trade-edit-derived-values)`. `POST /admin/trades/:id/reverse` and
+`PATCH /admin/trades/:id/price` move cash and shares and, for a buy price edit,
+re-derive the holding's average cost (*Cash and what an open order holds*).
+Three derived things are not brought back in line:
+
+- **`game_player_stats`.** The trade counts, volume, realized P&L, win/loss
+  counts, streaks, extremes and per-day counters are accumulated once per fill
+  and never rebuilt. A reversed sell of 10 bought at 90 and sold at 150 still
+  counts 2 trades, 2,400 of volume and 600 of realized P&L; editing that sell
+  to 130 and the buy to 100 still shows 600 where 300 is right. There is no
+  recompute to call: the trade row does not store a sell's realized P&L, the
+  streaks and extremes cannot be decremented, and a rebuild from trades would
+  also rewrite the zero P&L that pre-v1.5.0 order fills deliberately keep
+  (ADR-020). The fix is a per-player rebuild that replays executed trades
+  through the same arithmetic as `applyTradeStats` / `applyPositionCloseStats`,
+  run in the admin action's transaction, with an owner decision on whether old
+  fills may be re-scored.
+- **Average cost after a reversal.** Reversing one buy of a multi-lot position
+  leaves its price in the average (10 @ 100 + 10 @ 200, second reversed: 150
+  where 100 is right), and reversing a sell that closed a position re-opens it
+  at the sale price. Such a position no longer replays to its stored average,
+  so every later buy price edit on it is refused with `holding_history_mismatch`
+  and nothing an admin can do clears that. `repriceBuyInHolding`'s replay would
+  serve here too, but a reversal can leave a history the replay cannot order (a
+  sell earlier than any remaining buy), which needs its own refusal.
+- **Fills in the same millisecond.** The replay orders fills by `executedAt`,
+  then `placedAt`, then id. Two fills of one position that tie on both times
+  may replay in the wrong order; the check against the stored holding then
+  refuses the edit rather than write a wrong cost.
+- **Achievements.** Unlocks are permanent and progress counters only
+  increase, so a reversed or re-priced trade keeps any achievement it earned
+  (`first-sale`, the realized-P&L and streak achievements), and stale stats
+  can unlock more later.
+
+The skipped tests in `tests/routes/admin/trade-edit-derived-values.test.ts`
+state the expected values.
+
+### The status sweep scans the games table
+
+`sweepStatuses` is one query that returns only the games that are due, but
+`games` has no index on `status` or the dates, so the database scans the table
+on every tick. Harmless at the current size; an index on `(status, end_date)`
+would need a migration.
 
 ### Login throttle state is per-process
 

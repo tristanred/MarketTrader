@@ -9,8 +9,10 @@ import type { PlayerPortfolio } from '@markettrader/shared';
 import { recordAdminAction } from '../../services/admin-audit.js';
 import { loadPlayerPortfolio } from '../../services/portfolio.js';
 import { addShares, removeAvailableShares, SharesReservedError, wipeHoldings } from '../../services/holdings.js';
+import { setCashBalance } from '../../services/cash.js';
 import { TradeError } from '../../providers/index.js';
 import { AdminRefusal } from './refusal.js';
+import { errorResponseSchema, playerPortfolioSchema } from '../_common-schemas.js';
 
 const playerParams = z.object({ playerId: z.string() });
 
@@ -47,8 +49,11 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
       schema: {
         tags: ['Admin'],
         summary: 'Read a player\'s enriched portfolio (cash + holdings + live quotes).',
+        description:
+          'Same body as GET /games/:id/portfolio. A holding whose priceStatus is "unavailable" is carried at cost.',
         security: [{ bearerAuth: [] }],
         params: playerParams,
+        response: { 200: playerPortfolioSchema, 404: errorResponseSchema },
       },
     }, async (request, reply) => {
       const { playerId } = request.params;
@@ -75,25 +80,21 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
       const { cashBalance, reason } = request.body;
       const adminId = request.user.id;
 
-      const [existing] = await db
-        .select({ id: gamePlayers.id, cashBalance: gamePlayers.cashBalance })
-        .from(gamePlayers)
-        .where(eq(gamePlayers.id, playerId))
-        .limit(1);
-      if (!existing) return reply.status(404).send({ error: 'Player not found' });
-
-      await db.transaction(async (tx) => {
-        await tx.update(gamePlayers).set({ cashBalance }).where(eq(gamePlayers.id, playerId));
+      const before = await db.transaction(async (tx) => {
+        const previous = await setCashBalance(tx, playerId, cashBalance);
+        if (previous == null) return null;
         await recordAdminAction(tx, {
           adminUserId: adminId,
           action: 'portfolio.update_cash',
           targetType: 'portfolio',
           targetId: playerId,
-          before: { cashBalance: Number(existing.cashBalance) },
+          before: { cashBalance: previous },
           after: { cashBalance },
           metadata: reason ? { reason } : undefined,
         });
+        return previous;
       });
+      if (before == null) return reply.status(404).send({ error: 'Player not found' });
 
       return reply.status(204).send();
     });

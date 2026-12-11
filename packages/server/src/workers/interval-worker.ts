@@ -26,7 +26,7 @@ async function instrumentedTick(name: string, tick: () => Promise<void>): Promis
 /** Longest single wait, so a lowered interval is noticed without a restart. */
 export const RECHECK_MS = 10_000;
 
-/** A background loop with a graceful, awaitable stop. */
+/** A background loop with a graceful, awaitable stop. Its timer never holds the process open. */
 export interface IntervalWorker {
   /**
    * Clears the interval and resolves once any in-flight tick has finished, so
@@ -99,6 +99,9 @@ export function startIntervalWorker(
       }
       if (!stopped) schedule();
     }, wait);
+    // The HTTP server is what keeps a running app alive; a loop never should,
+    // or a caller that skips stop() hangs the process on exit.
+    handle.unref();
   };
   schedule();
   if (options.immediate) fire();

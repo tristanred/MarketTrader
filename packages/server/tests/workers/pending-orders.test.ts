@@ -3,7 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import type { Db } from '../../src/db/index.js';
 import { schema } from '../../src/db/index.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
@@ -15,6 +15,7 @@ import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { getMarks, updateMarks } from '../../src/services/position-high-water.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
 import { OrderAnnouncer } from '../../src/services/order-announcer.js';
+import { GameLifecycle } from '../../src/services/game-lifecycle.js';
 
 const START = 10_000;
 const HOUR_MS = 3_600_000;
@@ -29,8 +30,12 @@ describe('runPendingOrdersTick — every sell records the close', () => {
   let seeded: { db: Db; gamePlayerIds: string[] } | null = null;
 
   afterEach(async () => {
-    if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+    const checked = seeded;
     seeded = null;
+    if (checked) {
+      await expectReservationInvariant(checked.db, checked.gamePlayerIds);
+      await expectCashInvariant(checked.db, checked.gamePlayerIds);
+    }
   });
 
   async function setup() {
@@ -71,6 +76,7 @@ describe('runPendingOrdersTick — every sell records the close', () => {
         provider,
         marketStatusProvider: new MockMarketStatusProvider(),
         announcer: new OrderAnnouncer({ db, provider, bus, leaderboardThrottleMs: 0 }),
+        lifecycle: new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment() }),
         config: RuntimeConfig.fromEnvironment(),
       });
     return { db, gamePlayerId, provider, closes, tick };

@@ -17,6 +17,7 @@ import { schema } from '../../src/db/index.js';
 import type { Db } from '../../src/db/index.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
 import { OrderAnnouncer } from '../../src/services/order-announcer.js';
+import { GameLifecycle } from '../../src/services/game-lifecycle.js';
 import { meters } from '../../src/observability/telemetry.js';
 
 /**
@@ -125,6 +126,7 @@ describe('order outcomes — what each transition announces', () => {
       announcer: new OrderAnnouncer({
         db, provider, registry: new GameClientRegistry(), bus: new EventBus(), leaderboardThrottleMs: 0,
       }),
+      lifecycle: new GameLifecycle({ db, bus: new EventBus(), config }),
       config,
     });
 

@@ -12,7 +12,8 @@ export interface GameBoundsInput {
 /**
  * Checks a new game against `GAME_MAX_STARTING_BALANCE`, `GAME_MAX_DURATION_DAYS`
  * and `GAME_MAX_START_DELAY_DAYS`, read on every call so an admin override applies
- * to the next request. Returns the first violation's message, or `null`.
+ * to the next request, and refuses an end that is not in the future. A start in
+ * the past is allowed: the game starts at once. Returns the first violation's message, or `null`.
  */
 export function checkGameBounds(
   input: GameBoundsInput,
@@ -26,6 +27,10 @@ export function checkGameBounds(
 
   const start = Date.parse(input.startDate);
   const end = Date.parse(input.endDate);
+
+  // A game created already over would end during its own creation, and a
+  // lone creator would collect the end-of-game awards with no opponent.
+  if (end <= now) return 'endDate must be in the future';
 
   const maxDays = config.get('GAME_MAX_DURATION_DAYS');
   if (end - start > maxDays * DAY_MS) {

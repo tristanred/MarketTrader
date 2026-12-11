@@ -36,6 +36,14 @@ export const WS_POLICY_CLOSE_CODE = 1008;
 export const WS_INVALID_FRAME_CLOSE_CODE = 4400;
 
 /**
+ * Close code for a socket refused because the account already holds its
+ * maximum number of live connections. The credential is fine, so this takes
+ * the ordinary backoff path, never a refresh. Keep in step with
+ * `WS_LIMIT_EXCEEDED_CLOSE_CODE` in `packages/server/src/ws/close-codes.ts`.
+ */
+export const WS_LIMIT_EXCEEDED_CLOSE_CODE = 4429;
+
+/**
  * How long a socket must have been open for a 1008 to read as an expired
  * token rather than an authorization refusal.
  *
@@ -48,22 +56,37 @@ export const WS_INVALID_FRAME_CLOSE_CODE = 4400;
 export const WS_CREDENTIAL_STALE_AFTER_MS = 5_000;
 
 /**
- * True when a close means "this socket's token went stale", which calls for a
- * token refresh rather than a backoff reconnect.
- *
- * @param code - The close frame's status code, if the event carried one.
- * @param openedAt - `Date.now()` at open, or 0 if the socket never opened.
+ * What a live socket's close means for the client. Only `credential-stale`
+ * calls for a token refresh; every other kind takes the backoff path.
  */
-export function isStaleCredentialClose(code: number | undefined, openedAt: number): boolean {
-  if (code !== WS_POLICY_CLOSE_CODE || openedAt === 0) return false;
-  return Date.now() - openedAt >= WS_CREDENTIAL_STALE_AFTER_MS;
-}
+export type CloseKind =
+  /** 1008 on a socket open at least {@link WS_CREDENTIAL_STALE_AFTER_MS}: the access token expired. */
+  | 'credential-stale'
+  /** 1008 sooner than that, or before open: an authorization refusal a new token will not fix. */
+  | 'refused'
+  /** {@link WS_INVALID_FRAME_CLOSE_CODE}: the server refused a frame this socket sent. */
+  | 'invalid-frame'
+  /** {@link WS_LIMIT_EXCEEDED_CLOSE_CODE}: the account already holds its maximum sockets. */
+  | 'limit-exceeded'
+  /** Any other code: a network drop, a restart, a normal close. */
+  | 'dropped';
 
 /**
- * Close code for a socket refused because the account already holds its
- * maximum number of live connections. The credential is fine, so this takes
- * the ordinary backoff path — {@link isStaleCredentialClose} only ever matches
- * {@link WS_POLICY_CLOSE_CODE}. Keep in step with `WS_LIMIT_EXCEEDED_CLOSE_CODE`
- * in `packages/server/src/ws/close-codes.ts`.
+ * Classifies a live socket's close by its code and how long the socket was open.
+ *
+ * @param code - The close frame's status code.
+ * @param openedAt - `Date.now()` at open, or 0 if the socket never opened.
+ * @param now - The close time; defaults to `Date.now()`.
  */
-export const WS_LIMIT_EXCEEDED_CLOSE_CODE = 4429;
+export function classifyClose(code: number, openedAt: number, now: number = Date.now()): CloseKind {
+  switch (code) {
+    case WS_POLICY_CLOSE_CODE:
+      return openedAt !== 0 && now - openedAt >= WS_CREDENTIAL_STALE_AFTER_MS ? 'credential-stale' : 'refused';
+    case WS_INVALID_FRAME_CLOSE_CODE:
+      return 'invalid-frame';
+    case WS_LIMIT_EXCEEDED_CLOSE_CODE:
+      return 'limit-exceeded';
+    default:
+      return 'dropped';
+  }
+}

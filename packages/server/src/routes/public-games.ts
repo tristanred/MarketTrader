@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { count, eq, gte } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
-import { recomputeMany } from '../services/game-status.js';
+import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { computeLeaderboard } from '../services/leaderboard.js';
 import type { FeaturedGame } from '@markettrader/shared';
 
@@ -42,7 +42,7 @@ function dayCounter(startIso: string, endIso: string, now: Date): { dayCurrent: 
  * invite code and must never appear here. Only games with at least two players qualify, ranked
  * by the mean return of their top entries.
  */
-export function publicGamesRoutes(db: Db) {
+export function publicGamesRoutes(db: Db, lifecycle: GameLifecycle) {
   return async function (app: FastifyInstance): Promise<void> {
     const { games, gamePlayers } = schema;
 
@@ -55,7 +55,7 @@ export function publicGamesRoutes(db: Db) {
       // Filter to public games *before* recomputing statuses and computing
       // leaderboards: `computeLeaderboard` assumes its caller already
       // authorised access to the game, and nobody authorised this one.
-      // `recomputeMany` is the same primitive `GET /games` uses, so "active"
+      // `recomputeStatuses` is the same primitive `GET /games` uses, so "active"
       // here means the same thing as in the authenticated list.
       const rows = await db
         .select({
@@ -73,7 +73,7 @@ export function publicGamesRoutes(db: Db) {
         .groupBy(games.id)
         .having(gte(count(gamePlayers.id), MIN_PLAYERS));
 
-      const statusMap = await recomputeMany(db, rows);
+      const statusMap = await lifecycle.recomputeStatuses(rows);
       const active = rows
         .filter((g) => statusMap.get(g.id) === 'active')
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));

@@ -1,6 +1,7 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
+import { orderIsOpen } from './open-order.js';
 
 /** A single player's position on the leaderboard for a given game. */
 export interface LeaderboardEntry {
@@ -99,7 +100,7 @@ export async function computeLeaderboard(db: Db, gameId: string): Promise<Leader
     .from(schema.trades)
     .where(
       and(
-        inArray(schema.trades.status, ['pending', 'working']),
+        orderIsOpen(),
         eq(schema.trades.direction, 'buy'),
         inArray(schema.trades.gamePlayerId, [...playerMap.keys()]),
       ),

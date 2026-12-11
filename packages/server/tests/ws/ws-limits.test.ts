@@ -7,6 +7,7 @@ import { createTestDb, registerAdmin } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { registerWebsocket } from '../../src/plugins/websocket.js';
+import { registerSwagger } from '../../src/plugins/swagger.js';
 import { registerJwt } from '../../src/plugins/jwt.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { GlobalClientRegistry } from '../../src/ws/global-registry.js';
@@ -18,7 +19,8 @@ import { SystemSettingsService } from '../../src/services/system-settings.js';
 import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
 import { WS_LIMIT_EXCEEDED_CLOSE_CODE } from '../../src/ws/close-codes.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
-import { createLimits } from '../../src/limits/index.js';
+import { wsLimitsFor } from '../helpers/ws-limits.js';
+import { decorateBackgroundWork } from '../helpers/background-work.js';
 import type { Db } from '../../src/db/index.js';
 
 function waitForOpen(ws: WebSocket, ms = 2000): Promise<void> {
@@ -87,11 +89,12 @@ describe('WebSocket limits', () => {
       LIMIT_WS_SUBSCRIBES_PER_MINUTE: 2,
       LIMITS_PROBATION_PERCENT: 100,
     });
-    const limits = createLimits({ db, config });
 
     wsApp = Fastify({ logger: false });
     await registerWebsocket(wsApp);
     await registerJwt(wsApp, db);
+    await registerSwagger(wsApp, { exposeDocs: false });
+    decorateBackgroundWork(wsApp);
     registry = new GameClientRegistry();
     globalRegistry = new GlobalClientRegistry();
     const engine = new AchievementEngine(
@@ -101,14 +104,9 @@ describe('WebSocket limits', () => {
       new SystemSettingsService(db),
       [],
     );
-    const wsLimits = {
-      limits,
-      config,
-      countUserSockets: (userId: string) =>
-        registry.countForUser(userId) + globalRegistry.countForUser(userId),
-    };
-    await wsApp.register(liveRoute(db, registry, engine, 3_600_000, wsLimits));
-    await wsApp.register(globalLiveRoute(db, globalRegistry, 3_600_000, wsLimits));
+    const wsLimits = wsLimitsFor(db, [registry, globalRegistry], config);
+    await wsApp.register(liveRoute(db, registry, engine, wsLimits, 3_600_000));
+    await wsApp.register(globalLiveRoute(db, globalRegistry, wsLimits, 3_600_000));
     await wsApp.listen({ port: 0, host: '127.0.0.1' });
     port = (wsApp.server.address() as AddressInfo).port;
   });

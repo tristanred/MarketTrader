@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { createTestApp, registerAdmin } from '../helpers/app.js';
+import { createTestApp } from '../helpers/app.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 
 async function register(app: FastifyInstance, username: string) {
@@ -45,27 +45,15 @@ describe('GAME_MAX_PLAYERS', () => {
     });
   }
 
-  it('lets players join up to the cap (the creator holds the first seat)', async () => {
+  // The cap itself (and the admin's exemption from it) is covered through the
+  // lifecycle in tests/services/game-lifecycle-membership.test.ts; this pins
+  // that the app's live config reaches it and the refusal's wire shape.
+  it('refuses the join past the cap with 409 GAME_FULL', async () => {
     const second = await register(app, 'cap-second');
     expect((await join(second.token)).statusCode).toBe(201);
-  });
-
-  it('refuses the next join with 409 GAME_FULL', async () => {
     const third = await register(app, 'cap-third');
     const res = await join(third.token);
     expect(res.statusCode).toBe(409);
     expect(res.json()).toEqual({ error: 'Game is full', code: 'GAME_FULL' });
-  });
-
-  it('still lets an admin seat a player past the cap', async () => {
-    const admin = await registerAdmin(app, 'cap-admin');
-    const fourth = await register(app, 'cap-fourth');
-    const res = await app.inject({
-      method: 'POST',
-      url: `/admin/games/${gameId}/players`,
-      headers: { Authorization: `Bearer ${admin.token}` },
-      payload: { userId: fourth.userId },
-    });
-    expect(res.statusCode).toBe(201);
   });
 });

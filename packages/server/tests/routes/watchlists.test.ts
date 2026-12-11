@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { Watchlist } from '@markettrader/shared';
-import { createTestApp } from '../helpers/app.js';
+import { createTestApp, createTestAppWithDb } from '../helpers/app.js';
 
 async function registerUser(app: FastifyInstance, username: string): Promise<string> {
   const res = await app.inject({
@@ -370,5 +370,61 @@ describe('Watchlist routes', () => {
       const found = res.json<Watchlist[]>().find((w) => w.id === list.id);
       expect(found?.notes ?? {}).toEqual({});
     });
+  });
+});
+
+// Only a duplicate is the expected failure on these writes; anything else is a
+// real fault and must surface as a 500, not as a success or a misleading 409.
+describe('Watchlist write failures', () => {
+  let app: FastifyInstance;
+  let db: Awaited<ReturnType<typeof createTestAppWithDb>>['db'];
+  let token: string;
+  const auth = () => ({ Authorization: `Bearer ${token}` });
+  const fault = () => Object.assign(new Error('disk I/O error'), { code: 'SQLITE_IOERR' });
+  const duplicate = () => Object.assign(new Error('UNIQUE constraint failed'), { code: 'SQLITE_CONSTRAINT_UNIQUE' });
+
+  beforeAll(async () => {
+    ({ app, db } = await createTestAppWithDb());
+    token = await registerUser(app, 'carol-watch');
+  });
+  afterAll(() => app.close());
+  afterEach(() => vi.restoreAllMocks());
+
+  const addItem = (listId: string, symbol: string) =>
+    app.inject({ method: 'POST', url: `/watchlists/${listId}/items`, headers: auth(), payload: { symbol } });
+  const rename = (listId: string, name: string) =>
+    app.inject({ method: 'PATCH', url: `/watchlists/${listId}`, headers: auth(), payload: { name } });
+
+  it('answers a symbol insert that loses a duplicate race with the list', async () => {
+    const list = await createList(app, token, 'DupRace');
+    vi.spyOn(db, 'insert').mockImplementationOnce(() => {
+      throw duplicate();
+    });
+    const res = await addItem(list.id, 'AAPL');
+    expect(res.statusCode).toBe(200);
+    expect(res.json<Watchlist>().id).toBe(list.id);
+  });
+
+  it('answers any other symbol insert failure with a 500', async () => {
+    const list = await createList(app, token, 'Fault');
+    vi.spyOn(db, 'insert').mockImplementationOnce(() => {
+      throw fault();
+    });
+    expect((await addItem(list.id, 'AAPL')).statusCode).toBe(500);
+  });
+
+  it('answers a rename onto an existing name with a 409', async () => {
+    await createList(app, token, 'Taken');
+    const list = await createList(app, token, 'Free');
+    const res = await rename(list.id, 'Taken');
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('answers any other rename failure with a 500', async () => {
+    const list = await createList(app, token, 'RenameFault');
+    vi.spyOn(db, 'update').mockImplementationOnce(() => {
+      throw fault();
+    });
+    expect((await rename(list.id, 'Elsewhere')).statusCode).toBe(500);
   });
 });

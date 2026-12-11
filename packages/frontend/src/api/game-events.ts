@@ -62,6 +62,11 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
       qc.setQueryData<GameWithLeaderboard>(gameKeys.detail(gameId), (game) =>
         game ? { ...game, leaderboard: e.data } : game,
       );
+      // A game GET already in flight may have been answered before these
+      // standings and would land over them; restart it so the last write wins.
+      if (qc.isFetching({ queryKey: gameKeys.detail(gameId), exact: true }) > 0) {
+        stale(gameKeys.detail(gameId));
+      }
       // The server writes a history snapshot just before this broadcast.
       staleFamily(leaderboardHistoryKeys.inGame(gameId));
       return;

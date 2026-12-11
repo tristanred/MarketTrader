@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { QueryClient, type QueryKey } from '@tanstack/react-query';
+import { QueryClient, QueryObserver, type QueryKey } from '@tanstack/react-query';
 import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
 import { applyGameEvent, isAnotherPlayersOrder, type GameEventScope } from '../../src/api/game-events';
 import { gameKeys } from '../../src/api/games';
@@ -90,6 +90,32 @@ describe('applyGameEvent', () => {
         'leaderboardHistory5d',
         'leaderboardHistoryAll',
       ]);
+    });
+
+    // The viewer's own order refetches the game; another player's fill and its
+    // standings can land while that GET is out, and the GET was answered first.
+    it('is not overwritten by a game refetch that was already in flight', async () => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(keys.detail, detail);
+      const answers: ((game: GameWithLeaderboard) => void)[] = [];
+      const observer = new QueryObserver(client, {
+        queryKey: keys.detail,
+        queryFn: () => new Promise<GameWithLeaderboard>((resolve) => answers.push(resolve)),
+        staleTime: Infinity,
+      });
+      const unsubscribe = observer.subscribe(() => {});
+
+      applyGameEvent(client, scope, { event: 'order_placed', data: by(ME) });
+      expect(answers).toHaveLength(1);
+      applyGameEvent(client, scope, { event: 'leaderboard_update', data: reordered });
+      answers[0]?.(detail);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(client.getQueryData<GameWithLeaderboard>(keys.detail)?.leaderboard).toEqual(reordered);
+      // The game is fetched again from after the frame, so its other fields catch up too.
+      expect(answers).toHaveLength(2);
+      unsubscribe();
     });
 
     it('does not seed a game the cache has never loaded', () => {

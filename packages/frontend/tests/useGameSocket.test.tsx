@@ -9,6 +9,10 @@ import { useConnectionStore } from '../src/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL, WS_CREDENTIAL_STALE_AFTER_MS, WS_POLICY_CLOSE_CODE } from '../src/lib/wsAuth';
 import { tryRefresh } from '../src/lib/api';
 import { captureException } from '../src/lib/posthog';
+import { toast } from '../src/components/ui/toast';
+import { gameKeys } from '../src/api/games';
+import { tradeKeys } from '../src/api/trades';
+import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
 import { FakeWebSocket } from './fakeWebSocket';
 
 vi.mock('../src/lib/api', async (importOriginal) => {
@@ -17,6 +21,8 @@ vi.mock('../src/lib/api', async (importOriginal) => {
 });
 
 vi.mock('../src/lib/posthog', () => ({ captureException: vi.fn() }));
+
+vi.mock('../src/components/ui/toast', () => ({ toast: vi.fn() }));
 
 function withQueryClient(children: React.ReactNode, qc?: QueryClient) {
   const client = qc ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -27,6 +33,27 @@ function Harness({ symbols, gameId = 'game-1' }: { symbols: string[]; gameId?: s
   useGameSocket(gameId, symbols, null);
   return null;
 }
+
+const gameDetail: GameWithLeaderboard = {
+  id: 'game-1',
+  name: 'Test game',
+  startDate: '2026-05-01T00:00:00Z',
+  endDate: '2026-06-01T00:00:00Z',
+  startingBalance: 10_000,
+  allowShortSelling: false,
+  allowLimitOrders: true,
+  allowStopOrders: true,
+  allowBracketOrders: true,
+  allowGTC: true,
+  achievementsEnabled: true,
+  visibility: 'private',
+  inviteCode: null,
+  status: 'active',
+  createdBy: 'u1',
+  createdAt: '2026-04-30T00:00:00Z',
+  leaderboard: [],
+  viewerGamePlayerId: 'gp1',
+};
 
 const subscribeRefused = { event: 'error', data: { code: 'LIMIT_EXCEEDED', limit: 'wsSubscribes' } };
 
@@ -42,6 +69,7 @@ describe('useGameSocket', () => {
     FakeWebSocket.install();
     vi.mocked(tryRefresh).mockClear();
     vi.mocked(captureException).mockClear();
+    vi.mocked(toast).mockClear();
     useAuthStore.setState({ token: 'jwt-abc', user: { id: 'u1', username: 'alice', groups: [] }, ready: true });
     useLiveStore.getState().reset();
     useConnectionStore.setState({ game: 'idle', global: 'idle', retryNonce: 0 });
@@ -314,51 +342,108 @@ describe('useGameSocket', () => {
       expect(useLiveStore.getState().pricesBySymbol['AAPL']?.price).toBe(200);
     });
 
-    it('dispatches leaderboard_update and trade_executed events', async () => {
-      const { ws } = await mountOpen(['AAPL']);
-      act(() => {
-        ws.receive({
-          event: 'leaderboard_update',
-          data: [{ playerId: 'u1', username: 'alice', totalValue: 1000, rank: 1 }],
-        });
-        ws.receive({
-          event: 'trade_executed',
-          data: {
-            playerId: 'u1',
-            symbol: 'AAPL',
-            direction: 'buy',
-            quantity: 1,
-            price: 200,
-            executedAt: '2026-05-12T00:00:00Z',
-          },
-        });
-      });
-      expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(1);
-      expect(useLiveStore.getState().recentTrades[0]?.symbol).toBe('AAPL');
-    });
-
-    it("refreshes the portfolio when one of the player's own orders starts resting, not for anyone else's", async () => {
+    // The arena's leaderboard reads `gameKeys.detail(...).leaderboard`. Before
+    // this path existed the socket wrote the payload into a store nothing read,
+    // and the `● LIVE` badge sat over rows that refreshed only on the viewer's
+    // own mutation.
+    it("moves another player's trade onto the leaderboard the panel reads", async () => {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      const invalidate = vi.spyOn(qc, 'invalidateQueries');
-      // The signed-in user is `u1` (see beforeEach); `playerId` on the frame is a user id.
+      const before: LeaderboardEntry[] = [
+        { playerId: 'u1', gamePlayerId: 'gp1', username: 'alice', cashBalance: 10_000, totalValue: 10_000, rank: 1 },
+        { playerId: 'u2', gamePlayerId: 'gp2', username: 'bob', cashBalance: 10_000, totalValue: 10_000, rank: 2 },
+      ];
+      const after: LeaderboardEntry[] = [
+        { playerId: 'u2', gamePlayerId: 'gp2', username: 'bob', cashBalance: 8_200, totalValue: 10_400, rank: 1 },
+        { playerId: 'u1', gamePlayerId: 'gp1', username: 'alice', cashBalance: 10_000, totalValue: 10_000, rank: 2 },
+      ];
+      qc.setQueryData(gameKeys.detail('game-1'), { ...gameDetail, leaderboard: before });
       render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
       await tick(1);
       const ws = FakeWebSocket.latest();
-      const portfolioRefreshes = () =>
-        invalidate.mock.calls.filter(([filters]) => {
-          const key = filters?.queryKey;
-          return Array.isArray(key) && key[0] === 'portfolio' && key[1] === 'game-1';
-        }).length;
+
+      act(() => {
+        ws.receive({
+          event: 'trade_executed',
+          data: { playerId: 'u2', symbol: 'AAPL', direction: 'buy', quantity: 10, price: 180, executedAt: '2026-05-12T00:00:00Z' },
+        });
+      });
+      // The fill alone refetches nothing game-wide; the broadcast that follows
+      // carries the new standings.
+      expect(qc.getQueryState(gameKeys.detail('game-1'))?.isInvalidated).toBe(false);
+
+      act(() => ws.receive({ event: 'leaderboard_update', data: after }));
+
+      const detail = qc.getQueryData<GameWithLeaderboard>(gameKeys.detail('game-1'));
+      expect(detail?.leaderboard).toEqual(after);
+    });
+
+    // What each event refreshes is applyGameEvent's (tests/api/gameEvents.test.ts);
+    // the hook's part is handing it the signed-in user as the viewer.
+    it('tells game events apart by whether the signed-in user made them', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(tradeKeys.portfolio('game-1'), { seeded: true });
+      render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+      await tick(1);
+      const ws = FakeWebSocket.latest();
       const orderPlacedBy = (playerId: string) => ({
         event: 'order_placed',
         data: { playerId, order: { id: 'o1', symbol: 'AAPL', direction: 'sell', quantity: 10 } },
       });
 
       act(() => ws.receive(orderPlacedBy('someone-else')));
-      expect(portfolioRefreshes()).toBe(0);
+      expect(qc.getQueryState(tradeKeys.portfolio('game-1'))?.isInvalidated).toBe(false);
 
+      // The signed-in user is `u1` (see beforeEach); `playerId` on the frame is a user id.
       act(() => ws.receive(orderPlacedBy('u1')));
-      expect(portfolioRefreshes()).toBe(1);
+      expect(qc.getQueryState(tradeKeys.portfolio('game-1'))?.isInvalidated).toBe(true);
+    });
+
+    // Other players' resting orders are private: the server will stop sending
+    // them, and until then nothing on screen may react to one.
+    it("ignores another player's order event entirely, and toasts the viewer's own trigger", async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(tradeKeys.working('game-1'), { seeded: true });
+      render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+      await tick(1);
+      const ws = FakeWebSocket.latest();
+      const triggeredFor = (playerId: string) => ({
+        event: 'order_triggered',
+        data: { playerId, tradeId: 'abcdef1234', triggerPrice: 101.5 },
+      });
+
+      act(() => ws.receive(triggeredFor('someone-else')));
+      expect(toast).not.toHaveBeenCalled();
+      expect(qc.getQueryState(tradeKeys.working('game-1'))?.isInvalidated).toBe(false);
+
+      act(() => ws.receive(triggeredFor('u1')));
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(qc.getQueryState(tradeKeys.working('game-1'))?.isInvalidated).toBe(true);
+    });
+
+    // Handlers are read from the latest render. Between a render for another
+    // game and the commit that replaces the socket, the old socket is still
+    // open; a frame it delivers then belongs to the old game.
+    it('drops a frame from the previous game’s socket that lands before the switch commits', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(gameKeys.detail('game-1'), gameDetail);
+      qc.setQueryData(gameKeys.detail('game-2'), { ...gameDetail, id: 'game-2' });
+      const standings = [
+        { playerId: 'u2', gamePlayerId: 'gp2', username: 'bob', cashBalance: 1, totalValue: 1, rank: 1 },
+      ];
+      let oldSocket: FakeWebSocket | null = null;
+      function Switching({ gameId }: { gameId: string }) {
+        useGameSocket(gameId, ['AAPL'], null);
+        // Rendered, not yet committed: the socket for game-1 is still open.
+        if (gameId === 'game-2') oldSocket?.receive({ event: 'leaderboard_update', data: standings });
+        return null;
+      }
+      const view = render(withQueryClient(<Switching gameId="game-1" />, qc));
+      await tick(1);
+      oldSocket = FakeWebSocket.latest();
+
+      view.rerender(withQueryClient(<Switching gameId="game-2" />, qc));
+
+      expect(qc.getQueryData<GameWithLeaderboard>(gameKeys.detail('game-2'))?.leaderboard).toEqual([]);
     });
 
     it('drops a malformed frame without throwing or reporting it', async () => {
@@ -368,16 +453,17 @@ describe('useGameSocket', () => {
     });
 
     it('reports a handler that throws once, and handles the next frame on the same socket', async () => {
-      const { ws } = await mountOpen(['AAPL']);
-      const applyLeaderboard = useLiveStore.getState().applyLeaderboard;
-      useLiveStore.setState({
-        applyLeaderboard: () => {
-          throw new Error('boom');
-        },
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(gameKeys.detail('game-1'), gameDetail);
+      render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+      await tick(1);
+      const ws = FakeWebSocket.latest();
+      vi.spyOn(qc, 'setQueryData').mockImplementationOnce(() => {
+        throw new Error('boom');
       });
       const leaderboard = (rank: number) => ({
         event: 'leaderboard_update',
-        data: [{ playerId: 'u1', username: 'alice', totalValue: 1000, rank }],
+        data: [{ playerId: 'u1', gamePlayerId: 'gp1', username: 'alice', cashBalance: 1000, totalValue: 1000, rank }],
       });
 
       act(() => ws.receive(leaderboard(1)));
@@ -388,9 +474,9 @@ describe('useGameSocket', () => {
         callback: 'onMessage',
       });
 
-      useLiveStore.setState({ applyLeaderboard });
       act(() => ws.receive(leaderboard(2)));
-      expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(2);
+      const detail = qc.getQueryData<GameWithLeaderboard>(gameKeys.detail('game-1'));
+      expect(detail?.leaderboard[0]?.rank).toBe(2);
       expect(FakeWebSocket.instances).toHaveLength(1);
       expect(useConnectionStore.getState().game).toBe('live');
     });

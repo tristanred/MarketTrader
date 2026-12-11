@@ -1,10 +1,7 @@
 import { create } from 'zustand';
-import type { LeaderboardEntry, StockQuote } from '@markettrader/shared';
-import type { WsTradeExecutedEvent } from '@markettrader/shared';
+import type { StockQuote } from '@markettrader/shared';
 
 const HISTORY_LIMIT = 200;
-
-export type TradeTick = WsTradeExecutedEvent['data'];
 
 export interface PriceTick {
   time: number;
@@ -16,22 +13,14 @@ interface LiveState {
   pricesBySymbol: Record<string, StockQuote>;
   /** Ring buffer of recent ticks per symbol — used by StockChart. */
   historyBySymbol: Record<string, PriceTick[]>;
-  /** Latest leaderboard snapshot (overrides REST snapshot when present). */
-  leaderboard: LeaderboardEntry[] | null;
-  /** Most recent trades that happened during the live session, newest first. */
-  recentTrades: TradeTick[];
 
   applyPriceUpdate: (quotes: StockQuote[]) => void;
-  applyLeaderboard: (entries: LeaderboardEntry[]) => void;
-  applyTradeExecuted: (trade: TradeTick) => void;
   reset: () => void;
 }
 
 export const useLiveStore = create<LiveState>((set) => ({
   pricesBySymbol: {},
   historyBySymbol: {},
-  leaderboard: null,
-  recentTrades: [],
 
   applyPriceUpdate: (quotes) =>
     set((s) => {
@@ -47,10 +36,5 @@ export const useLiveStore = create<LiveState>((set) => ({
       return { pricesBySymbol: nextPrices, historyBySymbol: nextHistory };
     }),
 
-  applyLeaderboard: (entries) => set({ leaderboard: entries }),
-
-  applyTradeExecuted: (trade) =>
-    set((s) => ({ recentTrades: [trade, ...s.recentTrades].slice(0, 20) })),
-
-  reset: () => set({ pricesBySymbol: {}, historyBySymbol: {}, leaderboard: null, recentTrades: [] }),
+  reset: () => set({ pricesBySymbol: {}, historyBySymbol: {} }),
 }));

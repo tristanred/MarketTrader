@@ -31,8 +31,11 @@ export interface PlayerAchievementsResponse {
 
 export const achievementKeys = {
   all: ['achievements'] as const,
-  game: (gameId: string) => ['achievements', gameId, 'all'] as const,
-  player: (gameId: string, gamePlayerId: string) => ['achievements', gameId, gamePlayerId] as const,
+  /** Prefix of both views below for one game: the game-wide feed and every player's. */
+  inGame: (gameId: string) => [...achievementKeys.all, gameId] as const,
+  game: (gameId: string) => [...achievementKeys.inGame(gameId), 'all'] as const,
+  player: (gameId: string, gamePlayerId: string) =>
+    [...achievementKeys.inGame(gameId), gamePlayerId] as const,
 };
 
 export function getGameAchievements(gameId: string): Promise<GameAchievementsResponse> {

@@ -455,7 +455,23 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 The server maintains a set of "watched symbols" per active game (union of all symbols any player holds). A price polling loop (configurable interval, default 5s) fetches prices for all watched symbols and broadcasts `price_update` events to all connected clients in that game's WebSocket channel.
 
-After each trade, the server rebroadcasts a `leaderboard_update` event recalculated with the latest prices.
+After a trade, the server broadcasts a `leaderboard_update` event recalculated with the latest prices — from the trade route at most once per second per game, and from the settler once per game it touched in a tick. An admin force-execute broadcasts the fill but no `leaderboard_update`.
+
+### Live updates in the browser
+
+What a game event does to the browser's caches is decided in one function, `applyGameEvent` (`packages/frontend/src/api/game-events.ts`). The game socket hands it every frame except `price_update` (which goes to `liveStore`) and `error`; the trade mutations hand it their own confirmed outcome as the event it amounts to — a fill as `trade_executed`, a resting or queued order as `order_placed`, a cancel as `order_cancelled` — as soon as the request succeeds, so the screen does not depend on the socket being up. The socket's later echo of the same outcome only marks the same entries stale again.
+
+| Event | Viewer's own | Another player's |
+|---|---|---|
+| `leaderboard_update` | writes the standings into the game-detail cache (restarting a game GET already in flight), marks this game's leaderboard history stale | same |
+| `trade_executed` | open orders (working, pending), trade history, portfolio, game detail | nothing |
+| `order_placed`, `order_cancelled` | open orders (working, pending), portfolio, game detail | ignored |
+| `order_triggered` | working orders, plus a "Stop triggered" toast | ignored |
+| `achievement_unlocked` | every achievement view of this game | same |
+
+The standings live in the game-detail query cache that `LeaderboardPanel` reads; `liveStore` holds prices only. The leaderboard moves on fills, through the `leaderboard_update` that follows them, not on every price tick. The standalone leaderboard page (`/games/:id/leaderboard`) does not open the game socket and refreshes only when it refetches.
+
+Order events are private to the order's owner. The server still broadcasts them to the whole game with the owner's `playerId`; the client ignores one that names another player — no cache effect, no toast — and nothing in the UI shows another player's resting orders. A server change will send them to the owner's sockets only (fills stay game-wide). Each socket's frames apply only to the game it was opened for, and each trade mutation applies its outcome to the game it was sent for, even when the player has switched games before the answer arrives.
 
 ### Connection lifecycle
 
@@ -465,7 +481,7 @@ Both browser sockets — `useGameSocket` on `/games/:id/live` and `useIndicesSoc
 
 Once the attempt budget is spent the socket stops and publishes `offline` on `useConnectionStore`; the `LIVE` pill in `StatusStrip` becomes a retry button. A give-up state also re-tests itself when the browser comes back online or the tab returns to the foreground.
 
-A 1008 close on a socket open for at least 5s means the access token expired: the socket refreshes the token instead of reconnecting, and a new socket opens on the new one. The game's live data (prices, leaderboard, recent trades in `liveStore`) belongs to the game, not to one socket: it is kept through a reconnect or a token renewal, with the pill showing the connection state, and cleared only when the player switches game or leaves the page. A frame handler that throws is reported to PostHog error tracking once; the socket stays open and keeps handling frames.
+A 1008 close on a socket open for at least 5s means the access token expired: the socket refreshes the token instead of reconnecting, and a new socket opens on the new one. The game's live prices in `liveStore` belong to the game, not to one socket: it is kept through a reconnect or a token renewal, with the pill showing the connection state, and cleared only when the player switches game or leaves the page. A frame handler that throws is reported to PostHog error tracking once; the socket stays open and keeps handling frames.
 
 ### Price chart
 

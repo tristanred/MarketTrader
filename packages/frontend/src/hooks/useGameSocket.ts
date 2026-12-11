@@ -2,8 +2,7 @@ import { useEffect, useRef, type MutableRefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuthStore } from '@/stores/authStore';
 import { useLiveStore } from '@/stores/liveStore';
-import { tradeKeys } from '@/api/trades';
-import { leaderboardHistoryKeys } from '@/api/leaderboard-history';
+import { applyGameEvent, isAnotherPlayersOrder } from '@/api/game-events';
 import { toast } from '@/components/ui/toast';
 import { useAchievementUnlockStream } from './useAchievementUnlockStream';
 import { useLiveSocket } from './useLiveSocket';
@@ -38,8 +37,10 @@ function subscribeKey(symbols: string[]): string {
 }
 
 /**
- * Keeps the per-game live socket open, dispatches inbound events into the live
- * store, and sends a `subscribe` message once a changed symbol list settles.
+ * Keeps the per-game live socket open, puts price ticks into the live store and
+ * every other game event — bar another player's order, which it ignores —
+ * through {@link applyGameEvent}, and sends a `subscribe` message once a
+ * changed symbol list settles.
  * The connection itself — reconnects, status on the `game` channel, credential
  * refresh — is {@link useLiveSocket}'s. The live store is cleared when `gameId`
  * changes or on unmount, never on a reconnect or a new token.
@@ -96,7 +97,13 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
     if (socket.send(JSON.stringify(msg))) lastSentKeyRef.current = key;
   };
 
-  const handleMessage = (data: string) => {
+  const path = gameId ? `/api/games/${gameId}/live` : null;
+
+  const handleMessage = (data: string, socketPath: string) => {
+    // This handler is the latest render's. Until the commit that replaces the
+    // socket, the previous game's socket is still open, and its frames are
+    // not this game's.
+    if (socketPath !== path) return;
     // Only the parse is caught here: a handler's own throw is left to
     // openLiveSocket, which reports it once and keeps the socket open.
     let parsed: WsServerEvent;
@@ -105,49 +112,12 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
     } catch {
       return;
     }
-    const store = useLiveStore.getState();
-    if (parsed.event === 'price_update') store.applyPriceUpdate(parsed.data);
-    else if (parsed.event === 'leaderboard_update') {
-      store.applyLeaderboard(parsed.data);
-      // History snapshot was written server-side just before this
-      // broadcast — refresh sparklines and the race chart so they
-      // pick up the new point on the next render.
-      void qcRef.current.invalidateQueries({ queryKey: leaderboardHistoryKeys.all });
+    if (parsed.event === 'price_update') {
+      useLiveStore.getState().applyPriceUpdate(parsed.data);
+      return;
     }
-    else if (parsed.event === 'trade_executed') {
-      store.applyTradeExecuted(parsed.data);
-      // A working order may have just flipped to executed — refresh.
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-      // `playerId` here is a user id. Our own fill — including a resting
-      // order the settler just filled — needs a chart marker and a fresh
-      // avg-cost line.
-      if (parsed.data.playerId === myUserIdRef.current) {
-        void qcRef.current.invalidateQueries({ queryKey: tradeKeys.history(gameId), exact: true });
-        void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-      }
-    } else if (parsed.event === 'order_placed') {
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-      // Our own new order holds cash or shares, so buying power and the
-      // "N in orders" marks change — also in the tabs that did not place it.
-      if (parsed.data.playerId === myUserIdRef.current) {
-        void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-      }
-    } else if (parsed.event === 'order_cancelled') {
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-    } else if (parsed.event === 'order_triggered') {
-      void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-      toast({
-        title: 'Stop triggered',
-        description: `Order ${parsed.data.tradeId.slice(0, 8)} now resting as a limit at ${parsed.data.triggerPrice.toFixed(2)}.`,
-        variant: 'success',
-      });
-    } else if (parsed.event === 'achievement_unlocked') {
-      handleAchievementUnlockRef.current(parsed.data);
-      void qcRef.current.invalidateQueries({ queryKey: ['achievements', gameId] });
-    } else if (parsed.event === 'error' && parsed.data.limit === 'wsSubscribes') {
+    if (parsed.event === 'error') {
+      if (parsed.data.limit !== 'wsSubscribes') return;
       // The server still holds the previous set, so what we last sent is
       // not what it has; forget it so the retry is not skipped as a repeat.
       lastSentKeyRef.current = null;
@@ -156,10 +126,23 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
         subscribeRetryRef.current = null;
         sendSubscribe(symbolsRef.current);
       }, SUBSCRIBE_RETRY_MS);
+      return;
     }
+    const scope = { gameId, viewerUserId: myUserIdRef.current };
+    if (isAnotherPlayersOrder(scope, parsed)) return;
+    if (parsed.event === 'order_triggered') {
+      toast({
+        title: 'Stop triggered',
+        description: `Order ${parsed.data.tradeId.slice(0, 8)} now resting as a limit at ${parsed.data.triggerPrice.toFixed(2)}.`,
+        variant: 'success',
+      });
+    } else if (parsed.event === 'achievement_unlocked') {
+      handleAchievementUnlockRef.current(parsed.data);
+    }
+    applyGameEvent(qcRef.current, scope, parsed);
   };
 
-  const socketRef = useLiveSocket('game', gameId ? `/api/games/${gameId}/live` : null, {
+  const socketRef = useLiveSocket('game', path, {
     onMessage: handleMessage,
     onOpen: () => {
       lastSentKeyRef.current = null;

@@ -218,17 +218,35 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   4429 (connection cap). `classifyClose` (`lib/wsAuth.ts`) names each close and `CLOSE_REACTION`
   (`lib/liveSocket.ts`) maps each kind to refresh or backoff; it is a `Record`, so a new kind fails
   typecheck until it is decided.
-- **Live data outlives its socket** — `useGameSocket` clears `liveStore` only when the game changes
-  or the page unmounts. A new token (every 15 minutes) or a reconnect replaces the socket but keeps
-  the last prices, leaderboard and trades on screen, and `useConnectionStore` makes the pill say they
-  are not live; clearing per socket blanked them on every renewal. The indices cache is likewise
-  never cleared by a reconnect (logout clears the whole query cache).
+- **Live data outlives its socket** — `useGameSocket` clears `liveStore` (prices only) only when the
+  game changes or the page unmounts. A new token (every 15 minutes) or a reconnect replaces the socket
+  but keeps the last prices on screen, and `useConnectionStore` makes the pill say they are not live;
+  clearing per socket blanked them on every renewal. The standings live in the game-detail query
+  cache, and neither it nor the indices cache is cleared by a reconnect (logout clears the whole
+  query cache).
 - **A throwing frame handler is reported, never fatal** — `openLiveSocket` runs every hook callback
   (`onMessage`, `onOpen`, `onClose`) behind one guard that reports the error once with
   `captureException` (`@/lib/posthog`): the socket stays open, the next frame is handled, and a throw
   in `onClose` cannot skip the reconnect decision. A hook catches only its own `JSON.parse` (a
   malformed frame is dropped silently); a catch around the dispatch hides the error, and rethrowing
   makes PostHog's unhandled-error capture report it twice.
+- **What a game event does to the caches is decided in one place** — `applyGameEvent`
+  (`frontend/src/api/game-events.ts`). `useGameSocket` hands it every frame but `price_update` and
+  `error`, and the trade mutations hand it their own confirmed outcome as the event it amounts to, at
+  once — never waiting on the socket's echo, which then costs a refetch and never a wrong value. Two
+  tables that disagreed are how another player's trade stopped reaching the leaderboard. An event
+  touches only what it can have changed: another player's fill nothing (their standings arrive in
+  the `leaderboard_update` after it), the viewer's own events their own data and the leaderboard.
+  A new game event, or a new query key that shows game data, means updating that mapping and
+  `tests/api/gameEvents.test.ts`.
+- **Other players' orders are private** — an order event naming another player is ignored outright:
+  no cache effect, no toast (`isAnotherPlayersOrder`, checked by the socket before anything else).
+  The server is to send order events only to the owner; fills stay game-wide because they move the
+  leaderboard. Never build a view of another player's resting orders.
+- **A frame belongs to its socket's game** — `useLiveSocket` passes `onMessage` the path of the socket
+  that delivered the frame, because handlers close over the latest render: until the commit that
+  replaces the socket, the previous game's socket is still open. `useGameSocket` drops a frame whose
+  path is not the current game's.
 
 ---
 

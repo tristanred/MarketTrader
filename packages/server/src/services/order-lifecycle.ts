@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import type { OrderType, Trade, TradeDirection } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -176,16 +176,27 @@ export const GAME_ENDED = 'GAME_ENDED';
 const ENDED_GAME_CANCELS_PER_CALL = 200;
 
 /**
+ * Where {@link cancelOpenOrdersInEndedGames} stopped: the last trade id it read.
+ * The worker keeps one across ticks, so orders that fail every time cannot
+ * hold the first page forever; a short page wraps it back to the start.
+ */
+export class EndedGameCursor {
+  after: string | null = null;
+}
+
+/**
  * Enforces that an ended game holds no open orders: cancels, with
  * {@link GAME_ENDED}, open orders whose game's status is `ended`, at most
- * `limit` per call (the rest on the next). An order that cannot be cancelled is
- * returned in `failures` and does not stop the others.
+ * `limit` per call in trade-id order, starting after `cursor` and moving it on
+ * (the rest on the next call). An order that cannot be cancelled is returned in
+ * `failures` and does not stop the others.
  *
  * @returns every order cancelled, bracket legs included, each with the reason stored on its row.
  */
 export async function cancelOpenOrdersInEndedGames(
   db: Db,
   limit = ENDED_GAME_CANCELS_PER_CALL,
+  cursor = new EndedGameCursor(),
 ): Promise<{ cancelled: CancelledOrder[]; failures: Array<{ tradeId: string; error: unknown }> }> {
   const { games, gamePlayers, trades } = schema;
   const open = await db
@@ -193,8 +204,16 @@ export async function cancelOpenOrdersInEndedGames(
     .from(trades)
     .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
     .innerJoin(games, eq(gamePlayers.gameId, games.id))
-    .where(and(eq(games.status, 'ended'), orderIsOpen()))
+    .where(
+      and(
+        eq(games.status, 'ended'),
+        orderIsOpen(),
+        cursor.after === null ? undefined : gt(trades.id, cursor.after),
+      ),
+    )
+    .orderBy(asc(trades.id))
     .limit(limit);
+  cursor.after = open.length < limit ? null : (open[open.length - 1]?.id ?? null);
 
   const cancelled: CancelledOrder[] = [];
   const failures: Array<{ tradeId: string; error: unknown }> = [];

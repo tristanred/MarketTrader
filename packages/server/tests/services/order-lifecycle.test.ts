@@ -11,6 +11,7 @@ import { getOpenOrderSymbols } from '../../src/services/open-order.js';
 import {
   cancelOpenOrder,
   cancelOpenOrdersInEndedGames,
+  EndedGameCursor,
   cancelOpenOrdersInGame,
   expireDayOrders,
   OpenOrderNotFoundError,
@@ -1314,6 +1315,40 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     expect(result).toMatchObject({ cancelled: 1, considered: 2 });
     expect(result.orders).toEqual([{ tradeId: fineBuy.id, gamePlayerId, reason: 'admin_bulk_cancel' }]);
     expect(result.failures).toEqual([{ tradeId: brokenSell!.id, error: expect.any(HoldingInvariantError) }]);
+    corruptedOnPurpose();
+  });
+
+  it('the ended-game sweep reaches every order over successive calls, however many fail for good', async () => {
+    const { db, gamePlayerId, gameId } = await seed();
+    await seedHolding(db, gamePlayerId, 'LCM', 10);
+    const sell = () =>
+      placeWorkingOrder(db, {
+        gamePlayerId, symbol: 'LCM', direction: 'sell', quantity: 2,
+        orderType: 'limit', timeInForce: 'gtc', limitPrice: 500,
+      });
+    const [first] = await sell();
+    const [second] = await sell();
+    const fine = await reservePendingTrade(db, {
+      gamePlayerId, symbol: 'LCN', direction: 'buy', quantity: 1, reservedPrice: 100,
+    });
+    // Ids that sort the two broken sells first, in the order they were written.
+    await db.update(schema.trades).set({ id: 'ended-sweep-a' }).where(eq(schema.trades.id, first!.id));
+    await db.update(schema.trades).set({ id: 'ended-sweep-b' }).where(eq(schema.trades.id, second!.id));
+    await db.update(schema.trades).set({ id: 'ended-sweep-c' }).where(eq(schema.trades.id, fine.id));
+    await db
+      .update(schema.portfolios)
+      .set({ reservedQuantity: 0 })
+      .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, 'LCM')));
+    await db.update(schema.games).set({ status: 'ended' }).where(eq(schema.games.id, gameId));
+
+    const cursor = new EndedGameCursor();
+    const cancelled: string[] = [];
+    for (let call = 0; call < 3; call++) {
+      const result = await cancelOpenOrdersInEndedGames(db, 1, cursor);
+      cancelled.push(...result.cancelled.map((c) => c.tradeId));
+    }
+
+    expect(cancelled).toEqual(['ended-sweep-c']);
     corruptedOnPurpose();
   });
 

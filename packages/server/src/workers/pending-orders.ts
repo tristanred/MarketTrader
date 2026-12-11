@@ -5,6 +5,7 @@ import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import {
   type CancelledOrder,
   cancelOpenOrdersInEndedGames,
+  EndedGameCursor,
   expireDayOrders,
   sweepOpenOrders,
   SweepRotation,
@@ -34,8 +35,9 @@ import type { MarketState } from '@markettrader/shared';
  *     worker stops, waits for it.
  * `config` is read every tick, so the live extended-hours policy applies at once.
  * The sweep quotes at most `PRICE_POLLER_MAX_SYMBOLS` symbols per tick;
- * `sweepRotation` carries where it stopped to the next tick (a fresh one per
- * tick when omitted).
+ * `sweepRotation` carries where it stopped to the next tick, as
+ * `endedGameCursor` does for the ended-game catch-up (fresh ones per tick when
+ * omitted).
  */
 export async function runPendingOrdersTick(deps: {
   db: Db;
@@ -46,6 +48,7 @@ export async function runPendingOrdersTick(deps: {
   config: ConfigReader;
   logger?: FastifyBaseLogger;
   sweepRotation?: SweepRotation;
+  endedGameCursor?: EndedGameCursor;
 }): Promise<void> {
   const { db, provider, marketStatusProvider, announcer, logger } = deps;
 
@@ -59,7 +62,7 @@ export async function runPendingOrdersTick(deps: {
   // makes "an ended game holds no open orders" hold whatever was missed.
   let endedGameCancels: CancelledOrder[] = [];
   try {
-    const ended = await cancelOpenOrdersInEndedGames(db);
+    const ended = await cancelOpenOrdersInEndedGames(db, undefined, deps.endedGameCursor);
     endedGameCancels = ended.cancelled;
     for (const f of ended.failures) {
       logger?.error({ err: f.error, tradeId: f.tradeId }, 'open order in an ended game could not be cancelled; left open');
@@ -156,9 +159,10 @@ export function startPendingOrdersWorker(deps: {
 }): IntervalWorker {
   const intervalMs = deps.intervalMs ?? (() => deps.config.get('PENDING_ORDERS_TICK_MS'));
   const sweepRotation = new SweepRotation();
+  const endedGameCursor = new EndedGameCursor();
   return startIntervalWorker(
     'pending-orders',
-    () => runPendingOrdersTick({ ...deps, sweepRotation }),
+    () => runPendingOrdersTick({ ...deps, sweepRotation, endedGameCursor }),
     intervalMs,
     (err) => deps.logger?.error({ err }, 'pending-orders tick failed'),
   );

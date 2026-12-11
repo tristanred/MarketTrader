@@ -3,6 +3,7 @@ import type { Game } from '@markettrader/shared';
 import { QuoteInfoDialog } from '@/components/QuoteInfoDialog';
 import { TradeOrderDialog } from '@/components/TradeOrderDialog';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
+import { canTradeIn } from '@/lib/positionView';
 
 type TradeContext = Pick<
   Game,
@@ -27,7 +28,7 @@ export interface GameTradeDialogsProps {
  * The quote and trade dialogs for a game page, driven by
  * {@link useQuoteDialogStore} so any `SymbolButton` or chrome on the page can
  * open them. Resets the store on unmount so an open dialog doesn't follow the
- * player to another page. While the game is `pending` the quote dialog stays
+ * player to another page. Unless the game is `active` the quote dialog stays
  * available for research but offers no way into the trade dialog.
  */
 export function GameTradeDialogs({
@@ -54,14 +55,14 @@ export function GameTradeDialogs({
         onOpenChange={(open) => {
           if (!open) quoteDialog.closeQuote();
         }}
-        {...(game.status === 'pending'
-          ? {}
-          : {
+        {...(canTradeIn(game.status)
+          ? {
               onTradeClick: (s: string) => {
                 onTradeSymbol?.(s);
                 quoteDialog.openTradeOrder(s, 'buy');
               },
-            })}
+            }
+          : {})}
       />
       <TradeOrderDialog
         open={quoteDialog.tradeOrderOpen}

@@ -13,13 +13,6 @@ app.patch('/admin/players/:playerId/cash', {}, async (request: any) => {
   });
 });
 
-// NEGATIVE (allowlisted): reset restores the starting balance.
-app.post('/admin/games/:id/reset', {}, async (request: any) => {
-  await db.transaction(async (tx: any) => {
-    await tx.update(gamePlayers).set({ cashBalance: Number(request.body.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
-  });
-});
-
 // POSITIVE: same shorthand shape on a route that is not allowlisted.
 app.patch('/admin/players/:playerId/bonus', {}, async (request: any) => {
   const [pl] = await db.select().from(gamePlayers).where(eq(gamePlayers.id, request.params.playerId));
@@ -53,13 +46,11 @@ export async function unrelated(m: Map<string, unknown>) {
   m.set('k', { cashBalance: 5 });
 }
 
-// NEGATIVE (allowlisted): real reset shape, starting balance read from the game row.
+// POSITIVE: the reset route itself is no longer the allowlisted place; GameLifecycle.reset is.
 app.post('/admin/games/:id/reset', {}, async (request: any) => {
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, request.params.id));
   await db.transaction(async (tx: any) => {
-    if (game) {
-      await tx.update(gamePlayers).set({ cashBalance: Number(game.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
-    }
+    await tx.update(gamePlayers).set({ cashBalance: Number(game.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
   });
 });
 

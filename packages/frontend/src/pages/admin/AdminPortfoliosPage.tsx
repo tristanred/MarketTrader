@@ -25,6 +25,8 @@ import { toast } from '@/components/ui/toast';
 import { ConfirmDialog } from '@/components/admin/ConfirmDialog';
 import { toastApiError } from '@/lib/toastApiError';
 import { formatUSD, formatPct, cn } from '@/lib/utils';
+import { holdingsAtCost, valueHolding } from '@/lib/positionView';
+import { AT_COST_TOTAL_NOTE, AtCostTag, DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 
 export function AdminPortfoliosPage() {
   const [params, setParams] = useSearchParams();
@@ -476,7 +478,11 @@ function PlayerEditor({
   );
 }
 
-function PortfolioSummaryCard({
+/**
+ * The selected player's portfolio as the server values it. Each holding goes
+ * through {@link valueHolding}, so one with no quote shows no price and no P&L.
+ */
+export function PortfolioSummaryCard({
   loading,
   isError,
   data,
@@ -498,6 +504,9 @@ function PortfolioSummaryCard({
                 <span className="ml-2 text-xs text-muted-foreground">
                   (incl. {formatUSD(data.reservedCash)} held by open buy orders)
                 </span>
+              )}
+              {holdingsAtCost(data) > 0 && (
+                <p className="text-right text-xs text-muted-foreground">{AT_COST_TOTAL_NOTE}</p>
               )}
             </div>
           )}
@@ -529,31 +538,48 @@ function PortfolioSummaryCard({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {data.holdings.map((h) => (
-                    <TableRow key={h.symbol}>
-                      <TableCell className="font-medium">{h.symbol}</TableCell>
-                      <TableCell className="text-right">{h.quantity}</TableCell>
-                      <TableCell className="text-right">
-                        {formatUSD(h.avgCostBasis)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        {formatUSD(h.currentPrice)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        {formatUSD(h.marketValue)}
-                      </TableCell>
-                      <TableCell
-                        className={cn(
-                          'text-right tabular-nums',
-                          h.unrealizedPnL > 0 && 'text-success',
-                          h.unrealizedPnL < 0 && 'text-destructive',
+                  {data.holdings.map((h) => {
+                    const { price, position } = valueHolding(h, {});
+                    return (
+                      <TableRow key={h.symbol}>
+                        <TableCell className="font-medium">{h.symbol}</TableCell>
+                        <TableCell className="text-right">{h.quantity}</TableCell>
+                        <TableCell className="text-right">
+                          {formatUSD(h.avgCostBasis)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {price ? (
+                            <>
+                              {price.delayed && <DelayedTag className="mr-1.5 text-xs" />}
+                              {formatUSD(price.value)}
+                            </>
+                          ) : (
+                            <>
+                              <NoQuoteTag className="mr-1.5 text-xs" />—
+                            </>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {position.valuedAt === 'cost' && <AtCostTag className="mr-1.5 text-xs" />}
+                          {formatUSD(position.value)}
+                        </TableCell>
+                        {position.valuedAt === 'cost' ? (
+                          <TableCell className="text-right tabular-nums">—</TableCell>
+                        ) : (
+                          <TableCell
+                            className={cn(
+                              'text-right tabular-nums',
+                              position.unrealizedPnL > 0 && 'text-success',
+                              position.unrealizedPnL < 0 && 'text-destructive',
+                            )}
+                          >
+                            {formatUSD(position.unrealizedPnL)}{' '}
+                            <span className="text-xs">({formatPct(position.unrealizedPnLPercent)})</span>
+                          </TableCell>
                         )}
-                      >
-                        {formatUSD(h.unrealizedPnL)}{' '}
-                        <span className="text-xs">({formatPct(h.unrealizedPnLPercent)})</span>
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
             )}

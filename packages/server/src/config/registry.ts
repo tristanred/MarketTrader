@@ -361,7 +361,7 @@ export const CONFIG_REGISTRY = {
   WS_REVALIDATE_INTERVAL_MS: {
     category: 'websocket', kind: 'integer', unit: 'ms', mutability: 'restart',
     description: 'How often live sockets are re-checked for expired tokens and revoked access.',
-    restartReason: 'Each WebSocket route arms its sweep timer once at registration.',
+    restartReason: 'Read once, when each WebSocket route registers its sweep job.',
   },
 
   // ── observability ───────────────────────────────────────────────────────

@@ -189,7 +189,7 @@ The next `docker compose up --build` picks it up. For multi-replica deployments,
 
 ### Graceful shutdown
 
-`docker compose stop server` sends SIGTERM. The server stops accepting connections, drains the WebSocket poll interval, closes the Postgres pool, and exits within 10s. After that it's force-killed.
+`docker compose stop server` sends SIGTERM. The server stops accepting connections and lets requests in flight finish, stops every background loop (each waits for a tick it is in the middle of), waits for the event handlers those ticks and requests started, closes the Postgres pool, and exits within 10s. After that it's force-killed.
 
 ### Rollback
 

@@ -10,6 +10,8 @@ import { registerWebsocket } from '../../src/plugins/websocket.js';
 import { registerJwt } from '../../src/plugins/jwt.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { liveRoute } from '../../src/ws/live-route.js';
+import { globalLiveRoute } from '../../src/ws/global-live-route.js';
+import { GlobalClientRegistry } from '../../src/ws/global-registry.js';
 import { AchievementEngine } from '../../src/achievements/engine.js';
 import { EventBus } from '../../src/events/bus.js';
 import { SystemSettingsService } from '../../src/services/system-settings.js';
@@ -27,6 +29,7 @@ import type { Db } from '../../src/db/index.js';
  */
 
 /** Positions of SELECTs in the upgrade handler's query sequence. */
+const ACCOUNT_SELECT_INDEX = 1;
 const MEMBERSHIP_SELECT_INDEX = 2;
 const REPLAY_SELECT_INDEX = 3;
 
@@ -34,6 +37,7 @@ const REPLAY_SELECT_INDEX = 3;
 interface QueryStep extends PromiseLike<unknown> {
   from(arg: unknown): QueryStep;
   where(arg: unknown): QueryStep;
+  leftJoin(table: unknown, on: unknown): QueryStep;
   orderBy(arg: unknown): QueryStep;
   limit(arg: unknown): QueryStep;
 }
@@ -111,6 +115,7 @@ function gateQuery(builder: QueryStep, gate: Promise<void>): QueryStep {
   const gated: QueryStep = {
     from: (arg) => { step = step.from(arg); return gated; },
     where: (arg) => { step = step.where(arg); return gated; },
+    leftJoin: (table, on) => { step = step.leftJoin(table, on); return gated; },
     orderBy: (arg) => { step = step.orderBy(arg); return gated; },
     limit: (arg) => { step = step.limit(arg); return gated; },
     then: (onFulfilled, onRejected) => gate.then(() => step.then(onFulfilled, onRejected)),
@@ -139,6 +144,7 @@ describe('the connect-time replay window', () => {
   let wsApp: FastifyInstance;
   let db: Db;
   let registry: GameClientRegistry;
+  let globalRegistry: GlobalClientRegistry;
   let gate: ReplaySelectGate;
   let port: number;
 
@@ -171,6 +177,8 @@ describe('the connect-time replay window', () => {
     // A sweep would issue its own SELECTs and throw the gate's count off; an
     // hour-long interval keeps it out of the way.
     await wsApp.register(liveRoute(gate.wrap(db), registry, engine, 3_600_000));
+    globalRegistry = new GlobalClientRegistry();
+    await wsApp.register(globalLiveRoute(gate.wrap(db), globalRegistry, 3_600_000));
     await wsApp.listen({ port: 0, host: '127.0.0.1' });
     port = (wsApp.server.address() as AddressInfo).port;
   });
@@ -277,5 +285,94 @@ describe('the connect-time replay window', () => {
     // fired: never removed, and before the readyState guard it held one of the
     // user's wsConnections slots for the life of the process.
     expect(registry.getClients(player.gameId).size).toBe(0);
+  });
+  /** Waits until the server side of every socket has emitted `close`. */
+  async function serverSocketsDrained(): Promise<void> {
+    const deadline = Date.now() + 2000;
+    while (wsApp.websocketServer.clients.size > 0) {
+      if (Date.now() > deadline) throw new Error('server socket never closed');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
+  /** Polls until the socket is registered in `gameId`, or times out. */
+  async function registeredIn(gameId: string): Promise<WebSocket> {
+    const deadline = Date.now() + 2000;
+    for (;;) {
+      const [server] = [...registry.getClients(gameId).keys()];
+      if (server) return server;
+      if (Date.now() > deadline) throw new Error('socket never registered');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
+  for (const [label, index] of [
+    ['account', ACCOUNT_SELECT_INDEX],
+    ['membership', MEMBERSHIP_SELECT_INDEX],
+  ] as const) {
+    // The browser sends its first subscribe from `onopen`, which fires before
+    // admission has read anything; a frame with no `message` listener yet is
+    // silently dropped by @fastify/websocket, and the client's dedup key then
+    // suppresses a resend until its symbol set changes.
+    it.fails(`applies a subscribe frame sent while the ${label} read is in flight`, async () => {
+      const player = await makePlayer(`admission-subscribe-${label}`);
+      gate.arm(index);
+      const client = new WebSocket(`ws://127.0.0.1:${port}/games/${player.gameId}/live`, [
+        WS_AUTH_SUBPROTOCOL,
+        player.token,
+      ]);
+      await waitForOpen(client);
+      await gate.whenParked();
+
+      client.send(JSON.stringify({ event: 'subscribe', data: { symbols: ['AAPL'] } }));
+      // Let the frame reach the server while the handler is still parked.
+      await new Promise((r) => setTimeout(r, 20));
+      gate.release();
+
+      const server = await registeredIn(player.gameId);
+      await new Promise((r) => setTimeout(r, 20));
+      try {
+        expect([...(registry.getEntry(player.gameId, server)?.subscriptions ?? [])]).toEqual(['AAPL']);
+      } finally {
+        client.close();
+        await serverSocketsDrained();
+      }
+    });
+  }
+
+  it('never registers a socket whose peer left while the account read was in flight', async () => {
+    const player = await makePlayer('admission-close-account');
+    gate.arm(ACCOUNT_SELECT_INDEX);
+    const client = new WebSocket(`ws://127.0.0.1:${port}/games/${player.gameId}/live`, [
+      WS_AUTH_SUBPROTOCOL,
+      player.token,
+    ]);
+    await waitForOpen(client);
+    await gate.whenParked();
+
+    client.close();
+    await serverSocketsDrained();
+    gate.release();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(registry.getClients(player.gameId).size).toBe(0);
+  });
+
+  it('never registers a global socket whose peer left while the account read was in flight', async () => {
+    const player = await makePlayer('admission-close-global');
+    gate.arm(ACCOUNT_SELECT_INDEX);
+    const client = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [
+      WS_AUTH_SUBPROTOCOL,
+      player.token,
+    ]);
+    await waitForOpen(client);
+    await gate.whenParked();
+
+    client.close();
+    await serverSocketsDrained();
+    gate.release();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(globalRegistry.size).toBe(0);
   });
 });

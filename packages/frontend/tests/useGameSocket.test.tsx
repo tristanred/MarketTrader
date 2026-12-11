@@ -334,11 +334,11 @@ describe('useGameSocket', () => {
     expect(useLiveStore.getState().recentTrades[0]?.symbol).toBe('AAPL');
   });
 
-  // Known defect (e2e/player/websocket.spec.ts fixme): the arena's leaderboard
-  // reads `gameKeys.detail(...).leaderboard`, and nothing the socket receives
-  // reaches it — the `● LIVE` badge sits over rows that only refresh on the
-  // viewer's own mutation.
-  it.fails('writes a leaderboard_update into the game-detail cache the leaderboard panel reads', async () => {
+  // The arena's leaderboard reads `gameKeys.detail(...).leaderboard`. Before
+  // this path existed the socket wrote the payload into a store nothing read,
+  // and the `● LIVE` badge sat over rows that refreshed only on the viewer's
+  // own mutation.
+  it("moves another player's trade onto the leaderboard the panel reads", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const before: LeaderboardEntry[] = [
       { playerId: 'u1', gamePlayerId: 'gp1', username: 'alice', cashBalance: 10_000, totalValue: 10_000, rank: 1 },
@@ -358,8 +358,12 @@ describe('useGameSocket', () => {
         event: 'trade_executed',
         data: { playerId: 'u2', symbol: 'AAPL', direction: 'buy', quantity: 10, price: 180, executedAt: '2026-05-12T00:00:00Z' },
       });
-      ws.receive({ event: 'leaderboard_update', data: after });
     });
+    // The fill alone refetches nothing game-wide; the broadcast that follows
+    // carries the new standings.
+    expect(qc.getQueryState(gameKeys.detail('game-1'))?.isInvalidated).toBe(false);
+
+    act(() => ws.receive({ event: 'leaderboard_update', data: after }));
 
     const detail = qc.getQueryData<GameWithLeaderboard>(gameKeys.detail('game-1'));
     expect(detail?.leaderboard).toEqual(after);

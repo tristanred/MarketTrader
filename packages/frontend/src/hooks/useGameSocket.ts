@@ -4,8 +4,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { useLiveStore } from '@/stores/liveStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { ReconnectController, attachResumeListeners } from '@/lib/reconnect';
-import { tradeKeys } from '@/api/trades';
-import { leaderboardHistoryKeys } from '@/api/leaderboard-history';
+import { applyGameEvent } from '@/api/game-events';
 import { toast } from '@/components/ui/toast';
 import { useAchievementUnlockStream } from './useAchievementUnlockStream';
 import { isStaleCredentialClose, wsAuthProtocols } from '@/lib/wsAuth';
@@ -121,49 +120,10 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
       ws.onmessage = (evt) => {
         try {
           const parsed = JSON.parse(evt.data) as WsServerEvent;
-          const store = useLiveStore.getState();
-          if (parsed.event === 'price_update') store.applyPriceUpdate(parsed.data);
-          else if (parsed.event === 'leaderboard_update') {
-            store.applyLeaderboard(parsed.data);
-            // History snapshot was written server-side just before this
-            // broadcast — refresh sparklines and the race chart so they
-            // pick up the new point on the next render.
-            void qcRef.current.invalidateQueries({ queryKey: leaderboardHistoryKeys.all });
-          }
-          else if (parsed.event === 'trade_executed') {
-            store.applyTradeExecuted(parsed.data);
-            // A working order may have just flipped to executed — refresh.
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-            // `playerId` here is a user id. Our own fill — including a resting
-            // order the settler just filled — needs a chart marker and a fresh
-            // avg-cost line.
-            if (parsed.data.playerId === myUserIdRef.current) {
-              void qcRef.current.invalidateQueries({ queryKey: tradeKeys.history(gameId), exact: true });
-              void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-            }
-          } else if (parsed.event === 'order_placed') {
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-            // Our own new order holds cash or shares, so buying power and the
-            // "N in orders" marks change — also in the tabs that did not place it.
-            if (parsed.data.playerId === myUserIdRef.current) {
-              void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-            }
-          } else if (parsed.event === 'order_cancelled') {
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.pending(gameId) });
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.portfolio(gameId) });
-          } else if (parsed.event === 'order_triggered') {
-            void qcRef.current.invalidateQueries({ queryKey: tradeKeys.working(gameId) });
-            toast({
-              title: 'Stop triggered',
-              description: `Order ${parsed.data.tradeId.slice(0, 8)} now resting as a limit at ${parsed.data.triggerPrice.toFixed(2)}.`,
-              variant: 'success',
-            });
-          } else if (parsed.event === 'achievement_unlocked') {
-            handleAchievementUnlockRef.current(parsed.data);
-            void qcRef.current.invalidateQueries({ queryKey: ['achievements', gameId] });
-          } else if (parsed.event === 'error' && parsed.data.limit === 'wsSubscribes') {
+          if (parsed.event === 'price_update') {
+            useLiveStore.getState().applyPriceUpdate(parsed.data);
+          } else if (parsed.event === 'error') {
+            if (parsed.data.limit !== 'wsSubscribes') return;
             // The server still holds the previous set, so what we last sent is
             // not what it has; forget it so the retry is not skipped as a repeat.
             lastSentKeyRef.current = null;
@@ -173,6 +133,21 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
               if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
               sendSubscribe(ws, symbolsRef.current);
             }, SUBSCRIBE_RETRY_MS);
+          } else {
+            if (parsed.event === 'order_triggered') {
+              toast({
+                title: 'Stop triggered',
+                description: `Order ${parsed.data.tradeId.slice(0, 8)} now resting as a limit at ${parsed.data.triggerPrice.toFixed(2)}.`,
+                variant: 'success',
+              });
+            } else if (parsed.event === 'achievement_unlocked') {
+              handleAchievementUnlockRef.current(parsed.data);
+            } else if (parsed.event === 'leaderboard_update') {
+              useLiveStore.getState().applyLeaderboard(parsed.data);
+            } else if (parsed.event === 'trade_executed') {
+              useLiveStore.getState().applyTradeExecuted(parsed.data);
+            }
+            applyGameEvent(qcRef.current, { gameId, viewerUserId: myUserIdRef.current }, parsed);
           }
         } catch {
           // malformed — drop

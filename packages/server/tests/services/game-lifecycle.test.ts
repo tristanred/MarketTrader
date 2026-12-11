@@ -131,6 +131,47 @@ describe('GameLifecycle status transitions', () => {
     expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
   });
 
+  it('sweepStatuses moves every game behind the clock, with effects, and leaves the rest', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const toStart = await insertGame('2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z', 'pending');
+    const toEnd = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    const skipped = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'pending');
+    const upcoming = await insertGame('2099-01-01T00:00:00.000Z', '2099-06-01T00:00:00.000Z', 'pending');
+    const running = await insertGame('2026-01-01T00:00:00.000Z', '2099-06-01T00:00:00.000Z', 'active');
+
+    expect(await lifecycle.sweepStatuses(NOW)).toBeGreaterThanOrEqual(3);
+    expect(await storedStatus(toStart.id)).toBe('active');
+    expect(await storedStatus(toEnd.id)).toBe('ended');
+    expect(await storedStatus(skipped.id)).toBe('ended');
+    expect(await storedStatus(upcoming.id)).toBe('pending');
+    expect(await storedStatus(running.id)).toBe('active');
+    expect(ofType(events, 'game.started', toStart.id)).toHaveLength(1);
+    expect(ofType(events, 'game.ended', toEnd.id)).toHaveLength(1);
+    expect(ofType(events, 'game.ended', skipped.id)).toHaveLength(1);
+
+    // A second sweep finds nothing left to do.
+    expect(await lifecycle.sweepStatuses(NOW)).toBe(0);
+  });
+
+  // Pinned, a product question: forceStatus can move an ended game back, and
+  // the next tick then ends it again — a second finale, with no request needed.
+  it('a game forced back to active after its end is ended again by the next sweep', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    await lifecycle.recomputeStatus(g, NOW);
+    expect(await lifecycle.forceStatus(userId, g.id, 'active')).toBe(true);
+    await lifecycle.sweepStatuses(NOW);
+    expect(await storedStatus(g.id)).toBe('ended');
+    expect(ofType(events, 'game.ended', g.id)).toHaveLength(2);
+  });
+
+  it('a sweep racing a request runs the end once', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    await Promise.all([lifecycle.sweepStatuses(NOW), lifecycle.recomputeStatus(g, NOW)]);
+    expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
+  });
+
   it('recomputeStatuses returns statuses for all games', async () => {
     const { lifecycle } = lifecycleWithLog();
     const g1 = await insertGame('2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');

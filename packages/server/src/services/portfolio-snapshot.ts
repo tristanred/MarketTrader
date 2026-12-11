@@ -136,10 +136,9 @@ export async function recordSnapshot(
 
 /**
  * Snapshot every active game in one pass. Used by the periodic worker.
- * Status is read from the stored column rather than recomputed, so running
- * end-of-game effects stays with whichever request observes the transition.
- * Nothing sweeps that column on a timer: a game past its end date that no
- * request has observed yet still reads `active` and is still snapshotted here.
+ * Status is read from the stored column rather than recomputed: the
+ * pending-orders tick sweeps it through `GameLifecycle.sweepStatuses`, so a
+ * game past its end date reads `active` here for at most one tick.
  */
 export async function recordSnapshotsForActiveGames(db: Db, bus?: EventBus): Promise<void> {
   const activeGames = await db

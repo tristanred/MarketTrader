@@ -285,6 +285,7 @@ export async function buildApp(
       marketStatusProvider,
       registry,
       bus,
+      lifecycle,
       config: runtimeConfig,
       logger: app.log,
     });

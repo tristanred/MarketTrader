@@ -1,4 +1,4 @@
-import { and, count, eq, inArray } from 'drizzle-orm';
+import { and, count, eq, inArray, lte, or } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { GameStatus } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
@@ -376,6 +376,35 @@ export class GameLifecycle {
       seen = fresh;
     }
     throw new Error(`game ${game.id}: status kept changing under ${MAX_TRANSITION_ATTEMPTS} observations`);
+  }
+
+  /**
+   * Moves every game whose stored status is behind the clock, running each
+   * transition's effects — so a game starts and ends on time even when no
+   * request observes it. One game's failure is logged and does not stop the
+   * rest. Returns how many games were due.
+   */
+  async sweepStatuses(now = new Date().toISOString()): Promise<number> {
+    const { games } = schema;
+    const due = await this.db
+      .select({ id: games.id, startDate: games.startDate, endDate: games.endDate, status: games.status })
+      .from(games)
+      .where(
+        or(
+          and(eq(games.status, 'pending'), lte(games.startDate, now)),
+          and(eq(games.status, 'active'), lte(games.endDate, now)),
+        ),
+      );
+    // One at a time: an end runs a snapshot per player, and on SQLite each
+    // write holds the database lock.
+    for (const game of due) {
+      try {
+        await this.recomputeStatus(game, now);
+      } catch (err) {
+        this.logger?.error({ err, gameId: game.id }, 'game status sweep failed for one game');
+      }
+    }
+    return due.length;
   }
 
   /** {@link recomputeStatus} for several games at once; returns `gameId → status`. */

@@ -16,6 +16,7 @@ import type { StockProvider } from '../../providers/index.js';
 import { TradeError } from '../../providers/index.js';
 import { creditCash, debitCash } from '../../services/cash.js';
 import { reverseFill } from '../../services/order-reservation.js';
+import { HoldingHistoryMismatchError, repriceBuyInHolding } from '../../services/holdings.js';
 import { AdminRefusal } from './refusal.js';
 import type { EventBus } from '../../events/bus.js';
 import type { GameClientRegistry } from '../../ws/registry.js';
@@ -291,7 +292,7 @@ export function adminTradesRoutes(
 
     app.patch('/admin/trades/:id/price', {
       onRequest: rawApp.requireAdmin,
-      schema: { tags: ['Admin'], summary: 'Adjust the recorded fill price; cash delta is applied. Refuses if cash would go negative.', security: [{ bearerAuth: [] }], params: idParams, body: priceBody },
+      schema: { tags: ['Admin'], summary: 'Adjust the recorded fill price; cash delta is applied and a buy\'s holding cost re-derived. Refuses if cash would go negative or the holding does not match its trades.', security: [{ bearerAuth: [] }], params: idParams, body: priceBody },
     }, async (request, reply) => {
       const { id } = request.params;
       const { price: newPrice } = request.body;
@@ -331,6 +332,14 @@ export function adminTradesRoutes(
           if (cashDelta >= 0) await creditCash(tx, trade.gamePlayerId, cashDelta);
           else await debitCash(tx, trade.gamePlayerId, -cashDelta);
 
+          // A buy's price is folded into the holding's average cost; a sell's is not.
+          if (trade.direction === 'buy') {
+            const position = { gamePlayerId: trade.gamePlayerId, symbol: trade.symbol };
+            if (!(await repriceBuyInHolding(tx, position, id, newPrice))) {
+              throw new AdminRefusal(409, { error: 'race_lost' });
+            }
+          }
+
           // Guarded on the status and price the delta was computed from, so an
           // edit cannot apply to a trade a reversal or another edit changed since.
           const edited = await tx
@@ -352,6 +361,9 @@ export function adminTradesRoutes(
         });
       } catch (err) {
         if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
+        if (err instanceof HoldingHistoryMismatchError) {
+          return reply.status(409).send({ error: 'holding_history_mismatch', message: err.message });
+        }
         // The guarded debit lost to a trade that committed after the read.
         if (err instanceof TradeError && err.code === 'INSUFFICIENT_FUNDS') {
           return reply.status(409).send({ error: 'race_lost' });

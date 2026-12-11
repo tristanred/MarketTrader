@@ -12,6 +12,13 @@ import { subjectOf, type LimitResolver, type LimitSubject } from './resolver.js'
  */
 export type CallerCountedKey = Exclude<LimitKey, RowKey>;
 
+/**
+ * Row keys a route enforces by name. Not `openOrders`: a bracket inserts three
+ * rows, so its check is `open + rowsToInsert > max`, which only
+ * `assertOpenOrderCapacity` makes.
+ */
+export type EnforcedRowKey = Exclude<RowKey, 'openOrders'>;
+
 /** Called once per denial. The usage tracker is the real recorder. */
 export type DenialRecorder = (subject: LimitSubject, key: LimitKey | string) => void;
 
@@ -54,7 +61,7 @@ export class LimitEnforcer {
    * already reached the request's limit, with `Retry-After` for a windowed key.
    * `reader` is the app `db`, or the insert's transaction where there is one.
    */
-  enforceCount<K extends RowKey>(
+  enforceCount<K extends EnforcedRowKey>(
     request: FastifyRequest,
     key: K,
     reader: Reader,
@@ -64,7 +71,7 @@ export class LimitEnforcer {
   }
 
   /** Same as {@link LimitEnforcer.enforceCount} for a subject not tied to a request. */
-  enforceCountFor<K extends RowKey>(
+  enforceCountFor<K extends EnforcedRowKey>(
     subject: LimitSubject,
     key: K,
     reader: Reader,

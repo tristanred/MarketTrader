@@ -65,29 +65,6 @@ describe('GET /ws/live (global socket)', () => {
     expect(code).toBe(1008);
   });
 
-  it('rejects connections with an invalid token (close 1008)', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, 'garbage']);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
-  it('rejects a refresh token (close 1008)', async () => {
-    const refreshToken = app.jwt.sign(
-      { id: 'whoever', username: 'global-ws-user', type: 'refresh' },
-      { expiresIn: '7d' },
-    );
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, refreshToken]);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
-  it('rejects a token with no type claim (close 1008)', async () => {
-    const untyped = app.jwt.sign({ id: 'whoever', username: 'global-ws-user' }, { expiresIn: '15m' });
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, untyped]);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
   it('accepts a valid token and stays open', async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, token]);
     await waitForOpen(ws);

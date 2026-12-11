@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import { computeLeaderboard } from '../../src/services/leaderboard.js';
 import { loadPlayerPortfolio } from '../../src/services/portfolio.js';
 import {
@@ -20,8 +20,12 @@ const provider = new MockStockProvider();
 
 let seeded: { db: Db; gamePlayerIds: string[] } | null = null;
 afterEach(async () => {
-  if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+  const checked = seeded;
   seeded = null;
+  if (checked) {
+    await expectReservationInvariant(checked.db, checked.gamePlayerIds);
+    await expectCashInvariant(checked.db, checked.gamePlayerIds);
+  }
 });
 
 async function seed(): Promise<{ db: Db; gameId: string; gamePlayerId: string }> {

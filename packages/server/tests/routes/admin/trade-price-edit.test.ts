@@ -6,6 +6,7 @@ import { schema } from '../../../src/db/index.js';
 import { createTestAppWithDb, registerAdmin } from '../../helpers/app.js';
 import { MockStockProvider } from '../../helpers/mock-provider.js';
 import { executeTrade } from '../../../src/services/trade.js';
+import { expectCashInvariant } from '../../helpers/invariants.js';
 
 const START = 10_000;
 
@@ -29,8 +30,13 @@ describe('PATCH /admin/trades/:id/price', () => {
     await app.close();
   });
 
-  afterEach(() => {
+  const players: string[] = [];
+  /** Players whose balance a test wrote directly, so no trade explains it. */
+  const balanceSetByHand: string[] = [];
+
+  afterEach(async () => {
     vi.restoreAllMocks();
+    await expectCashInvariant(db, players, { balanceSetByHand });
   });
 
   const auth = () => ({ Authorization: `Bearer ${adminToken}` });
@@ -54,6 +60,7 @@ describe('PATCH /admin/trades/:id/price', () => {
       .from(schema.gamePlayers)
       .where(eq(schema.gamePlayers.gameId, gameId))
       .limit(1);
+    players.push(player!.id);
     return player!.id;
   }
 
@@ -136,6 +143,7 @@ describe('PATCH /admin/trades/:id/price', () => {
         .update(schema.gamePlayers)
         .set({ cashBalance: sql`${schema.gamePlayers.cashBalance} + 500` })
         .where(eq(schema.gamePlayers.id, gamePlayerId));
+      balanceSetByHand.push(gamePlayerId);
     });
 
     const res = await editPrice(bought.id, 90);

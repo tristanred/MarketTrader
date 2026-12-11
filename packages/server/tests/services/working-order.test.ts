@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   placeWorkingOrder,
@@ -24,8 +24,13 @@ type Db = Awaited<ReturnType<typeof createTestDb>>;
 // exactly what its open sells ask for.
 let seeded: { db: Db; gamePlayerIds: string[] } | null = null;
 afterEach(async () => {
-  if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+  const checked = seeded;
+  // Reset first: a failed check must not carry this test's players into the next one.
   seeded = null;
+  if (checked) {
+    await expectReservationInvariant(checked.db, checked.gamePlayerIds);
+    await expectCashInvariant(checked.db, checked.gamePlayerIds);
+  }
 });
 
 async function seed(opts: { cash?: number } = {}): Promise<{ db: Db; gamePlayerId: string }> {
@@ -828,6 +833,8 @@ describe('placeWorkingOrder — bracket reservations', () => {
     await expect(longBracket(db, gamePlayerId, 'BRFL')).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
     expect(await getCash(db, gamePlayerId)).toBe(500);
     expect(await rowsOf(db, gamePlayerId)).toEqual([]);
+    // No trade explains the hook's balance, so the cash replay cannot hold for this player.
+    await discardCorruptPlayer(db, gamePlayerId);
   });
 
   it('a short entry that loses its shares inside the transaction leaves no rows behind', async () => {

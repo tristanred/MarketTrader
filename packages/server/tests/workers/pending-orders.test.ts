@@ -3,7 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import type { Db } from '../../src/db/index.js';
 import { schema } from '../../src/db/index.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
@@ -28,8 +28,12 @@ describe('runPendingOrdersTick — every sell records the close', () => {
   let seeded: { db: Db; gamePlayerIds: string[] } | null = null;
 
   afterEach(async () => {
-    if (seeded) await expectReservationInvariant(seeded.db, seeded.gamePlayerIds);
+    const checked = seeded;
     seeded = null;
+    if (checked) {
+      await expectReservationInvariant(checked.db, checked.gamePlayerIds);
+      await expectCashInvariant(checked.db, checked.gamePlayerIds);
+    }
   });
 
   async function setup() {

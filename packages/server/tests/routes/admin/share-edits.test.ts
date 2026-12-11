@@ -335,6 +335,37 @@ describe('admin share edits', () => {
     });
   });
 
+  describe('POST /admin/trades/:id/reverse — game_player_stats', () => {
+    // Current behaviour, recorded rather than endorsed: a reversal undoes cash
+    // and shares but leaves the trade in the player's stats (an open question
+    // for the owner; several of those columns are extremes and streaks that a
+    // decrement cannot undo).
+    it('leaves the reversed sell in the trade counts and the realized P&L', async () => {
+      const { gamePlayerId } = await newPlayer();
+      await buy(gamePlayerId, 'RVST', 10, 90);
+      const { trade } = await sell(gamePlayerId, 'RVST', 10, 150);
+      const statsOf = async () => {
+        const [row] = await db
+          .select()
+          .from(schema.gamePlayerStats)
+          .where(eq(schema.gamePlayerStats.gamePlayerId, gamePlayerId));
+        return row;
+      };
+      const before = await statsOf();
+      expect(before).toMatchObject({ totalTrades: 2, sellTrades: 1, realizedPnl: 600, winningClosedPositions: 1 });
+
+      expect((await reverse(trade.id)).statusCode).toBe(204);
+
+      expect(await statsOf()).toMatchObject({
+        totalTrades: 2,
+        sellTrades: 1,
+        realizedPnl: 600,
+        winningClosedPositions: 1,
+        totalVolumeTraded: before!.totalVolumeTraded,
+      });
+    });
+  });
+
   describe('POST /admin/games/:id/reset', () => {
     it('removes holdings together with the orders that held their shares', async () => {
       const { gameId, gamePlayerId } = await newPlayer();

@@ -5,10 +5,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { useAuthStore } from '@/stores/authStore';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
-import type { GameStatus } from '@markettrader/shared';
+import type { GameStatus, StockQuote } from '@markettrader/shared';
+import { useLiveStore } from '@/stores/liveStore';
 
 // Mutable so a test can render the page for a game in another phase.
 const gameFixture = vi.hoisted(() => ({ status: 'active' as GameStatus }));
+// What the REST quote for the selected symbol has returned, if anything.
+const quoteFixture = vi.hoisted(() => ({ data: undefined as StockQuote | undefined }));
 
 vi.mock('@/api/games', async () => {
   const actual = await vi.importActual<typeof import('@/api/games')>('@/api/games');
@@ -99,7 +102,7 @@ vi.mock('@/api/stocks', async () => {
   const actual = await vi.importActual<typeof import('@/api/stocks')>('@/api/stocks');
   return {
     ...actual,
-    useStockQuote: () => ({ data: undefined, isLoading: false }),
+    useStockQuote: () => ({ data: quoteFixture.data, isLoading: false }),
     useStockSearch: () => ({ data: [], isLoading: false, error: null }),
   };
 });
@@ -156,6 +159,8 @@ describe('GameDetailPage', () => {
       user: { id: 'u2', username: 'tristan', groups: [] },
     });
     gameFixture.status = 'active';
+    quoteFixture.data = undefined;
+    useLiveStore.setState({ pricesBySymbol: {} });
     useQuoteDialogStore.getState().closeQuote();
     useQuoteDialogStore.getState().closeTradeOrder();
   });
@@ -247,6 +252,35 @@ describe('GameDetailPage', () => {
       useQuoteDialogStore.getState().openQuote('AAPL');
       expect(await screen.findByRole('link', { name: /view aapl on tradingview/i })).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /trade aapl/i })).toBeNull();
+    });
+  });
+
+  // The quote strip for the selected symbol (AAPL: portfolio row prices it at
+  // 189.42). Live 101, REST quote 102.
+  describe('quote strip price precedence', () => {
+    const tick = (price: number): StockQuote => ({
+      symbol: 'AAPL',
+      price,
+      change: 1.5,
+      changePercent: 0.5,
+      fetchedAt: '2026-05-14T00:00:00Z',
+    });
+
+    function stripPrice() {
+      // Label span → PanelHeader → Panel.
+      const panel = screen.getByText(/^Quote · AAPL$/).parentElement!.parentElement!;
+      return panel.querySelector('.text-xl')?.textContent ?? null;
+    }
+
+    it.each([
+      { live: true, quote: true, shown: '101.00' },
+      { live: false, quote: true, shown: '102.00' },
+      { live: false, quote: false, shown: null },
+    ])('live=$live quote=$quote → $shown', ({ live, quote, shown }) => {
+      if (live) useLiveStore.setState({ pricesBySymbol: { AAPL: tick(101) } });
+      if (quote) quoteFixture.data = tick(102);
+      render(wrap());
+      expect(stripPrice()).toBe(shown);
     });
   });
 });

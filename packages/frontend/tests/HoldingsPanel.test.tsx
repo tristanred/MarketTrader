@@ -1,7 +1,8 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { HoldingsPanel, type HoldingRow } from '@/components/game/arena/HoldingsPanel';
+import { useLiveStore } from '@/stores/liveStore';
 
 const ROWS: HoldingRow[] = [
   { symbol: 'AAPL', name: 'Apple Inc.', quantity: 120, reservedQuantity: 0, avgCost: 175, marketValue: 22730.4, pnlPct: 8.24 },
@@ -9,6 +10,10 @@ const ROWS: HoldingRow[] = [
 ];
 
 describe('HoldingsPanel', () => {
+  beforeEach(() => {
+    useLiveStore.setState({ pricesBySymbol: {} });
+  });
+
   it('renders one row per holding with all columns', () => {
     render(<HoldingsPanel rows={ROWS} />);
     expect(screen.getByText('AAPL')).toBeInTheDocument();
@@ -46,5 +51,31 @@ describe('HoldingsPanel', () => {
   it('uses loss color for negative P&L', () => {
     render(<HoldingsPanel rows={[{ ...ROWS[0]!, pnlPct: -3.5 }]} />);
     expect(screen.getByText('−3.50%').className).toMatch(/text-loss/);
+  });
+
+  // AAPL: 120 shares at $175, server value $22,730.40 (+8.24%).
+  describe('row price precedence', () => {
+    function aaplRow() {
+      return screen.getByRole('button', { name: /^AAPL,/ });
+    }
+
+    it('values the row at the server price without a live tick', () => {
+      render(<HoldingsPanel rows={ROWS} onSelect={vi.fn()} />);
+      expect(aaplRow()).toHaveTextContent('$22,730.40');
+      expect(aaplRow()).toHaveTextContent('+$1,730');
+      expect(aaplRow()).toHaveTextContent('+8.24%');
+    });
+
+    it('re-values the row at the live tick', () => {
+      useLiveStore.setState({
+        pricesBySymbol: {
+          AAPL: { symbol: 'AAPL', price: 200, change: 0, changePercent: 0, fetchedAt: '2026-05-14T00:00:00Z' },
+        },
+      });
+      render(<HoldingsPanel rows={ROWS} onSelect={vi.fn()} />);
+      expect(aaplRow()).toHaveTextContent('$24,000.00');
+      expect(aaplRow()).toHaveTextContent('+$3,000');
+      expect(aaplRow()).toHaveTextContent('+14.29%');
+    });
   });
 });

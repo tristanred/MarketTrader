@@ -470,4 +470,64 @@ describe('TradeOrderDialog', () => {
       expect(submitBtn()).toHaveTextContent(`Sell 50 ${SYMBOL}`);
     });
   });
+
+  // Which number the dialog prices the order at, given what each source holds.
+  // Live 101, REST quote 102, REST details 103, portfolio row 104.
+  describe('current-price precedence', () => {
+    function seed({ live, quote, details }: { live: boolean; quote: boolean; details: boolean }) {
+      useLiveStore.setState({ pricesBySymbol: live ? { [SYMBOL]: { ...liveQuote, price: 101 } } : {} });
+      vi.mocked(useStockQuote).mockReturnValue({
+        data: quote ? { ...liveQuote, price: 102 } : undefined,
+      } as unknown as ReturnType<typeof useStockQuote>);
+      vi.mocked(useStockDetails).mockReturnValue({
+        data: details ? { symbol: SYMBOL, price: 103, fetchedAt: liveQuote.fetchedAt } : undefined,
+      } as unknown as ReturnType<typeof useStockDetails>);
+      vi.mocked(usePortfolio).mockReturnValue({
+        data: {
+          cashBalance: 100_000,
+          holdings: [
+            {
+              symbol: SYMBOL,
+              quantity: 50,
+              reservedQuantity: 0,
+              avgCostBasis: 90,
+              currentPrice: 104,
+              marketValue: 50 * 104,
+              unrealizedPnL: 50 * 14,
+              unrealizedPnLPercent: 15.56,
+            },
+          ],
+          totalValue: 105_200,
+          reservedCash: 0,
+        } satisfies PlayerPortfolio,
+      } as unknown as ReturnType<typeof usePortfolio>);
+    }
+
+    function pricePerShare() {
+      return screen.getByText('Price per share').parentElement?.lastElementChild?.textContent;
+    }
+
+    it.each([
+      { live: true, quote: true, details: true, shown: '$101.00' },
+      { live: false, quote: true, details: true, shown: '$102.00' },
+      { live: false, quote: false, details: true, shown: '$103.00' },
+      { live: false, quote: false, details: false, shown: '—' },
+    ])('live=$live quote=$quote details=$details → $shown', ({ shown, ...sources }) => {
+      seed(sources);
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(pricePerShare()).toBe(shown);
+    });
+
+    it('skips the REST quote fetch while a live tick prices the symbol', () => {
+      seed({ live: true, quote: false, details: false });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: false });
+    });
+
+    it('fetches the REST quote when no live tick has landed', () => {
+      seed({ live: false, quote: false, details: false });
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      expect(vi.mocked(useStockQuote)).toHaveBeenLastCalledWith(SYMBOL, { enabled: true });
+    });
+  });
 });

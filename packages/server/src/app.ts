@@ -57,6 +57,7 @@ import type { LlmClient } from './providers/llm/interface.js';
 import { attachErrorCapture } from './observability/error-capture.js';
 import { registerOtel } from './plugins/otel.js';
 import { EventBus } from './events/bus.js';
+import { GameLifecycle } from './services/game-lifecycle.js';
 import { AchievementEngine } from './achievements/engine.js';
 import { registerAnalytics } from './observability/analytics.js';
 import { getPostHog, type AnalyticsClient } from './observability/posthog.js';
@@ -209,6 +210,8 @@ export async function buildApp(
     achievementEngine.stop();
   });
 
+  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log });
+
   const stopAnalytics = registerAnalytics(bus, db, analytics);
   app.addHook('onClose', async () => {
     stopAnalytics();
@@ -233,8 +236,8 @@ export async function buildApp(
   await app.register(healthRoutes);
   await app.register(versionRoutes);
   await app.register(authRoutes(db, new FailedLoginTracker(runtimeConfig, loginThrottle), limits));
-  await app.register(gameRoutes(db, limits, bus));
-  await app.register(publicGamesRoutes(db));
+  await app.register(gameRoutes(db, limits, lifecycle));
+  await app.register(publicGamesRoutes(db, lifecycle));
   await app.register(stockRoutes(db, provider, runtimeConfig));
   const stockAnalysis = new StockAnalysisService({
     db,
@@ -250,7 +253,7 @@ export async function buildApp(
   });
   await app.register(stockAnalysisRoutes(stockAnalysis, runtimeConfig));
   await app.register(
-    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, registry, leaderboardThrottleMs, bus),
+    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, lifecycle, registry, leaderboardThrottleMs, bus),
   );
   await app.register(marketStatusRoutes(marketStatusProvider, runtimeConfig));
   await app.register(watchlistRoutes(db, limits));
@@ -262,7 +265,7 @@ export async function buildApp(
     registry.countForUser(userId) + globalRegistry.countForUser(userId);
   await registerAdminGuard(app, db);
   await app.register(
-    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, bus, registry),
+    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, lifecycle, bus, registry),
   );
   await app.register(adminAchievementsRoutes(db, achievementEngine, systemSettings));
   const wsLimits = { limits, config: runtimeConfig, countUserSockets };
@@ -301,6 +304,7 @@ export async function buildApp(
       marketStatusProvider,
       registry,
       bus,
+      lifecycle,
       config: runtimeConfig,
       logger: app.log,
     }),

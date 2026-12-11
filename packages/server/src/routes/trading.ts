@@ -8,7 +8,7 @@ import type { StockProvider } from '../providers/index.js';
 import { StockProviderError, TradeError } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import type { MarketState } from '@markettrader/shared';
-import { recomputeGameStatus } from '../services/game-status.js';
+import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { nextSessionClose } from '../services/market-calendar.js';
 import { isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
@@ -104,7 +104,8 @@ const tradesQuerySchema = z.object({
  * events are broadcast to all connected clients in the game. The leaderboard broadcast
  * is throttled to at most once per second per game (map lives in this closure).
  * `config` supplies the live stale-trade and rate-limit-backoff settings.
- * `limits` supplies the caller's open-order cap.
+ * `limits` supplies the caller's open-order cap. `lifecycle` brings the game's status
+ * up to date before an order is accepted.
  */
 export function tradingRoutes(
   db: Db,
@@ -112,6 +113,7 @@ export function tradingRoutes(
   marketStatusProvider: MarketStatusProvider,
   config: ConfigReader,
   limits: Limits,
+  lifecycle: GameLifecycle,
   registry?: GameClientRegistry,
   leaderboardThrottleMs = LEADERBOARD_THROTTLE_MS,
   bus?: EventBus,
@@ -237,7 +239,7 @@ export function tradingRoutes(
             .send({ code: 'GTC_DISABLED', message: 'Good-Til-Cancelled orders are not allowed in this game' });
         }
 
-        const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
+        const status = await lifecycle.recomputeStatus(game);
         if (status !== 'active') {
           return reply.status(409).send({ error: 'GAME_NOT_ACTIVE', message: `Game is ${status}` });
         }

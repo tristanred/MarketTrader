@@ -65,6 +65,22 @@ describe('POST /games bounds', () => {
     expect(res.json<{ error: string }>().error).toMatch(/90 days/);
   });
 
+  it('rejects a game whose end date has already passed with 400', async () => {
+    const res = await create(window(-30, 10));
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toMatch(/endDate must be in the future/);
+  });
+
+  it('accepts a game that started an hour ago and is still running', async () => {
+    const start = Date.now() - 3_600_000;
+    const res = await create({
+      startDate: new Date(start).toISOString(),
+      endDate: new Date(start + 2 * 3_600_000).toISOString(),
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json<{ status: string }>().status).toBe('active');
+  });
+
   it('creates no row for a rejected game', async () => {
     const before = await app.inject({
       method: 'GET',

@@ -16,7 +16,7 @@ MarketTrader is a virtual stock trading tournament platform. Groups of friends c
 packages/
   server/     ← Fastify REST API + WebSocket server (Node.js + TypeScript)
               src/: routes services providers db ws events
-              workers (pending-orders settler, portfolio-snapshot, discover)
+              workers (pending-orders settler + game-status sweep, portfolio-snapshot, discover)
               achievements observability (OpenTelemetry)
   frontend/   ← React 19 + Vite SPA
   shared/     ← API contracts shared between server and frontend — types, plus the one
@@ -477,6 +477,28 @@ pnpm --filter server db:studio     # open Drizzle Studio
    cannot be fetched is carried at average cost and marked as such in the response
    (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order
 7. Leaderboard rank = descending portfolio value
+
+**Game lifecycle** (rule 5's `game.status`; `services/game-lifecycle.ts`):
+
+- **`games.status` changes only through `GameLifecycle`.** It is derived from the dates
+  (`pending` → `active` → `ended`) and written when something observes it. Routes call
+  `recomputeStatus` / `recomputeStatuses`; code without the server's bus (tools) reads `statusAt`
+  and writes nothing. `statusAt` compares parsed instants — Postgres returns the dates as
+  zone-less text, which sorts wrongly against an ISO string.
+- **A transition is a guarded write** (`UPDATE … WHERE status = <seen>`): exactly one caller wins,
+  and only the winner runs the effects (`game.started`, or the finale in `finish`: final snapshot,
+  ranking, day-counter flush, `game.ended`). Never write the status any other way, or the effects
+  run twice or never.
+- **The finale is delivered at most once.** It runs after the write commits, so a crash between
+  the two loses it. At-least-once would need a persisted "finale done" marker; there is none.
+- **The pending-orders tick sweeps statuses first** (`sweepStatuses`), so a game ends within one
+  tick of its end date whether or not anyone requests it. The fill paths still trust the stored
+  status, so an order can fill in that same tick (the open `fill-ignores-end-date` warnings).
+- **`ended` is final.** Admin force-status runs the same transition (a forced end gets its
+  finale), refuses to leave `ended` (409 `game_ended`), and refuses a `pending`/`active` the dates
+  would undo (409 `status_contradicts_dates`). Reset leaves the status alone.
+- **A game cannot be created already over:** `POST /games` refuses an `endDate` that is not in
+  the future (400). A start in the past is fine — the game starts at once.
 
 ---
 

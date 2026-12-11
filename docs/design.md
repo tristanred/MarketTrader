@@ -19,7 +19,8 @@ User picks a username and password. JWT token returned. No email required (MVP).
 
 ### 2. Create a game
 - Set a name, start date, end date, and starting balance (e.g. $100,000)
-- Game status: `pending` until start date, `active` during the trading window, `ended` after end date
+- The end date must be in the future (`POST /games` answers 400 otherwise). A start date in the past is accepted and the game starts at once, which is how "start now" works
+- Game status: `pending` until start date, `active` during the trading window, `ended` after end date. The status is derived from the dates and written by `GameLifecycle` (`services/game-lifecycle.ts`) whenever something observes the game: a request that reports or checks it, or the pending-orders worker's sweep on every tick
 - While `pending`, members can open the game page to research symbols and see who has joined. It shows when the game starts with a countdown, the status strip reads NOT STARTED rather than a day count, and the Buy/Sell buttons stay disabled. The page polls `GET /games/:id`, and re-reads it when the tab regains focus, and unlocks by itself when the server reports `active`; the server still refuses early trades with `GAME_NOT_ACTIVE`
 - Choose public (listed for everyone) or private (invite-only); public is the default
 - Share the invite link from the game info modal
@@ -29,7 +30,7 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Anyone with an invite code can enter it under "Join with code" in the games-list menu instead of following the link. The dialog takes a bare code (case, spaces and dashes don't matter) or a pasted `/join/:code` link, then opens the same `/join/:code` page so the game is shown before the viewer joins. Nothing is joined from the dialog itself
 - Public games can also be joined directly by raw ID; private games require the current invite code (validated server-side on join, not just at lookup) — a public listing seen before the game went private does not grant access
 - Balance starts fresh even if the game has been running
-- Joining is rejected once the game has ended
+- Joining is rejected once the game has ended (409). Join brings the status up to date first, so a game whose end date has just passed is refused even if nothing had marked it ended yet. Per-user seat quotas run after every refusal the game itself gives, just before the seat insert
 
 ### 4. Trade
 - Search for a stock or ETF ticker (e.g. "AAPL", "QQQ"). Yahoo search keeps quote types `EQUITY` and `ETF` only (mutual funds price once a day at NAV, indices are not tradable, crypto trades outside market hours), and the dropdowns mark ETF rows with an ETF badge (`assetType` on `StockSearchResult`). Discover movers stay equities only
@@ -43,9 +44,11 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - See leaderboard ranking in real-time
 
 ### 6. Game ends
-- Status flips to `ended` at `endDate`
+- Status flips to `ended` at `endDate`, at the latest on the next pending-orders tick (`PENDING_ORDERS_TICK_MS`), even if nobody opens the game
+- The finale runs once, in whichever caller wins the guarded status write: a final portfolio snapshot, the final ranking, the day-counter flush, then `game.ended` (which awards the end-of-game achievements). It runs after the write commits, so it is at-most-once: a crash in between loses it, and nothing re-runs it
 - Final leaderboard snapshot is preserved
 - No more trades accepted
+- `ended` is final. An admin can end a game early (`POST /admin/games/:id/status` with `ended`), which runs the same finale. Leaving `ended` is refused with 409 `game_ended`; forcing `pending` or `active` against what the dates say is refused with 409 `status_contradicts_dates` (edit the dates instead). An admin date edit that puts the end in the past ends the game at once, with its finale. `POST /admin/games/:id/reset` wipes trading but leaves the status and the finale's rows (snapshots, stats, achievements), so it does not reopen an ended game
 
 ---
 
@@ -380,7 +383,7 @@ Every abuse control is a **limit** with a key (`LimitKey`, `packages/shared/src/
 - `GAME_MAX_START_DELAY_DAYS`
 - `GAME_MAX_PLAYERS` (409 `GAME_FULL`)
 
-The first three are checked on `POST /games` (400 `{ error }`, an input error rather than `LIMIT_EXCEEDED`); the player cap is checked on join (409 `GAME_FULL`). Admin edits through `PATCH /admin/games/:id` and admin seating are not checked.
+The first three are checked on `POST /games` (400 `{ error }`, an input error rather than `LIMIT_EXCEEDED`), together with the rule that the end date is in the future; the player cap is checked on join (409 `GAME_FULL`). Admin edits through `PATCH /admin/games/:id` and admin seating are not checked.
 
 `/games/browse` is paginated. `/public/featured-games` only considers public games with at least two players; it takes the newest qualifying active games, then orders them by the mean percentage return of their top entries, so a huge starting balance cannot buy the top slot on the login page.
 
@@ -556,13 +559,24 @@ NYSE half-day early closes. A day order placed the day after Thanksgiving
 expires roughly three hours late. Bounded and documented at the call site;
 fixing it means teaching the market calendar about early closes.
 
-### Ended games depend on a status write to seal off
+### An order can fill in the seconds after a game's end
 
-`settlePendingTrades` and `evaluateTriggers` both refuse to fill orders in games
-whose status is not `active`. Nothing sweeps `games.status` on a timer —
-`recomputeGameStatus` runs only from route handlers — so a game whose end date
-has passed but which nobody has requested still reads `active` and its queued
-orders can still fill. Ranking-neutral today; a scheduled sweeper would close it.
+`settlePendingTrades` and `evaluateTriggers` refuse to fill orders in games
+whose status is not `active`, and trust the stored status rather than the end
+date. Until 2026-12 nothing swept `games.status` on a timer, so a game nobody
+requested kept reading `active` past its end and its orders kept filling. The
+pending-orders tick now runs `GameLifecycle.sweepStatuses` before it settles or
+triggers anything, so the window is what is left of one tick: a game whose end
+falls between the sweep and the fills in that same tick can still fill then.
+The `fill-ignores-end-date` CodeQL warnings stay open for this. Bounding the
+fill queries by `games.endDate` would close it.
+
+### The status sweep scans the games table
+
+`sweepStatuses` is one query that returns only the games that are due, but
+`games` has no index on `status` or the dates, so the database scans the table
+on every tick. Harmless at the current size; an index on `(status, end_date)`
+would need a migration.
 
 ### Login throttle state is per-process
 

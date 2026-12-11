@@ -52,6 +52,21 @@ describe('checkGameBounds', () => {
     expect(checkGameBounds(input(-10, 30), strict, NOW)).toBeNull();
   });
 
+  it('rejects a game whose end has already passed', () => {
+    expect(checkGameBounds(input(-30, 10), strict, NOW)).toMatch(/endDate must be in the future/);
+  });
+
+  it('rejects a game that ends at this very instant', () => {
+    expect(checkGameBounds(input(-1, 1), strict, NOW)).toMatch(/endDate must be in the future/);
+  });
+
+  it('accepts a game that started a moment ago and ends a second from now', () => {
+    // "Starts now" from the create form: the start is already behind the server's clock.
+    const startDate = new Date(NOW - 1).toISOString();
+    const endDate = '2026-10-14T12:00:01Z';
+    expect(checkGameBounds({ startDate, endDate, startingBalance: 1 }, strict, NOW)).toBeNull();
+  });
+
   it('reads the config on every call so an override applies immediately', () => {
     const config = RuntimeConfig.fromEnvironment({
       GAME_MAX_STARTING_BALANCE: 10_000_000,

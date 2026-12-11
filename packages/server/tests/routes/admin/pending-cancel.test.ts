@@ -6,10 +6,9 @@ import { schema } from '../../../src/db/index.js';
 import { createTestAppWithDb, registerAdmin } from '../../helpers/app.js';
 import { MockStockProvider } from '../../helpers/mock-provider.js';
 import {
-  cancelPendingTrade,
-  PendingTradeNotFoundError,
   reservePendingTrade,
 } from '../../../src/services/pending-trade.js';
+import { OpenOrderNotFoundError, cancelOpenOrder } from '../../../src/services/order-lifecycle.js';
 
 const START = 10_000;
 
@@ -140,7 +139,7 @@ describe('admin cancel of a pending order', () => {
         quantity: 4,
         reservedPrice: 100,
       });
-      await cancelPendingTrade(db, gamePlayerId, pending.id);
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
 
       const res = await app.inject({ method: 'DELETE', url: `/admin/trades/${pending.id}`, headers: auth() });
 
@@ -198,7 +197,7 @@ describe('admin cancel of a pending order', () => {
         reservedPrice: 10,
       });
 
-      await cancelPendingTrade(db, gamePlayerId, pending.id);
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
 
       expect((await tradeOf(pending.id)).cancelReason).toBe('USER_CANCELLED');
     });
@@ -212,10 +211,10 @@ describe('admin cancel of a pending order', () => {
         quantity: 1,
         reservedPrice: 10,
       });
-      await cancelPendingTrade(db, gamePlayerId, pending.id, 'admin_cancel');
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'admin_cancel' });
 
-      await expect(cancelPendingTrade(db, gamePlayerId, pending.id, 'admin_cancel')).rejects.toBeInstanceOf(
-        PendingTradeNotFoundError,
+      await expect(cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'admin_cancel' })).rejects.toBeInstanceOf(
+        OpenOrderNotFoundError,
       );
     });
   });

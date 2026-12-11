@@ -1,4 +1,4 @@
-import { eq, inArray, and, or } from 'drizzle-orm';
+import { eq, inArray, and } from 'drizzle-orm';
 import type { StockQuote } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -6,6 +6,7 @@ import type { StockProvider } from '../providers/index.js';
 import type { GameClientRegistry } from './registry.js';
 import { startIntervalWorker, type IntervalWorker } from '../workers/interval-worker.js';
 import type { ConfigReader } from '../config/runtime-config.js';
+import { getOpenOrderSymbols } from '../services/open-order.js';
 
 const POLL_INTERVAL_MS = 5_000;
 
@@ -131,18 +132,7 @@ export async function pollPrices(
   // GTC/limit/stop orders evaluate even when their owner isn't connected. The
   // CachedProvider coalesces these fetches with the worker, so this doesn't
   // multiply upstream API calls.
-  const { trades } = schema;
-  const openOrderSymbols = await db
-    .select({ symbol: trades.symbol })
-    .from(trades)
-    .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-    .innerJoin(games, eq(gamePlayers.gameId, games.id))
-    .where(
-      and(
-        eq(games.status, 'active'),
-        or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-      ),
-    );
+  const openOrderSymbols = await getOpenOrderSymbols(db);
 
   // Collect userIds for all clients currently connected to a live game.
   // ClientEntry.playerId is the JWT user id (see live-route.ts).
@@ -169,7 +159,7 @@ export async function pollPrices(
   const ranked = [
     ...new Set([
       ...holdings.map((h) => h.symbol),
-      ...openOrderSymbols.map((o) => o.symbol),
+      ...openOrderSymbols,
       ...watchSymbols.map((w) => w.symbol),
     ]),
   ];

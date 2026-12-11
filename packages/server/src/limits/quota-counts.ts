@@ -1,4 +1,4 @@
-import { and, count, eq, gt, gte, inArray, min, ne, type SQL } from 'drizzle-orm';
+import { and, count, eq, gt, gte, min, ne, type SQL } from 'drizzle-orm';
 import type { LimitKey } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -6,6 +6,7 @@ import { LIMIT_CATALOGUE } from './catalogue.js';
 import { toIsoUtc } from './account.js';
 import type { ResolvedLimit } from './resolver.js';
 import { LimitExceededError } from './errors.js';
+import { orderIsOpen } from '../services/open-order.js';
 
 /** Anything that can run a select — the app `db` or an open transaction. */
 export type Reader = Pick<Db, 'select'>;
@@ -87,9 +88,6 @@ export type CountFor<K extends LimitKey> =
         ? RowsCount<'userId'> | ScopedCount | MemoryCount
         : MemoryCount | UnreadCount;
 
-/** Trade statuses that count as open orders — both are re-quoted every tick. */
-const OPEN_ORDER_STATUSES = ['working', 'pending'] as const;
-
 const one = async (rows: Promise<{ n: number }[]>): Promise<number> => Number((await rows)[0]?.n ?? 0);
 const largest = async (rows: Promise<{ n: number }[]>): Promise<number> =>
   (await rows).reduce((m, row) => Math.max(m, Number(row.n)), 0);
@@ -111,8 +109,7 @@ function seatsTakenBy(userId: string, since: string) {
 }
 
 function openOrdersWhere(scope: SQL | undefined) {
-  const { trades } = schema;
-  return and(scope, inArray(trades.status, [...OPEN_ORDER_STATUSES]));
+  return and(scope, orderIsOpen());
 }
 
 function registeredFrom(ip: string, since: string) {
@@ -210,8 +207,9 @@ export const LIMIT_COUNTS = {
       const { trades } = schema;
       return one(r.select({ n: count() }).from(trades).where(openOrdersWhere(eq(trades.gamePlayerId, gamePlayerId))));
     },
-    // Only running games: an ended game keeps its open rows (nothing settles or
-    // cancels them) but refuses every new order before the cap is reached.
+    // Only running games: a game past its end refuses every new order before
+    // the cap is reached, and the rows it still holds are cancelled once the
+    // pending-orders tick has marked it ended.
     fullest: (r, userId, nowIso) => {
       const { games, gamePlayers, trades } = schema;
       return largest(

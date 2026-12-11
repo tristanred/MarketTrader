@@ -70,6 +70,29 @@ function chunk<T>(items: T[], size: number): T[][] {
 }
 
 /**
+ * Files a batch answer under the symbols that were requested: an exact key
+ * first, then a key differing only in case. `unclaimed` is true when the
+ * answer held a key no requested symbol matched.
+ */
+function matchRequested(
+  requested: string[],
+  fetched: Map<string, StockQuote>,
+): { answered: Map<string, StockQuote>; unclaimed: boolean } {
+  const byUpper = new Map<string, string>();
+  for (const key of fetched.keys()) byUpper.set(key.toUpperCase(), key);
+  const answered = new Map<string, StockQuote>();
+  const claimed = new Set<string>();
+  for (const symbol of requested) {
+    const key = fetched.has(symbol) ? symbol : byUpper.get(symbol.toUpperCase());
+    const quote = key === undefined ? undefined : fetched.get(key);
+    if (key === undefined || quote === undefined) continue;
+    answered.set(symbol, quote);
+    claimed.add(key);
+  }
+  return { answered, unclaimed: [...fetched.keys()].some((key) => !claimed.has(key)) };
+}
+
+/**
  * A {@link StockProvider} decorator that adds two caching layers on top of an
  * inner provider:
  *
@@ -284,6 +307,11 @@ export class CachedProvider implements StockProvider {
    * class always defines `getQuotes`, so `provider.getQuotes` is truthy however
    * the inner provider is configured.
    *
+   * The map is keyed by the symbols as requested, whatever spelling the
+   * upstream answers with: a caller looks its quote up by its own ticker (an
+   * order waits on its stored symbol), so a quote filed under another key
+   * would be lost to it.
+   *
    * Best-effort by contract (see {@link StockProvider.getQuotes}): a symbol with
    * no usable quote is simply absent from the map, and no failure — upstream,
    * cache read, or cache write — throws out of this method. `RATE_LIMITED`
@@ -331,11 +359,21 @@ export class CachedProvider implements StockProvider {
     const fetchBatch = this.inner.getQuotes?.bind(this.inner);
     if (!fetchBatch) return this.fetchMissesIndividually(misses, out);
 
+    const misspelled: string[] = [];
     for (const batch of chunk(misses, UPSTREAM_BATCH_SIZE)) {
       try {
         const fetched = await this.upstream('getQuotes', undefined, () => fetchBatch(batch));
-        for (const [sym, quote] of fetched) {
-          out.set(sym, quote);
+        const { answered, unclaimed } = matchRequested(batch, fetched);
+        for (const symbol of batch) {
+          const quote = answered.get(symbol);
+          if (!quote) {
+            // Answered under a key we cannot match: ask for it on its own. A
+            // symbol the batch did not answer at all (no price upstream) is
+            // not re-asked, or every poll would spend a request on each.
+            if (unclaimed) misspelled.push(symbol);
+            continue;
+          }
+          out.set(symbol, quote);
           // Persisting is a courtesy to later readers, not part of delivering
           // this quote — a failed write must not discard quotes already paid
           // for upstream, including the rest of this chunk.
@@ -353,6 +391,7 @@ export class CachedProvider implements StockProvider {
         }
       }
     }
+    if (misspelled.length > 0) await this.fetchMissesIndividually(misspelled, out);
     return out;
   }
 
@@ -369,9 +408,10 @@ export class CachedProvider implements StockProvider {
   ): Promise<Map<string, StockQuote>> {
     for (const slice of chunk(misses, MAX_SINGLE_FETCH_CONCURRENCY)) {
       const settled = await Promise.all(
-        slice.map((symbol) => this.getQuote(symbol).catch(() => null)),
+        slice.map(async (symbol) => [symbol, await this.getQuote(symbol).catch(() => null)] as const),
       );
-      for (const quote of settled) if (quote) out.set(quote.symbol, quote);
+      // By the symbol asked for, not `quote.symbol`: see getQuotes.
+      for (const [symbol, quote] of settled) if (quote) out.set(symbol, quote);
     }
     return out;
   }

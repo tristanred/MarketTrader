@@ -5,17 +5,15 @@ import { and, eq } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import {
-  cancelWorkingOrder,
-  WorkingOrderNotFoundError,
-} from '../../services/working-order.js';
-import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
+import { cancelOpenOrder, OpenOrderNotFoundError } from '../../services/order-lifecycle.js';
+import { isOpenOrderStatus } from '../../services/open-order.js';
 import { fillOpenOrder } from '../../services/trade.js';
 import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import { TradeError } from '../../providers/index.js';
 import { creditCash, debitCash } from '../../services/cash.js';
-import { reverseFill } from '../../services/order-reservation.js';
+import { holdsOwnReservation, reverseFill } from '../../services/order-reservation.js';
+import { statusAt } from '../../services/game-lifecycle.js';
 import { HoldingHistoryMismatchError, repriceBuyInHolding } from '../../services/holdings.js';
 import { AdminRefusal } from './refusal.js';
 import type { EventBus } from '../../events/bus.js';
@@ -35,6 +33,8 @@ const priceBody = z.object({ price: z.number().positive() });
  * Registers admin trade-surgery routes (all require requireAdmin):
  *   DELETE /admin/trades/:id           — cancel a working/pending trade
  *   POST   /admin/trades/:id/force-execute  — fill a working/pending trade now
+ *                                        (refused outside an active game, and for a
+ *                                        bracket leg whose entry has not filled)
  *   POST   /admin/trades/:id/reverse   — undo an executed trade (refuses if
  *                                        it would violate cash/holding invariants,
  *                                        or take shares an open sell order holds)
@@ -61,20 +61,16 @@ export function adminTradesRoutes(
 
       const [trade] = await db.select().from(trades).where(eq(trades.id, id)).limit(1);
       if (!trade) return reply.status(404).send({ error: 'Trade not found' });
-      if (trade.status !== 'working' && trade.status !== 'pending') {
+      if (!isOpenOrderStatus(trade.status)) {
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
 
-      // Both go through the service that placed the reservation, so whatever
-      // the order holds (cash for a buy, shares for a sell) is released with it.
+      // Through the one cancel, so whatever the order holds (cash for a buy,
+      // shares for a sell) is released with it.
       try {
-        if (trade.status === 'working') {
-          await cancelWorkingOrder(db, trade.gamePlayerId, id, 'admin_cancel');
-        } else {
-          await cancelPendingTrade(db, trade.gamePlayerId, id, 'admin_cancel');
-        }
+        await cancelOpenOrder(db, { gamePlayerId: trade.gamePlayerId, tradeId: id, reason: 'admin_cancel' });
       } catch (err) {
-        if (err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError) {
+        if (err instanceof OpenOrderNotFoundError) {
           return reply.status(409).send({ error: 'race_lost' });
         }
         throw err;
@@ -103,9 +99,11 @@ export function adminTradesRoutes(
 
       const [trade] = await db.select().from(trades).where(eq(trades.id, id)).limit(1);
       if (!trade) return reply.status(404).send({ error: 'Trade not found' });
-      if (trade.status !== 'working' && trade.status !== 'pending') {
+      if (!isOpenOrderStatus(trade.status)) {
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
+      const refusal = await forceExecuteRefusal(trade);
+      if (refusal) return reply.status(409).send(refusal);
 
       const price = overridePrice ?? (await provider.getQuote(trade.symbol)).price;
 
@@ -196,6 +194,40 @@ export function adminTradesRoutes(
         return reply.status(409).send({ error: 'execute_failed', message: msg });
       }
     });
+
+    /**
+     * Why an open order may not be force-executed, or null. The stored game
+     * status can lag the clock, so the dates decide ({@link statusAt}). A leg
+     * of an unfilled bracket would sell shares the bracket never bought and
+     * cancel its sibling, leaving the entry with no exits.
+     */
+    async function forceExecuteRefusal(trade: typeof trades.$inferSelect): Promise<{ error: string; message: string } | null> {
+      const { games } = schema;
+      const [game] = await db
+        .select({ id: games.id, startDate: games.startDate, endDate: games.endDate, status: games.status })
+        .from(gamePlayers)
+        .innerJoin(games, eq(gamePlayers.gameId, games.id))
+        .where(eq(gamePlayers.id, trade.gamePlayerId))
+        .limit(1);
+      const status = game ? statusAt(game, new Date().toISOString()) : null;
+      if (status !== 'active') {
+        return { error: 'game_not_active', message: `Orders can only be filled in an active game; this game is ${status ?? 'gone'}.` };
+      }
+      if (!holdsOwnReservation(trade) && trade.parentTradeId != null) {
+        const [entry] = await db
+          .select({ status: trades.status })
+          .from(trades)
+          .where(eq(trades.id, trade.parentTradeId))
+          .limit(1);
+        if (entry?.status !== 'executed') {
+          return {
+            error: 'bracket_entry_not_filled',
+            message: 'This take-profit or stop-loss leg waits for its bracket entry to fill; fill or cancel the entry first.',
+          };
+        }
+      }
+      return null;
+    }
 
     app.post('/admin/trades/:id/reverse', {
       onRequest: rawApp.requireAdmin,

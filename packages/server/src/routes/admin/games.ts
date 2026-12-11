@@ -1,13 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, count, desc, eq, inArray, like, or } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
 import type { GameLifecycle } from '../../services/game-lifecycle.js';
-import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
-import { cancelPendingTrade, PendingTradeNotFoundError } from '../../services/pending-trade.js';
+import { cancelOpenOrdersInGame } from '../../services/order-lifecycle.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -425,33 +424,7 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
       const { id } = request.params;
       const adminId = request.user.id;
 
-      const open = await db
-        .select({ id: trades.id, gamePlayerId: trades.gamePlayerId, status: trades.status })
-        .from(trades)
-        .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-        .where(
-          and(
-            eq(gamePlayers.gameId, id),
-            or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-          ),
-        );
-
-      let cancelled = 0;
-      for (const row of open) {
-        try {
-          if (row.status === 'working') {
-            await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
-          } else {
-            await cancelPendingTrade(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
-          }
-          cancelled++;
-        } catch (err) {
-          // Filled or cancelled since the list above was read: nothing left to do for it.
-          if (!(err instanceof WorkingOrderNotFoundError || err instanceof PendingTradeNotFoundError)) {
-            throw err;
-          }
-        }
-      }
+      const { cancelled, considered } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
 
       await db.transaction(async (tx) => {
         await recordAdminAction(tx, {
@@ -459,7 +432,7 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
           action: 'game.cancel_working_orders',
           targetType: 'game',
           targetId: id,
-          metadata: { cancelled, considered: open.length },
+          metadata: { cancelled, considered },
         });
       });
 

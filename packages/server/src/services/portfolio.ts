@@ -1,9 +1,10 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { StockProviderError } from '../providers/index.js';
 import { computeUnrealizedPnL } from './trade.js';
+import { orderIsOpen } from './open-order.js';
 import type { EnrichedHolding, HoldingPriceStatus, PlayerPortfolio } from '@markettrader/shared';
 
 /**
@@ -67,7 +68,7 @@ export async function loadPlayerPortfolio(
     .where(
       and(
         eq(trades.gamePlayerId, gamePlayerId),
-        inArray(trades.status, ['pending', 'working']),
+        orderIsOpen(),
         eq(trades.direction, 'buy'),
       ),
     );

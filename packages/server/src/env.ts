@@ -535,7 +535,9 @@ export const liveBootConfig = {
    * open orders, watchlists) and the provider it drains is process-wide, so an
    * unbounded set lets one account's row count degrade prices for everyone.
    * Symbols are prioritised holdings → open orders → watchlists, so anything
-   * dropped at the cap is display-only. Truncation is logged.
+   * dropped at the cap is display-only. Truncation is logged. The
+   * pending-orders sweep quotes at most as many per tick, rotating through the
+   * rest on later ticks.
    */
   PRICE_POLLER_MAX_SYMBOLS: parsePositiveInt(
     'PRICE_POLLER_MAX_SYMBOLS',

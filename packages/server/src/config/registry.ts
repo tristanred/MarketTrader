@@ -243,7 +243,7 @@ export const CONFIG_REGISTRY = {
   // ── limits ──────────────────────────────────────────────────────────────
   PRICE_POLLER_MAX_SYMBOLS: {
     category: 'limits', kind: 'integer', mutability: 'live', min: 1, max: 5_000,
-    description: 'Most symbols one price-poller tick may fetch. Watchlist symbols are dropped first.',
+    description: 'Most symbols one price-poller tick, or one order sweep, may fetch. The poller drops watchlist symbols first; the sweep takes the rest on later ticks.',
   },
   WATCHLIST_MAX_ITEMS: {
     category: 'limits', kind: 'integer', mutability: 'live', min: 1, max: 500,

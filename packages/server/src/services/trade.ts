@@ -1,4 +1,4 @@
-import { eq, and, sql } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import { SpanStatusCode } from '@opentelemetry/api';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -6,7 +6,8 @@ import type { TradeDirection, Trade } from '@markettrader/shared';
 import { TradeError } from '../providers/index.js';
 import { meters, tracer } from '../observability/telemetry.js';
 import { applyTradeStats, applyPositionCloseStats } from './game-player-stats.js';
-import { heldCash, holdsShares, settleFill, type OpenOrderHold } from './order-reservation.js';
+import { heldCash, holdsOwnReservation, holdsShares, settleFill, type OpenOrderHold } from './order-reservation.js';
+import { cancelOcoSiblings, orderIsOpen } from './open-order.js';
 import { availableShares } from './holdings.js';
 
 /**
@@ -113,6 +114,12 @@ export interface ExecuteTradeResult {
   distinctSymbols: number;
 }
 
+/** Returned by {@link fillOpenOrder}: the fill plus what it cancelled. */
+export interface OpenOrderFillResult extends ExecuteTradeResult {
+  /** OCO siblings the fill cancelled (`OCO_SIBLING_FILLED`); empty unless the order was a bracket leg. */
+  cancelledSiblingIds: string[];
+}
+
 /**
  * Atomically executes a trade and updates the player's cash balance and portfolio.
  *
@@ -132,7 +139,12 @@ export interface ExecuteTradeResult {
  *   {@link validateSell}).
  * @throws {HoldingInvariantError} if an open sell's shares are not reserved on its holding.
  */
-export async function executeTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTradeResult> {
+export function executeTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTradeResult> {
+  return executeTraced(db, params);
+}
+
+/** {@link executeTrade} with the fill's side effects on other orders kept in the result. */
+async function executeTraced(db: Db, params: ExecuteTradeParams): Promise<OpenOrderFillResult> {
   const startedAt = Date.now();
   // `resting` fills come from the trigger/settlement workers, `immediate` ones
   // straight off the trade endpoint. Worth separating: they have very different
@@ -168,8 +180,10 @@ export async function executeTrade(db: Db, params: ExecuteTradeParams): Promise<
 
 /**
  * Fills a resting order at `price`. Everything the fill needs to know about
- * the order — its reserved cash, whether it holds its own shares — is read
- * from `row`, so no caller can describe an order differently from how it was placed.
+ * the order — its reserved cash, whether it holds its own shares, its OCO
+ * sibling — is read from `row`, so no caller can describe an order differently
+ * from how it was placed. Filling a bracket leg cancels the other leg in the
+ * same transaction, whoever fills it (trigger worker or admin).
  *
  * @throws {TradeError} as {@link executeTrade}; `ORDER_NOT_WORKING` when the
  *   order was cancelled or filled before this call could claim it.
@@ -178,8 +192,8 @@ export function fillOpenOrder(
   db: Db,
   row: typeof schema.trades.$inferSelect,
   price: number,
-): Promise<ExecuteTradeResult> {
-  return executeTrade(db, {
+): Promise<OpenOrderFillResult> {
+  return executeTraced(db, {
     gamePlayerId: row.gamePlayerId,
     symbol: row.symbol,
     direction: row.direction as TradeDirection,
@@ -190,7 +204,7 @@ export function fillOpenOrder(
 }
 
 /** The transaction itself. Split out so {@link executeTrade} stays a thin telemetry wrapper. */
-async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTradeResult> {
+async function runTrade(db: Db, params: ExecuteTradeParams): Promise<OpenOrderFillResult> {
   const { gamePlayerId, symbol, direction, quantity, price, openOrder } = params;
   const { gamePlayers, portfolios, trades } = schema;
   const position = { gamePlayerId, symbol };
@@ -256,6 +270,7 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
     });
 
     let trade: typeof trades.$inferSelect | undefined;
+    let cancelledSiblingIds: string[] = [];
     if (openOrder) {
       // Guard: only flip if still in working/pending — protects against a
       // concurrent user cancel having already terminated the order.
@@ -268,15 +283,15 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
           reservedPrice: null,
           reservedCash: null,
         })
-        .where(
-          and(
-            eq(trades.id, openOrder.id),
-            sql`${trades.status} IN ('working', 'pending')`,
-          ),
-        )
+        .where(and(eq(trades.id, openOrder.id), orderIsOpen()))
         .returning();
       if (!updated) throw orderNotWorking();
       trade = updated;
+      if (!holdsOwnReservation(openOrder) && openOrder.parentTradeId != null) {
+        // After this order's own flip, so the fill keeps the lock order every
+        // order write uses: cash, holding, then trade rows.
+        cancelledSiblingIds = await cancelOcoSiblings(tx, openOrder.parentTradeId, openOrder.id);
+      }
     } else {
       const [inserted] = await tx
         .insert(trades)
@@ -317,7 +332,15 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
       price: Number(trade.price),
       executedAt: trade.executedAt,
     };
-    return { trade: result, realizedPnl, realizedPnlPct, holdDurationMs, fullyClosed, troughPnlPct };
+    return {
+      trade: result,
+      realizedPnl,
+      realizedPnlPct,
+      holdDurationMs,
+      fullyClosed,
+      troughPnlPct,
+      cancelledSiblingIds,
+    };
   });
 
   const symbolsAfter = await db

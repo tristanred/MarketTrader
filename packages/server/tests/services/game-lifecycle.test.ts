@@ -8,6 +8,8 @@ import { EventBus } from '../../src/events/bus.js';
 import type { DomainEvent } from '../../src/events/types.js';
 import { GameLifecycle, statusAt } from '../../src/services/game-lifecycle.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
+import { placeWorkingOrder } from '../../src/services/working-order.js';
+import { reservePendingTrade } from '../../src/services/pending-trade.js';
 
 const NOW = '2026-06-01T00:00:00.000Z';
 
@@ -184,6 +186,69 @@ describe('GameLifecycle status transitions', () => {
     const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
     await Promise.all([lifecycle.sweepStatuses(NOW), lifecycle.recomputeStatus(g, NOW)]);
     expect(ofType(events, 'game.ended', g.id)).toHaveLength(1);
+  });
+
+  /** A buy that holds cash and a sell that holds shares, in `g`'s only seat. */
+  async function openOrdersIn(gameId: string, symbol: string) {
+    const [seat] = await db
+      .select({ id: schema.gamePlayers.id })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.gameId, gameId));
+    const gamePlayerId = seat!.id;
+    await db.insert(schema.portfolios).values({ gamePlayerId, symbol, quantity: 10, avgCostBasis: 50 });
+    const [buy] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol,
+      direction: 'buy',
+      quantity: 2,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 40,
+    });
+    const sell = await reservePendingTrade(db, { gamePlayerId, symbol, direction: 'sell', quantity: 3, reservedPrice: 50 });
+    return { gamePlayerId, buyId: buy!.id, sellId: sell.id };
+  }
+
+  const tradeRow = async (id: string) =>
+    (await db.select().from(schema.trades).where(eq(schema.trades.id, id)))[0]!;
+
+  it('ending a game cancels its open orders and gives back what they held', async () => {
+    const { lifecycle, events } = lifecycleWithLog();
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    const { gamePlayerId, buyId, sellId } = await openOrdersIn(g.id, 'ENDO');
+
+    await lifecycle.sweepStatuses(NOW);
+
+    expect(await tradeRow(buyId)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
+    expect(await tradeRow(sellId)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
+    const [seat] = await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.id, gamePlayerId));
+    expect(Number(seat!.cashBalance)).toBe(10000);
+    const [holding] = await db.select().from(schema.portfolios).where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
+    expect(holding).toMatchObject({ quantity: 10, reservedQuantity: 0 });
+    expect(ofType(events, 'game.ended', g.id)[0]).toMatchObject({ finalRanking: [{ rank: 1, totalValue: 10500 }] });
+  });
+
+  it('an order that cannot be cancelled at the end is logged; the ranking and game.ended still go out', async () => {
+    const bus = new EventBus();
+    const ended: DomainEvent[] = [];
+    bus.on('game.ended', (e) => {
+      ended.push(e);
+    });
+    const error = vi.fn();
+    const logger = { error } as unknown as FastifyBaseLogger;
+    const lifecycle = new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment(), logger });
+    const g = await insertGame('2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z', 'active');
+    const { gamePlayerId, sellId } = await openOrdersIn(g.id, 'ENDB');
+    // A holding that no longer reserves the sell's shares: the cancel refuses it.
+    await db.update(schema.portfolios).set({ reservedQuantity: 0 }).where(eq(schema.portfolios.gamePlayerId, gamePlayerId));
+
+    await lifecycle.sweepStatuses(NOW);
+
+    expect((await tradeRow(sellId)).status).toBe('pending');
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ gameId: g.id }), expect.stringContaining('open orders'));
+    expect(ended.filter((e) => e.type === 'game.ended' && e.gameId === g.id)).toEqual([
+      expect.objectContaining({ finalRanking: [expect.objectContaining({ rank: 1 })] }),
+    ]);
   });
 
   it('recomputeStatuses returns statuses for all games', async () => {

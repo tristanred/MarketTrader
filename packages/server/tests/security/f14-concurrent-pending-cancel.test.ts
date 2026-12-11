@@ -3,10 +3,9 @@ import { and, eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import {
   reservePendingTrade,
-  cancelPendingTrade,
-  PendingTradeNotFoundError,
 } from '../../src/services/pending-trade.js';
 import { schema } from '../../src/db/index.js';
+import { OpenOrderNotFoundError, cancelOpenOrder } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -87,11 +86,11 @@ describe('cancelPendingTrade racing another cancel', () => {
     expect(await cashOf(db, gamePlayerId)).toBe(9500);
 
     commitBeforeNextTransaction(db, async () => {
-      await cancelPendingTrade(db, gamePlayerId, pending.id);
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
     });
 
-    await expect(cancelPendingTrade(db, gamePlayerId, pending.id)).rejects.toBeInstanceOf(
-      PendingTradeNotFoundError,
+    await expect(cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' })).rejects.toBeInstanceOf(
+      OpenOrderNotFoundError,
     );
 
     expect(await cashOf(db, gamePlayerId)).toBe(10000);
@@ -115,11 +114,11 @@ describe('cancelPendingTrade racing another cancel', () => {
     expect(await holdingOf(db, gamePlayerId, 'MSFT')).toEqual({ quantity: 10, reserved: 10 });
 
     commitBeforeNextTransaction(db, async () => {
-      await cancelPendingTrade(db, gamePlayerId, pending.id);
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
     });
 
-    await expect(cancelPendingTrade(db, gamePlayerId, pending.id)).rejects.toBeInstanceOf(
-      PendingTradeNotFoundError,
+    await expect(cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' })).rejects.toBeInstanceOf(
+      OpenOrderNotFoundError,
     );
 
     // Released once: a second release would trip the holding's own guard, and

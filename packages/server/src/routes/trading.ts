@@ -14,18 +14,9 @@ import { isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
-import {
-  reservePendingTrade,
-  listPendingTrades,
-  cancelPendingTrade,
-  PendingTradeNotFoundError,
-} from '../services/pending-trade.js';
-import {
-  placeWorkingOrder,
-  cancelWorkingOrder,
-  listWorkingOrders,
-  WorkingOrderNotFoundError,
-} from '../services/working-order.js';
+import { reservePendingTrade, listPendingTrades } from '../services/pending-trade.js';
+import { placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
+import { cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
@@ -329,14 +320,13 @@ export function tradingRoutes(
             const ms = await marketStatusProvider.getStatus();
             marketState = ms.state;
           } catch {
-            // If we can't determine market state, fall through to instant
-            // semantics — better to accept the trade than to silently break
-            // when the upstream is flaky. Operators who care can set the
-            // static provider for a guaranteed answer.
+            // Unknown means closed, as it does for the pending-orders worker:
+            // an order placed during a market-status outage is queued and
+            // settles at the next confirmed open, never filled on a guess.
           }
 
           if (
-            marketState !== null &&
+            marketState === null ||
             !isTradingOpen(marketState, config.get('MARKET_HOURS_INCLUDE_EXTENDED'))
           ) {
             if (marketHoursMode === 'disabled') {
@@ -586,7 +576,7 @@ export function tradingRoutes(
         onRequest: [rawApp.authenticate, cancelLimiter],
         schema: {
           tags: ['Trading'],
-          summary: 'Cancel a resting working order (limit/stop/bracket).',
+          summary: 'Cancel one of the caller\'s open orders (working or pending).',
           security: [{ bearerAuth: [] }],
           params: workingOrderParamsSchema,
         },
@@ -604,7 +594,11 @@ export function tradingRoutes(
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
         try {
-          const { cancelledIds } = await cancelWorkingOrder(db, gamePlayer.id, tradeId);
+          const { cancelledIds } = await cancelOpenOrder(db, {
+            gamePlayerId: gamePlayer.id,
+            tradeId,
+            reason: 'USER_CANCELLED',
+          });
           if (registry) {
             for (const id of cancelledIds) {
               registry.broadcast(gameId, {
@@ -615,7 +609,7 @@ export function tradingRoutes(
           }
           return reply.status(204).send();
         } catch (err) {
-          if (err instanceof WorkingOrderNotFoundError) {
+          if (err instanceof OpenOrderNotFoundError) {
             return reply.status(404).send({ error: 'Working order not found' });
           }
           throw err;
@@ -656,7 +650,7 @@ export function tradingRoutes(
         onRequest: [rawApp.authenticate, cancelLimiter],
         schema: {
           tags: ['Trading'],
-          summary: 'Cancel a pending trade.',
+          summary: 'Cancel one of the caller\'s open orders (pending or working).',
           security: [{ bearerAuth: [] }],
           params: pendingTradeParamsSchema,
         },
@@ -674,9 +668,13 @@ export function tradingRoutes(
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
         try {
-          await cancelPendingTrade(db, gamePlayer.id, pendingId);
+          await cancelOpenOrder(db, {
+            gamePlayerId: gamePlayer.id,
+            tradeId: pendingId,
+            reason: 'USER_CANCELLED',
+          });
         } catch (err) {
-          if (err instanceof PendingTradeNotFoundError) {
+          if (err instanceof OpenOrderNotFoundError) {
             return reply.status(404).send({ error: 'Pending trade not found' });
           }
           throw err;

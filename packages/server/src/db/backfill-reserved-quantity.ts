@@ -1,7 +1,8 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { Db } from './index.js';
 import { schema } from './index.js';
 import { findReservationDrift, holdsOwnReservation } from '../services/order-reservation.js';
+import { orderIsOpen } from '../services/open-order.js';
 import { onPositionOpened } from '../services/position-high-water.js';
 import { replayPosition, ReplayOversellError, type ReplayedPosition } from '../services/holdings.js';
 
@@ -121,7 +122,7 @@ export async function backfillReservedQuantity(db: Db): Promise<ReservedQuantity
         bracketRole: trades.bracketRole,
       })
       .from(trades)
-      .where(and(inArray(trades.status, ['pending', 'working']), eq(trades.direction, 'sell')));
+      .where(and(orderIsOpen(), eq(trades.direction, 'sell')));
 
     const heldByOrders = new Map<string, { gamePlayerId: string; symbol: string; quantity: number }>();
     for (const order of openSells) {

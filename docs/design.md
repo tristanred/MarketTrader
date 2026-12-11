@@ -78,7 +78,8 @@ it held.
 
 ### 6. Game ends
 - Status flips to `ended` at `endDate`, at the latest on the next pending-orders tick (`PENDING_ORDERS_TICK_MS`), even if nobody opens the game
-- The finale runs once, in whichever caller wins the guarded status write: a final portfolio snapshot, the final ranking, the day-counter flush, then `game.ended` (which awards the end-of-game achievements). It runs after the write commits, so it is at-most-once: a crash in between loses it, and nothing re-runs it
+- Orders still open are cancelled (`GAME_ENDED`) and their cash and shares released, first in the finale and then, for any it missed, by every pending-orders tick (see *Open orders*)
+- The finale runs once, in whichever caller wins the guarded status write: the open-order cancel, a final portfolio snapshot, the final ranking, the day-counter flush, then `game.ended` (which awards the end-of-game achievements). It runs after the write commits, so it is at-most-once: a crash in between loses it, and nothing re-runs it
 - Final leaderboard snapshot is preserved
 - No more trades accepted
 - `ended` is final. An admin can end a game early (`POST /admin/games/:id/status` with `ended`), which runs the same finale. Leaving `ended` is refused with 409 `game_ended`; forcing `pending` or `active` against what the dates say is refused with 409 `status_contradicts_dates` (edit the dates instead). An admin date edit that puts the end in the past ends the game at once, with its finale. `POST /admin/games/:id/reset` wipes trading but leaves the status and the finale's rows (snapshots, stats, achievements), so it does not reopen an ended game
@@ -191,6 +192,51 @@ trades replay to (an admin share grant or removal, or a cost basis from before
 v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
 achievements are not re-derived, nor is the average after a reversal (*Known
 Gaps*).
+
+### Open orders
+
+An order that does not fill at once is a `trades` row in one of two open
+statuses: `working` (limit, stop, stop-limit and bracket orders, placed by
+`services/working-order.ts`) or `pending` (a market order placed while the
+market is closed, placed by `services/pending-trade.ts`). "Open" is defined once,
+`orderIsOpen` in `services/open-order.ts`. Everything after placement is one
+module, `services/order-lifecycle.ts`, for both statuses:
+
+- **Cancel.** `cancelOpenOrder` gives back what the order holds
+  (`releaseOrderHold`) and flips it in one transaction, guarded on the row still
+  being open; a bracket entry takes its legs with it (`PARENT_CANCELLED`). A
+  cancel and a fill that race are both guarded flips: whichever commits second
+  rolls back, so nothing is released or paid twice. Both player routes —
+  `DELETE /games/:id/trades/:tradeId` and `DELETE /games/:id/trades/pending/:id`
+  — cancel any open order of the caller's, whichever status it is in; each keeps
+  its own 404 body, and they share one `orderCancels` budget. The admin cancel and
+  bulk cancel go through the same function.
+- **Sweep.** Each pending-orders tick, while the market is open,
+  `sweepOpenOrders` fills every open order of a game that is `active` and before
+  its end date: pending orders first, at the current quote, then working orders
+  whose trigger is met (a bracket leg once its entry has filled). Every fill goes
+  through `fillOpenOrder`, and filling a bracket leg cancels its sibling in the
+  same transaction (`OCO_SIBLING_FILLED`) — for an admin force-execute as for the
+  worker. An order the player can no longer cover is cancelled
+  (`INSUFFICIENT_FUNDS_AT_SETTLE` / `_AT_FILL`, `INSUFFICIENT_SHARES_AT_…`); any
+  other failure is reported and the order stays open for the next tick. Quotes
+  come through the batch `getQuotes` path, at most `PRICE_POLLER_MAX_SYMBOLS`
+  symbols per tick; past that, a rotation takes the rest on the following ticks.
+- **Expiry.** `expireDayOrders` cancels every open order past its `expiresAt`
+  (`TIF_EXPIRED`), market open or not.
+- **Game end.** An ended game holds no open orders: `GameLifecycle.finish`
+  cancels them (`GAME_ENDED`) before the final snapshot, and each tick cancels any
+  that are still open in an ended game, so a failed or skipped finale, and games
+  that ended before this rule, are cleaned up within a tick.
+- **Market status unknown means closed**, on the trade route as in the worker.
+  In `pending` market-hours mode an order placed while the status cannot be read
+  is queued (202 with the pending order) and settles at the next confirmed open;
+  in `disabled` mode it is refused (409 `MARKET_CLOSED`).
+- **Admin force-execute** (`POST /admin/trades/:id/force-execute`) fills an open
+  order now, at the quote or an override price, through `fillOpenOrder`. It is
+  refused with 409 `game_not_active` when the game's dates say it is not running,
+  and with 409 `bracket_entry_not_filled` for a take-profit or stop-loss leg
+  whose entry has not filled.
 
 ### Pricing a holding
 
@@ -633,9 +679,9 @@ or scoping the open-order set — changes poller semantics and is left for its o
 ### Day orders are the default time-in-force
 
 `timeInForce` defaults to `day`, so a client that omits it gets an order that dies at the next
-session close. (Until 2026-10 the pending-orders worker — which runs `expireDayOrders` and
-`evaluateTriggers` — started only in `pending` market-hours mode, so on a default `instant`
-server resting orders never filled or expired. It now runs in every mode.)
+session close. (Until 2026-10 the pending-orders worker — which expires and fills resting
+orders — started only in `pending` market-hours mode, so on a default `instant` server resting
+orders never filled or expired. It now runs in every mode.)
 
 ### Order symbol validation fails open when the provider is unavailable
 
@@ -644,9 +690,10 @@ server resting orders never filled or expired. It now runs in every mode.)
 upstream fetch. `RATE_LIMITED` and other provider errors deliberately do NOT
 reject — a provider outage must not block trading. The tradeoff is real and
 one-sided: during a rate-limit window, junk symbols can still be stored, and a
-GTC order gets no `expiresAt`, so those rows are immortal. The price-poller leg
-is bounded by `PRICE_POLLER_MAX_SYMBOLS`, but `evaluateTriggers` fetches one
-symbol at a time with no cap.
+GTC order gets no `expiresAt`, so those rows are immortal (until the game
+ends, which cancels them). The price poller and the order sweep each quote at
+most `PRICE_POLLER_MAX_SYMBOLS` symbols per tick, so such rows cost a share of
+that budget, not an unbounded fetch.
 
 Not implemented from the finding's own list: negative caching of
 `SYMBOL_NOT_FOUND`, cancel-after-N-consecutive-failures, a minimum reservation
@@ -659,18 +706,6 @@ value, and any backfill of `expiresAt` for rows already resting in production.
 NYSE half-day early closes. A day order placed the day after Thanksgiving
 expires roughly three hours late. Bounded and documented at the call site;
 fixing it means teaching the market calendar about early closes.
-
-### An order can fill in the seconds after a game's end
-
-`settlePendingTrades` and `evaluateTriggers` refuse to fill orders in games
-whose status is not `active`, and trust the stored status rather than the end
-date. Until 2026-12 nothing swept `games.status` on a timer, so a game nobody
-requested kept reading `active` past its end and its orders kept filling. The
-pending-orders tick now runs `GameLifecycle.sweepStatuses` before it settles or
-triggers anything, so the window is what is left of one tick: a game whose end
-falls between the sweep and the fills in that same tick can still fill then.
-The `fill-ignores-end-date` CodeQL warnings stay open for this. Bounding the
-fill queries by `games.endDate` would close it.
 
 ### Admin trade edits leave statistics and achievements as they were
 

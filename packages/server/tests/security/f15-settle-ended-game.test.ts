@@ -2,8 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
-import { reservePendingTrade, settlePendingTrades } from '../../src/services/pending-trade.js';
+import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { schema } from '../../src/db/index.js';
+import { sweepOpenOrders } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -65,7 +66,7 @@ describe('settlePendingTrades and game status', () => {
 
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 100 });
-    await settlePendingTrades(db, provider);
+    await sweepOpenOrders(db, provider);
 
     const [liveRow] = await db
       .select()

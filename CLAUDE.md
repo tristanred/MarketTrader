@@ -142,6 +142,11 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   on its write path too. Those write ceilings (`LIMIT_OPEN_ORDERS_PER_PLAYER`, the `WATCHLIST_MAX_*`
   pair) are user limits, so admins and `LIMITS_ENABLED=false` have none — `PRICE_POLLER_MAX_SYMBOLS`
   is what still bounds the fan-out then, so never remove it on the grounds that the limits exist.
+  The order sweep (`sweepOpenOrders`) reads the same ceiling: it quotes through `getQuotes`, at most
+  `PRICE_POLLER_MAX_SYMBOLS` symbols per tick, and its `SweepRotation` (kept by the worker) takes the
+  rest on the following ticks — rotated, not dropped, because every order there must fill.
+  `CachedProvider.getQuotes` keys each quote by the symbol requested, never the upstream's spelling,
+  so a caller can look up its own ticker.
 - **Clean up disconnected clients** — always remove sockets from broadcast lists on `close` and `error`
 - **Auth on upgrade** — validate the JWT offered in `Sec-WebSocket-Protocol` at connection time, not
   per-message. Never accept a credential in the query string: Fastify logs the request line and so
@@ -494,12 +499,21 @@ pnpm --filter server db:studio     # open Drizzle Studio
 ## Business Rules (do not violate)
 
 1. Market orders fill immediately at the last fetched price (no order book). Limit/stop/bracket
-   orders rest as `working` rows filled by the trigger worker; orders placed while the market is
-   closed are `pending` and settle at next open (`services/working-order.ts`, `pending-trade.ts`)
+   orders rest as `working` rows (placed by `services/working-order.ts`); orders placed while the
+   market is closed — or while its status cannot be read — are `pending` (placed by
+   `services/pending-trade.ts`) and settle at next open. Everything after placement is one module
+   for both: `cancelOpenOrder`, the pending-orders sweep (`sweepOpenOrders`), expiry and the
+   game-end cancel live in `services/order-lifecycle.ts`, and "open" is defined once, in
+   `services/open-order.ts` (`orderIsOpen`) — never spell `['pending', 'working']` again.
+   A bracket leg's fill cancels its sibling inside the fill's transaction, whoever fills it
 2. No short selling — players can only sell shares they own
 3. No fractional shares — quantity must be a positive integer ≥ 1
 4. Buy requires `quantity × price ≤ cashBalance`
-5. Trades only accepted when `game.status === 'active'`
+5. Trades only accepted when `game.status === 'active'`. An ended game holds no open orders: ending
+   it cancels them (`GAME_ENDED`), releasing their cash and shares, and the pending-orders tick
+   enforces that for any it missed. Admin force-execute is refused outside an active game
+   (409 `game_not_active`) and for a bracket leg whose entry has not filled
+   (409 `bracket_entry_not_filled`)
 6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`, plus the cash open buy orders took
    out of `cashBalance` at placement. Shares in an open sell order never leave the holding
    (`portfolios.reserved_quantity` marks them) — never add open sells back. A holding whose quote
@@ -527,14 +541,18 @@ reserves updates that table, and the ticket with it.
   and writes nothing. `statusAt` compares parsed instants — Postgres returns the dates as
   zone-less text, which sorts wrongly against an ISO string.
 - **A transition is a guarded write** (`UPDATE … WHERE status = <seen>`): exactly one caller wins,
-  and only the winner runs the effects (`game.started`, or the finale in `finish`: final snapshot,
-  ranking, day-counter flush, `game.ended`). Never write the status any other way, or the effects
+  and only the winner runs the effects (`game.started`, or the finale in `finish`: cancel open
+  orders, final snapshot, ranking, day-counter flush, `game.ended`). The cancel has its own error
+  handling — a failure is logged and never costs the ranking or `game.ended`. Never write the status any other way, or the effects
   run twice or never.
 - **The finale is delivered at most once.** It runs after the write commits, so a crash between
   the two loses it. At-least-once would need a persisted "finale done" marker; there is none.
 - **The pending-orders tick sweeps statuses first** (`sweepStatuses`), so a game ends within one
-  tick of its end date whether or not anyone requests it. The fill paths still trust the stored
-  status, so an order can fill in that same tick (the open `fill-ignores-end-date` warnings).
+  tick of its end date whether or not anyone requests it. It then cancels any order still open in
+  an ended game (`cancelOpenOrdersInEndedGames`, one bounded query when there is none) — the finale
+  runs at most once, so this is what makes "an ended game holds no open orders" hold. The sweep
+  also bounds `games.endDate` itself (in SQL, as `sweepStatuses` compares), so no order fills past
+  the end date even before the status has moved.
 - **`ended` is final.** Admin force-status runs the same transition (a forced end gets its
   finale), refuses to leave `ended` (409 `game_ended`), and refuses a `pending`/`active` the dates
   would undo (409 `status_contradicts_dates`). Reset leaves the status alone.

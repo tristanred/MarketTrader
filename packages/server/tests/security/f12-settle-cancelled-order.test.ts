@@ -4,11 +4,10 @@ import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import {
   reservePendingTrade,
-  cancelPendingTrade,
-  settlePendingTrades,
 } from '../../src/services/pending-trade.js';
 import { schema } from '../../src/db/index.js';
 import type { StockQuote } from '@markettrader/shared';
+import { cancelOpenOrder, sweepOpenOrders } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -93,12 +92,12 @@ describe('settlePendingTrades racing a cancel', () => {
     });
 
     const provider = new RacingProvider(async () => {
-      await cancelPendingTrade(db, gamePlayerId, pending.id);
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
     });
     provider.setQuote('MSFT', { price: 100 });
 
-    const outcomes = await settlePendingTrades(db, provider);
-    expect(outcomes.filter((o) => o.kind === 'executed')).toHaveLength(0);
+    const outcomes = await sweepOpenOrders(db, provider);
+    expect(outcomes.filter((o) => o.kind === 'filled')).toHaveLength(0);
 
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
     expect(row?.status).toBe('cancelled');
@@ -119,12 +118,12 @@ describe('settlePendingTrades racing a cancel', () => {
     expect(await cashOf(db, gamePlayerId)).toBe(9500);
 
     const provider = new RacingProvider(async () => {
-      await cancelPendingTrade(db, gamePlayerId, pending.id);
+      await cancelOpenOrder(db, { gamePlayerId, tradeId: pending.id, reason: 'USER_CANCELLED' });
     });
     provider.setQuote('AAPL', { price: 100 });
 
-    const outcomes = await settlePendingTrades(db, provider);
-    expect(outcomes.filter((o) => o.kind === 'executed')).toHaveLength(0);
+    const outcomes = await sweepOpenOrders(db, provider);
+    expect(outcomes.filter((o) => o.kind === 'filled')).toHaveLength(0);
 
     const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pending.id));
     expect(row?.status).toBe('cancelled');

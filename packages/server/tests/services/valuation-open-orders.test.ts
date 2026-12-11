@@ -7,11 +7,10 @@ import { computeLeaderboard } from '../../src/services/leaderboard.js';
 import { loadPlayerPortfolio } from '../../src/services/portfolio.js';
 import {
   placeWorkingOrder,
-  cancelWorkingOrder,
-  evaluateTriggers,
 } from '../../src/services/working-order.js';
 import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { schema } from '../../src/db/index.js';
+import { cancelOpenOrder, sweepOpenOrders } from '../../src/services/order-lifecycle.js';
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -128,7 +127,7 @@ async function fillLongBracket(db: Db, gamePlayerId: string, symbol: string) {
     stopLossPrice: 90,
   });
   await setPrice(db, symbol, 95);
-  await evaluateTriggers(db, provider);
+  await sweepOpenOrders(db, provider);
   return orders;
 }
 
@@ -172,7 +171,7 @@ describe('portfolio value with open orders — bracket legs hold no shares', () 
     const orders = await fillLongBracket(db, gamePlayerId, 'VBCA');
     const takeProfit = orders.find((o) => o.bracketRole === 'take_profit');
     if (!takeProfit) throw new Error('no take-profit leg');
-    await cancelWorkingOrder(db, gamePlayerId, takeProfit.id);
+    await cancelOpenOrder(db, { gamePlayerId, tradeId: takeProfit.id, reason: 'USER_CANCELLED' });
     await setPrice(db, 'VBCA', 101);
 
     const v = await valuations(db, gameId, gamePlayerId);
@@ -208,7 +207,7 @@ describe('portfolio value with open orders — bracket legs hold no shares', () 
       stopLossPrice: 180,
     });
     await setPrice(db, 'VSFA', 155);
-    await evaluateTriggers(db, provider);
+    await sweepOpenOrders(db, provider);
     expect(await getCash(db, gamePlayerId)).toBe(START_CASH + 10 * 155);
 
     const v = await valuations(db, gameId, gamePlayerId);

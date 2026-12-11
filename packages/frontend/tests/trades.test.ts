@@ -176,7 +176,7 @@ describe('trade mutations refresh what their outcome changes', () => {
 
   function seededClient(): QueryClient {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    for (const key of seeded) qc.setQueryData(key, { seeded: true });
+    for (const key of seeded) qc.setQueryData(key, { seeded: key.join('/') });
     return qc;
   }
 
@@ -184,11 +184,8 @@ describe('trade mutations refresh what their outcome changes', () => {
     return seeded.filter((k) => qc.getQueryState(k)?.isInvalidated).map((k) => k.join('/'));
   }
 
-  /** What the socket's echo of the same outcome would refresh. */
-  function staleAfterOwn(event: 'trade_executed' | 'order_placed' | 'order_cancelled'): string[] {
-    const qc = seededClient();
-    applyGameEvent(qc, { gameId: GAME, viewerUserId: ME }, { event, data: { playerId: ME } });
-    return stale(qc);
+  function snapshot(qc: QueryClient) {
+    return seeded.map((k) => ({ key: k.join('/'), data: qc.getQueryData(k), state: qc.getQueryState(k)?.isInvalidated }));
   }
 
   function respond(status: number, body?: unknown) {
@@ -204,6 +201,8 @@ describe('trade mutations refresh what their outcome changes', () => {
     );
   }
 
+  const filled = { trade: { id: 't1', symbol: 'AAPL', direction: 'buy', quantity: 1, price: 100 }, cashBalance: 9900 };
+
   beforeEach(() => {
     useAuthStore.setState({ token: 't', user: { id: ME, username: 'a', groups: [] }, ready: true });
   });
@@ -212,32 +211,48 @@ describe('trade mutations refresh what their outcome changes', () => {
     useAuthStore.getState().clear();
   });
 
-  it('treats an immediate fill as the viewer’s own trade_executed', async () => {
-    respond(201, { trade: { id: 't1', symbol: 'AAPL', direction: 'buy', quantity: 1, price: 100 }, cashBalance: 9900 });
+  // No socket is open in these tests: a mutation's effects never wait for its echo.
+  it('refreshes everything of the viewer’s after an immediate fill', async () => {
+    respond(201, filled);
     const qc = seededClient();
     const { result } = renderHook(() => usePlaceTrade(GAME), { wrapper: wrapperFor(qc) });
     await result.current.mutateAsync({ symbol: 'AAPL', direction: 'buy', quantity: 1 });
-    expect(stale(qc)).toEqual(staleAfterOwn('trade_executed'));
-    expect(stale(qc)).toContain(gameKeys.detail(GAME).join('/'));
+    expect(stale(qc)).toEqual([
+      'games/detail/g1',
+      'portfolio/g1',
+      'trades/g1',
+      'trades/g1/pending',
+      'trades/g1/working',
+    ]);
   });
 
-  it('treats a resting or queued order as the viewer’s own order_placed, leaving executed history alone', async () => {
+  it('leaves executed history alone after a resting or queued order', async () => {
     respond(202, { pending: { id: 'p1' } });
     const qc = seededClient();
     const { result } = renderHook(() => usePlaceTrade(GAME), { wrapper: wrapperFor(qc) });
     await result.current.mutateAsync({ symbol: 'AAPL', direction: 'buy', quantity: 1 });
-    expect(stale(qc)).toEqual(staleAfterOwn('order_placed'));
-    expect(stale(qc)).not.toContain(tradeKeys.history(GAME).join('/'));
+    expect(stale(qc)).toEqual(['games/detail/g1', 'portfolio/g1', 'trades/g1/pending', 'trades/g1/working']);
   });
 
-  it('treats either cancel as the viewer’s own order_cancelled', async () => {
+  it('refreshes open orders, buying power and the leaderboard row after either cancel', async () => {
     for (const useCancel of [useCancelWorkingOrder, useCancelPendingTrade]) {
       respond(204);
       const qc = seededClient();
       const { result } = renderHook(() => useCancel(GAME), { wrapper: wrapperFor(qc) });
       await result.current.mutateAsync('id-1');
-      expect(stale(qc)).toEqual(staleAfterOwn('order_cancelled'));
-      expect(stale(qc)).toContain(gameKeys.detail(GAME).join('/'));
+      expect(stale(qc)).toEqual(['games/detail/g1', 'portfolio/g1', 'trades/g1/pending', 'trades/g1/working']);
     }
+  });
+
+  it('is unchanged by the socket echoing the same outcome afterwards', async () => {
+    respond(201, filled);
+    const qc = seededClient();
+    const { result } = renderHook(() => usePlaceTrade(GAME), { wrapper: wrapperFor(qc) });
+    await result.current.mutateAsync({ symbol: 'AAPL', direction: 'buy', quantity: 1 });
+    const afterMutation = snapshot(qc);
+
+    applyGameEvent(qc, { gameId: GAME, viewerUserId: ME }, { event: 'trade_executed', data: { playerId: ME } });
+
+    expect(snapshot(qc)).toEqual(afterMutation);
   });
 });

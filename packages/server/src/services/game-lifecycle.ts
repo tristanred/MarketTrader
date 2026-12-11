@@ -13,6 +13,7 @@ import { generateInviteCode } from './invite-code.js';
 import { recordAdminAction } from './admin-audit.js';
 import { deleteHoldingsAlongWithOrders } from './holdings.js';
 import { resetGameCash } from './cash.js';
+import { cancelOpenOrdersInGame, GAME_ENDED } from './order-lifecycle.js';
 import { toIsoUtc } from '../limits/account.js';
 
 type GameRow = typeof schema.games.$inferSelect;
@@ -486,11 +487,20 @@ export class GameLifecycle {
   /**
    * The end of a game: the one place that runs when a game has just ended and
    * this call won the guarded write. It runs after that write has committed,
-   * outside any transaction, in this order: final snapshot, final ranking,
-   * day-counter flush, `game.ended`. At most once: a crash before it loses it.
+   * outside any transaction, in this order: cancel open orders, final snapshot,
+   * final ranking, day-counter flush, `game.ended`. At most once: a crash before
+   * it loses it (the pending-orders tick still cancels the orders).
    */
   private async finish(gameId: string, now: string): Promise<void> {
     const { db, bus } = this;
+    // Its own failure: portfolio value already counts what open orders hold,
+    // so the ranking is the same either way, and the pending-orders tick
+    // cancels whatever is left (cancelOpenOrdersInEndedGames).
+    try {
+      await cancelOpenOrdersInGame(db, gameId, GAME_ENDED);
+    } catch (err) {
+      this.logger?.error({ err, gameId }, 'cancelling open orders at game end failed; the next pending-orders tick retries');
+    }
     // Best-effort: a failure here must not undo the status, which has already
     // been written, so `game.ended` still goes out — with no ranking.
     try {

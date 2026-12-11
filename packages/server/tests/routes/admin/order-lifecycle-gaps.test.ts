@@ -168,9 +168,9 @@ describe('order lifecycle — rules that live in one path only', () => {
     expect((await tradeOf(order!.id)).status).toBe('executed');
   });
 
-  // Owner decision (defect B): nothing closes open orders when a game ends, so
-  // their cash and shares stay reserved for good.
-  it('open orders keep their reservations after the game ends (pinned)', async () => {
+  // An ended game holds no open orders. The game's end cancels them; the tick
+  // enforces it for a game that ended without that (here, a status set by hand).
+  it('the tick cancels open orders of an ended game and releases what they hold', async () => {
     const { gameId, gamePlayerId } = await newGame();
     const symbol = nextSymbol();
     await executeTrade(db, { gamePlayerId, symbol, direction: 'buy', quantity: 4, price: 50 });
@@ -190,7 +190,7 @@ describe('order lifecycle — rules that live in one path only', () => {
       quantity: 3,
       reservedPrice: 50,
     });
-    const cashBefore = await cashOf(gamePlayerId);
+    const cashBeforeOrders = START - 4 * 50;
     await endGame(gameId);
 
     provider.setQuote(symbol, { price: 5 });
@@ -202,10 +202,10 @@ describe('order lifecycle — rules that live in one path only', () => {
       config: RuntimeConfig.fromEnvironment(),
     });
 
-    expect((await tradeOf(buy!.id)).status).toBe('working');
-    expect((await tradeOf(sell.id)).status).toBe('pending');
-    expect(await cashOf(gamePlayerId)).toBe(cashBefore);
-    expect((await holdingOf(gamePlayerId, symbol))?.reservedQuantity).toBe(3);
+    expect(await tradeOf(buy!.id)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
+    expect(await tradeOf(sell.id)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
+    expect(await cashOf(gamePlayerId)).toBe(cashBeforeOrders);
+    expect(await holdingOf(gamePlayerId, symbol)).toMatchObject({ quantity: 4, reservedQuantity: 0 });
   });
 
   // The expiry sweep used to select pending rows but cancel through a path that

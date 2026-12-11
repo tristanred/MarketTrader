@@ -207,8 +207,9 @@ export const LIMIT_COUNTS = {
       const { trades } = schema;
       return one(r.select({ n: count() }).from(trades).where(openOrdersWhere(eq(trades.gamePlayerId, gamePlayerId))));
     },
-    // Only running games: an ended game keeps its open rows (nothing settles or
-    // cancels them) but refuses every new order before the cap is reached.
+    // Only running games: a game past its end refuses every new order before
+    // the cap is reached, and the rows it still holds are cancelled once the
+    // pending-orders tick has marked it ended.
     fullest: (r, userId, nowIso) => {
       const { games, gamePlayers, trades } = schema;
       return largest(

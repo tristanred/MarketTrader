@@ -4,7 +4,7 @@ import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
-import { expireDayOrders, sweepOpenOrders } from '../services/order-lifecycle.js';
+import { cancelOpenOrdersInEndedGames, expireDayOrders, sweepOpenOrders } from '../services/order-lifecycle.js';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import type { GameClientRegistry } from '../ws/registry.js';
@@ -20,7 +20,8 @@ import type { MarketState, TradeDirection } from '@markettrader/shared';
  * One tick of the pending-orders worker. Does, in order:
  *  0. Sweep game statuses through `lifecycle`, so a game past its end date is
  *     `ended` (and its end-of-game effects have run) before steps 2–3 trust
- *     `games.status`, whether or not any request has observed it.
+ *     `games.status`, whether or not any request has observed it. Then cancel
+ *     any order still open in an ended game ({@link cancelOpenOrdersInEndedGames}).
  *  1. Expire day-TIF orders whose `expiresAt` has passed (always; not gated on
  *     market state — a day order that died overnight should be cancelled at
  *     the next tick regardless of whether the market is currently open).
@@ -49,6 +50,16 @@ export async function runPendingOrdersTick(deps: {
     await deps.lifecycle.sweepStatuses();
   } catch (err) {
     logger?.error({ err }, 'game status sweep failed');
+  }
+  // Ending a game cancels its orders, but only once and best-effort; this
+  // makes "an ended game holds no open orders" hold whatever was missed.
+  try {
+    const ended = await cancelOpenOrdersInEndedGames(db);
+    for (const f of ended.failures) {
+      logger?.error({ err: f.error, tradeId: f.tradeId }, 'open order in an ended game could not be cancelled; left open');
+    }
+  } catch (err) {
+    logger?.error({ err }, 'cancelling open orders of ended games failed');
   }
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.

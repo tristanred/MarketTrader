@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { createIsolatedTestDb } from '../helpers/isolated-db.js';
 import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
@@ -10,6 +10,7 @@ import { HoldingInvariantError } from '../../src/services/holdings.js';
 import { getOpenOrderSymbols } from '../../src/services/open-order.js';
 import {
   cancelOpenOrder,
+  cancelOpenOrdersInEndedGames,
   cancelOpenOrdersInGame,
   expireDayOrders,
   OpenOrderNotFoundError,
@@ -1220,5 +1221,58 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     expect(await getCash(db, gamePlayerId)).toBe(10000);
     expect(await getHolding(db, gamePlayerId, 'LCG')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
     expect((await tradeOf(db, untouched.id)).status).toBe('pending');
+  });
+
+  it('the ended-game sweep cancels what an ended game still holds, a bounded batch at a time', async () => {
+    const ended = await seed();
+    const running = await seed();
+    const db = ended.db;
+    await seedHolding(db, ended.gamePlayerId, 'LCH', 10);
+    const buy = await reservePendingTrade(db, {
+      gamePlayerId: ended.gamePlayerId, symbol: 'LCH', direction: 'buy', quantity: 1, reservedPrice: 100,
+    });
+    const [sell] = await placeWorkingOrder(db, {
+      gamePlayerId: ended.gamePlayerId, symbol: 'LCH', direction: 'sell', quantity: 4,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 500,
+    });
+    const untouched = await reservePendingTrade(db, {
+      gamePlayerId: running.gamePlayerId, symbol: 'LCH', direction: 'buy', quantity: 1, reservedPrice: 100,
+    });
+    await db.update(schema.games).set({ status: 'ended' }).where(eq(schema.games.id, ended.gameId));
+
+    const first = await cancelOpenOrdersInEndedGames(db, 1);
+    const second = await cancelOpenOrdersInEndedGames(db, 1);
+    const third = await cancelOpenOrdersInEndedGames(db, 1);
+
+    expect([first, second].map((r) => r.cancelledIds.length)).toEqual([1, 1]);
+    expect(new Set([...first.cancelledIds, ...second.cancelledIds])).toEqual(new Set([buy.id, sell!.id]));
+    expect(third).toEqual({ cancelledIds: [], failures: [] });
+    expect(await tradeOf(db, buy.id)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
+    expect(await tradeOf(db, sell!.id)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
+    expect(await getCash(db, ended.gamePlayerId)).toBe(10000);
+    expect(await getHolding(db, ended.gamePlayerId, 'LCH')).toMatchObject({ quantity: 10, reservedQuantity: 0 });
+    expect((await tradeOf(db, untouched.id)).status).toBe('pending');
+  });
+
+  it('the ended-game sweep reports an order it cannot cancel and still cancels the others', async () => {
+    const broken = await seed();
+    const fine = await seed();
+    const db = broken.db;
+    await seedHolding(db, broken.gamePlayerId, 'LCI', 10);
+    const [brokenSell] = await placeWorkingOrder(db, {
+      gamePlayerId: broken.gamePlayerId, symbol: 'LCI', direction: 'sell', quantity: 4,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 500,
+    });
+    const fineBuy = await reservePendingTrade(db, {
+      gamePlayerId: fine.gamePlayerId, symbol: 'LCI', direction: 'buy', quantity: 1, reservedPrice: 100,
+    });
+    await db.update(schema.portfolios).set({ reservedQuantity: 0 }).where(eq(schema.portfolios.gamePlayerId, broken.gamePlayerId));
+    await db.update(schema.games).set({ status: 'ended' }).where(inArray(schema.games.id, [broken.gameId, fine.gameId]));
+
+    const result = await cancelOpenOrdersInEndedGames(db);
+
+    expect(result.cancelledIds).toEqual([fineBuy.id]);
+    expect(result.failures).toEqual([{ tradeId: brokenSell!.id, error: expect.any(HoldingInvariantError) }]);
+    corruptedOnPurpose();
   });
 });

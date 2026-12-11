@@ -115,6 +115,46 @@ export async function cancelOpenOrdersInGame(
   return { cancelled, considered: open.length };
 }
 
+/** `trades.cancel_reason` of an order that was still open when its game ended. */
+export const GAME_ENDED = 'GAME_ENDED';
+
+/** Most open orders of ended games one {@link cancelOpenOrdersInEndedGames} call reads. */
+const ENDED_GAME_CANCELS_PER_CALL = 200;
+
+/**
+ * Enforces that an ended game holds no open orders: cancels, with
+ * {@link GAME_ENDED}, open orders whose game's status is `ended`, at most
+ * `limit` per call (the rest on the next). An order that cannot be cancelled is
+ * returned in `failures` and does not stop the others.
+ */
+export async function cancelOpenOrdersInEndedGames(
+  db: Db,
+  limit = ENDED_GAME_CANCELS_PER_CALL,
+): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
+  const { games, gamePlayers, trades } = schema;
+  const open = await db
+    .select({ id: trades.id, gamePlayerId: trades.gamePlayerId })
+    .from(trades)
+    .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
+    .innerJoin(games, eq(gamePlayers.gameId, games.id))
+    .where(and(eq(games.status, 'ended'), orderIsOpen()))
+    .limit(limit);
+
+  const cancelledIds: string[] = [];
+  const failures: Array<{ tradeId: string; error: unknown }> = [];
+  for (const row of open) {
+    try {
+      const result = await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: GAME_ENDED });
+      cancelledIds.push(...result.cancelledIds);
+    } catch (err) {
+      // Gone already: cancelled with its bracket entry earlier in this loop, or by another path.
+      if (err instanceof OpenOrderNotFoundError) continue;
+      failures.push({ tradeId: row.id, error: err });
+    }
+  }
+  return { cancelledIds, failures };
+}
+
 /**
  * Cancels every open order whose `expiresAt` is in the past (`TIF_EXPIRED`),
  * releasing what it holds. An order that cannot be cancelled is returned in

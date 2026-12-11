@@ -1,6 +1,6 @@
 import type { EnrichedHolding, GameStatus, PlayerPortfolio } from '@markettrader/shared';
 
-/** Where a {@link MarketPrice} came from, in precedence order. */
+/** Where a {@link MarketPrice} came from, in tie-break order. */
 export type PriceSource = 'live' | 'quote' | 'details' | 'portfolio';
 
 /** A price a caller fetched. A WebSocket tick, `StockQuote` and `StockDetails` all fit. */
@@ -9,6 +9,8 @@ export interface QuotedPrice {
   price?: number | undefined;
   /** The server answered from its cache while the upstream rate-limited. */
   stale?: boolean | undefined;
+  /** Epoch ms when this browser received the price, never a server time. Absent counts as oldest. */
+  observedAt?: number | undefined;
 }
 
 /**
@@ -69,9 +71,10 @@ export interface PositionView {
 }
 
 /**
- * The one precedence rule: the live tick, then the REST quote, then REST
- * details, then the holding's server price — the last only when the server
- * quoted it (`priceStatus` other than `unavailable`). The first present wins.
+ * The one precedence rule: of the live tick, REST quote and REST details, the
+ * most recently observed wins, ties in that order. Only when none holds a price
+ * does the holding's server price count, and only if the server quoted it
+ * (`priceStatus` other than `unavailable`).
  */
 export function resolveMarketPrice(prices: PriceInputs, holding?: EnrichedHolding): MarketPrice | null {
   return resolveQuotedPrice(prices) ?? (holding ? portfolioPrice(holding) : null);
@@ -114,12 +117,19 @@ export function valueHolding(
 }
 
 function resolveQuotedPrice({ live, quote, details }: PriceInputs): MarketPrice | null {
-  return quoted(live, 'live') ?? quoted(quote, 'quote') ?? quoted(details, 'details');
-}
-
-function quoted(input: QuotedPrice | undefined, source: PriceSource): MarketPrice | null {
-  if (input?.price === undefined) return null;
-  return { value: input.price, source, delayed: input.stale === true };
+  let best: { price: MarketPrice; observedAt: number } | null = null;
+  // Tie-break order; a later candidate must be strictly newer to win.
+  for (const [input, source] of [
+    [live, 'live'],
+    [quote, 'quote'],
+    [details, 'details'],
+  ] as const) {
+    if (input?.price === undefined) continue;
+    const observedAt = input.observedAt ?? -Infinity;
+    if (best && observedAt <= best.observedAt) continue;
+    best = { price: { value: input.price, source, delayed: input.stale === true }, observedAt };
+  }
+  return best?.price ?? null;
 }
 
 function portfolioPrice(holding: EnrichedHolding): MarketPrice | null {

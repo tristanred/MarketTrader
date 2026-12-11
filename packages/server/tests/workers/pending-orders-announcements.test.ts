@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import type { Db } from '../../src/db/index.js';
 import { schema } from '../../src/db/index.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
@@ -98,8 +98,35 @@ describe('runPendingOrdersTick — announcements', () => {
       'order_cancelled',
       'leaderboard_update',
     ]);
-    expect(sent[0]).toMatchObject({ data: { symbol: 'ANNA', direction: 'buy', quantity: 1, price: 100 } });
-    expect(sent[1]).toMatchObject({ data: { symbol: 'ANNC', direction: 'buy', quantity: 1, price: 40 } });
+    const executedAt = async (id: string) => {
+      const [row] = await db
+        .select({ at: schema.trades.executedAt })
+        .from(schema.trades)
+        .where(eq(schema.trades.id, id));
+      return row!.at;
+    };
+    expect(sent[0]).toEqual({
+      event: 'trade_executed',
+      data: {
+        playerId: user!.id,
+        symbol: 'ANNA',
+        direction: 'buy',
+        quantity: 1,
+        price: 100,
+        executedAt: await executedAt(settles.id),
+      },
+    });
+    expect(sent[1]).toEqual({
+      event: 'trade_executed',
+      data: {
+        playerId: user!.id,
+        symbol: 'ANNC',
+        direction: 'buy',
+        quantity: 1,
+        price: 40,
+        executedAt: await executedAt(fills!.id),
+      },
+    });
     expect(sent[2]).toEqual({
       event: 'order_cancelled',
       data: { playerId: user!.id, tradeId: fillCancel!.id, reason: 'INSUFFICIENT_FUNDS_AT_FILL' },
@@ -120,6 +147,21 @@ describe('runPendingOrdersTick — announcements', () => {
       .where(eq(schema.trades.id, settleCancel.id));
     expect(cancelledPending).toEqual({ status: 'cancelled', reason: 'INSUFFICIENT_FUNDS_AT_SETTLE' });
 
+    expect(sent[3]).toEqual({
+      event: 'leaderboard_update',
+      data: [
+        {
+          rank: 1,
+          playerId: user!.id,
+          gamePlayerId,
+          username: expect.any(String),
+          cashBalance: 10_000 - 100 - 40,
+          totalValue: 10_000,
+        },
+      ],
+    });
+
     await expectReservationInvariant(db, [gamePlayerId]);
+    await expectCashInvariant(db, [gamePlayerId]);
   });
 });

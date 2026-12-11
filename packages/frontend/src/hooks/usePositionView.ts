@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
-import type { PlayerPortfolio, StockQuote } from '@markettrader/shared';
-import { useLiveStore } from '@/stores/liveStore';
+import type { PlayerPortfolio } from '@markettrader/shared';
+import { useLiveStore, type LiveQuote } from '@/stores/liveStore';
 import {
   derivePositionView,
   findHolding,
@@ -19,10 +19,10 @@ export function useLivePrice(symbol: string | null | undefined): number | undefi
 }
 
 /**
- * The live tick for one symbol, staleness included. A tick replaces only its
- * own symbol's entry, so another symbol's tick does not re-render the caller.
+ * The live tick for one symbol, staleness and observation time included. A tick
+ * replaces only its own symbol's entry, so another symbol's tick does not re-render the caller.
  */
-export function useLiveQuote(symbol: string | null | undefined): StockQuote | undefined {
+export function useLiveQuote(symbol: string | null | undefined): LiveQuote | undefined {
   return useLiveStore((s) => (symbol ? s.pricesBySymbol[symbol] : undefined));
 }
 
@@ -32,23 +32,32 @@ export interface PositionViewSources {
   portfolio: PlayerPortfolio | undefined;
   /** REST quote, if the caller runs `useStockQuote` for this symbol. */
   quote?: QuotedPrice | undefined;
+  /** The quote query's `dataUpdatedAt`. Without it the quote counts as older than any tick. */
+  quoteObservedAt?: number | undefined;
   /** REST details, if the caller runs `useStockDetails` for this symbol. */
   details?: QuotedPrice | undefined;
+  /** The details query's `dataUpdatedAt`. Without it details count as older than any tick. */
+  detailsObservedAt?: number | undefined;
 }
 
 /**
- * {@link derivePositionView} for `symbol`, joined with its live tick. Re-renders
- * on this symbol's ticks only.
+ * {@link derivePositionView} for `symbol`, joined with its live tick, which
+ * carries its own observation time. Re-renders on this symbol's ticks only.
  */
 export function usePositionView(
   symbol: string | null | undefined,
-  { portfolio, quote, details }: PositionViewSources,
+  { portfolio, quote, quoteObservedAt, details, detailsObservedAt }: PositionViewSources,
 ): PositionView {
   const live = useLiveQuote(symbol);
   const holding = findHolding(portfolio, symbol);
   return useMemo(
-    () => derivePositionView(holding, { live, quote, details }),
-    [holding, live, quote, details],
+    () =>
+      derivePositionView(holding, {
+        live,
+        quote: quote && { ...quote, observedAt: quoteObservedAt },
+        details: details && { ...details, observedAt: detailsObservedAt },
+      }),
+    [holding, live, quote, quoteObservedAt, details, detailsObservedAt],
   );
 }
 

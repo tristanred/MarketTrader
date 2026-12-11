@@ -92,12 +92,18 @@ describe('OrderAnnouncer', () => {
     ]);
   });
 
-  it('announces a cancel as one order_cancelled per order, with the reason given', async () => {
+  it('announces a cancel as one order_cancelled per order, each with its own reason', async () => {
     const { announcer, registry, gamePlayerId, userId } = await setup();
-    await announcer.announce({ kind: 'cancelled', gamePlayerId, tradeIds: ['a', 'b'], reason: 'admin_cancel' });
+    await announcer.announce({
+      kind: 'cancelled',
+      orders: [
+        { tradeId: 'a', gamePlayerId, reason: 'admin_cancel' },
+        { tradeId: 'b', gamePlayerId, reason: 'PARENT_CANCELLED' },
+      ],
+    });
     expect(registry.sent.map((s) => s.event)).toEqual([
       { event: 'order_cancelled', data: { playerId: userId, tradeId: 'a', reason: 'admin_cancel' } },
-      { event: 'order_cancelled', data: { playerId: userId, tradeId: 'b', reason: 'admin_cancel' } },
+      { event: 'order_cancelled', data: { playerId: userId, tradeId: 'b', reason: 'PARENT_CANCELLED' } },
     ]);
   });
 
@@ -192,7 +198,7 @@ describe('OrderAnnouncer', () => {
     const { announcer, registry, errors, fill, gamePlayerId } = await setup();
     registry.failOn = 'order_cancelled';
     await expect(
-      announcer.announce({ kind: 'cancelled', gamePlayerId, tradeIds: ['a'], reason: 'USER_CANCELLED' }),
+      announcer.announce({ kind: 'cancelled', orders: [{ tradeId: 'a', gamePlayerId, reason: 'USER_CANCELLED' }] }),
     ).resolves.toBeUndefined();
     registry.failOn = 'leaderboard_update';
     await announcer.announce({ kind: 'filled', result: await fill(), origin: 'player' });
@@ -202,7 +208,7 @@ describe('OrderAnnouncer', () => {
 
   it('announces nothing for a player that no longer exists', async () => {
     const { announcer, registry, errors } = await setup();
-    await announcer.announce({ kind: 'cancelled', gamePlayerId: 'gone', tradeIds: ['a'], reason: 'USER_CANCELLED' });
+    await announcer.announce({ kind: 'cancelled', orders: [{ tradeId: 'a', gamePlayerId: 'gone', reason: 'USER_CANCELLED' }] });
     expect(registry.sent).toEqual([]);
     expect(errors).toEqual([]);
   });

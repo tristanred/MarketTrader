@@ -172,11 +172,13 @@ const ENDED_GAME_CANCELS_PER_CALL = 200;
  * {@link GAME_ENDED}, open orders whose game's status is `ended`, at most
  * `limit` per call (the rest on the next). An order that cannot be cancelled is
  * returned in `failures` and does not stop the others.
+ *
+ * @returns every order cancelled, bracket legs included, each with the reason stored on its row.
  */
 export async function cancelOpenOrdersInEndedGames(
   db: Db,
   limit = ENDED_GAME_CANCELS_PER_CALL,
-): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
+): Promise<{ cancelled: CancelledOrder[]; failures: Array<{ tradeId: string; error: unknown }> }> {
   const { games, gamePlayers, trades } = schema;
   const open = await db
     .select({ id: trades.id, gamePlayerId: trades.gamePlayerId })
@@ -186,30 +188,34 @@ export async function cancelOpenOrdersInEndedGames(
     .where(and(eq(games.status, 'ended'), orderIsOpen()))
     .limit(limit);
 
-  const cancelledIds: string[] = [];
+  const cancelled: CancelledOrder[] = [];
   const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of open) {
+    const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: GAME_ENDED };
     try {
-      const result = await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: GAME_ENDED });
-      cancelledIds.push(...result.cancelledIds);
+      const result = await cancelOpenOrder(db, input);
+      cancelled.push(...cancelledOrders(input, result.cancelledIds));
     } catch (err) {
       // Gone already: cancelled with its bracket entry earlier in this loop, or by another path.
       if (err instanceof OpenOrderNotFoundError) continue;
       failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelledIds, failures };
+  return { cancelled, failures };
 }
 
 /**
  * Cancels every open order whose `expiresAt` is in the past (`TIF_EXPIRED`),
  * releasing what it holds. An order that cannot be cancelled is returned in
  * `failures` and does not stop the others from expiring.
+ *
+ * @returns every order cancelled, each with the reason stored on its row: an
+ *   expired bracket entry's legs go as `PARENT_CANCELLED`.
  */
 export async function expireDayOrders(
   db: Db,
   now = new Date().toISOString(),
-): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
+): Promise<{ cancelled: CancelledOrder[]; failures: Array<{ tradeId: string; error: unknown }> }> {
   const { trades } = schema;
   const expired = await db
     .select()
@@ -222,22 +228,19 @@ export async function expireDayOrders(
       ),
     );
 
-  const cancelledIds: string[] = [];
+  const cancelled: CancelledOrder[] = [];
   const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of expired) {
+    const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: 'TIF_EXPIRED' };
     try {
-      const result = await cancelOpenOrder(db, {
-        gamePlayerId: row.gamePlayerId,
-        tradeId: row.id,
-        reason: 'TIF_EXPIRED',
-      });
-      cancelledIds.push(...result.cancelledIds);
+      const result = await cancelOpenOrder(db, input);
+      cancelled.push(...cancelledOrders(input, result.cancelledIds));
     } catch (err) {
       if (err instanceof OpenOrderNotFoundError) continue;
       failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelledIds, failures };
+  return { cancelled, failures };
 }
 
 /**

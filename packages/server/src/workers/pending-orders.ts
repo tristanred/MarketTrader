@@ -1,7 +1,5 @@
-import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Db } from '../db/index.js';
-import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
 import {
@@ -68,7 +66,7 @@ export async function runPendingOrdersTick(deps: {
   }
 
   // Step 1: expire day-TIF orders. Cheap and side-effect-only on the DB.
-  let expired: Awaited<ReturnType<typeof expireDayOrders>> = { cancelledIds: [], failures: [] };
+  let expired: Awaited<ReturnType<typeof expireDayOrders>> = { cancelled: [], failures: [] };
   try {
     expired = await expireDayOrders(db);
   } catch (err) {
@@ -114,7 +112,7 @@ export async function runPendingOrdersTick(deps: {
     // triggered), so the metric tracks it directly rather than inventing one.
     meters.pendingOrdersSettled.add(1, { outcome: o.kind });
   }
-  for (let i = 0; i < expired.cancelledIds.length; i++) {
+  for (let i = 0; i < expired.cancelled.length; i++) {
     meters.pendingOrdersSettled.add(1, { outcome: 'expired' });
   }
 
@@ -125,21 +123,12 @@ export async function runPendingOrdersTick(deps: {
     if (o.kind === 'filled') {
       announcements.push({ kind: 'filled', result: o.result, origin: 'settler' });
     } else if (o.kind === 'cancelled') {
-      announcements.push({ kind: 'cancelled', gamePlayerId: o.gamePlayerId, tradeIds: [o.tradeId], reason: o.reason });
+      announcements.push({ kind: 'cancelled', orders: [{ tradeId: o.tradeId, gamePlayerId: o.gamePlayerId, reason: o.reason }] });
     } else if (o.kind === 'triggered') {
       announcements.push(o);
     }
   }
-  for (const tradeId of expired.cancelledIds) {
-    // expireDayOrders reports ids only; small N — the rows cancelled this tick.
-    const [t] = await db
-      .select({ gamePlayerId: schema.trades.gamePlayerId })
-      .from(schema.trades)
-      .where(eq(schema.trades.id, tradeId))
-      .limit(1);
-    if (!t) continue;
-    announcements.push({ kind: 'cancelled', gamePlayerId: t.gamePlayerId, tradeIds: [tradeId], reason: 'TIF_EXPIRED' });
-  }
+  announcements.push({ kind: 'cancelled', orders: expired.cancelled });
   // One call, so each game touched gets one leaderboard refresh after all of
   // the tick's events. Its follow-on work is not awaited: a refresh the
   // throttle defers must never hold up the next tick.

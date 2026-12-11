@@ -426,14 +426,7 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: Or
       const adminId = request.user.id;
 
       const { cancelled, considered, orders } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
-      for (const order of orders) {
-        await announcer.announce({
-          kind: 'cancelled',
-          gamePlayerId: order.gamePlayerId,
-          tradeIds: [order.tradeId],
-          reason: order.reason,
-        });
-      }
+      await announcer.announce({ kind: 'cancelled', orders });
 
       await db.transaction(async (tx) => {
         await recordAdminAction(tx, {

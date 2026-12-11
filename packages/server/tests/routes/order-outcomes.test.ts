@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { metrics as metricsApi } from '@opentelemetry/api';
 import { metrics as metricsSdk } from '@opentelemetry/sdk-node';
 import type { WsServerEvent } from '@markettrader/shared';
@@ -289,6 +289,30 @@ describe('order outcomes — what each transition announces', () => {
         { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'TIF_EXPIRED' }) },
       ]);
       expect(settledOutcomes()).toContain('expired');
+    });
+
+    it('an expired bracket announces each order with the reason stored on its row', async () => {
+      const { gameId, headers } = await seedGame();
+      const res = await place(gameId, headers, {
+        symbol: 'AAPL', direction: 'buy', quantity: 1, orderType: 'bracket', timeInForce: 'day',
+        limitPrice: 100, takeProfitPrice: 120, stopLossPrice: 90,
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      const ids = res.json<{ orders: Array<{ id: string }> }>().orders.map((o) => o.id);
+      await db.update(schema.trades).set({ expiresAt: '2020-01-01T00:00:00.000Z' }).where(inArray(schema.trades.id, ids));
+      provider.setQuote('AAPL', { price: 150 });
+      broadcast.mockClear();
+      await tick();
+      const stored = await db
+        .select({ tradeId: schema.trades.id, reason: schema.trades.cancelReason })
+        .from(schema.trades)
+        .where(inArray(schema.trades.id, ids));
+      expect(new Set(stored.map((r) => r.reason))).toEqual(new Set(['TIF_EXPIRED', 'PARENT_CANCELLED']));
+      const sent = socketEvents(gameId).map((e) => (e.event === 'order_cancelled' ? e.data : null));
+      expect(sent).toHaveLength(3);
+      expect(sent).toEqual(
+        expect.arrayContaining(stored.map((r) => expect.objectContaining({ tradeId: r.tradeId, reason: r.reason }))),
+      );
     });
 
     it('a pending order cancelled at settle sends order_cancelled and meters cancelled', async () => {

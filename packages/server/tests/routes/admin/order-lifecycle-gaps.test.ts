@@ -250,7 +250,8 @@ describe('order lifecycle — rules that live in one path only', () => {
       .set({ expiresAt: '2000-01-01T00:00:00.000Z' })
       .where(eq(schema.trades.id, pending.id));
 
-    const { cancelledIds, failures } = await expireDayOrders(db);
+    const { cancelled, failures } = await expireDayOrders(db);
+    const cancelledIds = cancelled.map((c) => c.tradeId);
 
     expect(failures).toEqual([]);
     expect(cancelledIds).toContain(pending.id);

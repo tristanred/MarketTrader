@@ -988,6 +988,27 @@ describe('sweepOpenOrders — sells of reserved shares', () => {
 });
 
 describe('expireDayOrders', () => {
+  it('reports each order it cancelled with the reason stored on its row', async () => {
+    const { db, gamePlayerId } = await seed();
+    const orders = await placeWorkingOrder(db, {
+      gamePlayerId, symbol: 'EXPB', direction: 'buy', quantity: 1, orderType: 'bracket',
+      timeInForce: 'day', limitPrice: 100, takeProfitPrice: 120, stopLossPrice: 90,
+      expiresAt: '2020-01-01T00:00:00.000Z',
+    });
+
+    const result = await expireDayOrders(db);
+
+    const stored = await db
+      .select({ tradeId: schema.trades.id, reason: schema.trades.cancelReason })
+      .from(schema.trades)
+      .where(inArray(schema.trades.id, orders.map((o) => o.id)));
+    expect(new Set(stored.map((r) => r.reason))).toEqual(new Set(['TIF_EXPIRED', 'PARENT_CANCELLED']));
+    expect(result.cancelled).toHaveLength(3);
+    expect(result.cancelled).toEqual(
+      expect.arrayContaining(stored.map((r) => ({ tradeId: r.tradeId, gamePlayerId, reason: r.reason }))),
+    );
+  });
+
   it('releases the shares of an expired sell', async () => {
     const { db, gamePlayerId } = await seed();
     await seedHolding(db, gamePlayerId, 'EXPS', 10);
@@ -1004,7 +1025,7 @@ describe('expireDayOrders', () => {
 
     const result = await expireDayOrders(db);
 
-    expect(result.cancelledIds).toContain(order!.id);
+    expect(result.cancelled.map((c) => c.tradeId)).toContain(order!.id);
     expect(result.failures).toEqual([]);
     expect(await getHolding(db, gamePlayerId, 'EXPS')).toMatchObject({
       quantity: 10,
@@ -1039,8 +1060,8 @@ describe('expireDayOrders', () => {
 
     const result = await expireDayOrders(db);
 
-    expect(result.cancelledIds).toContain(fineOrder!.id);
-    expect(result.cancelledIds).not.toContain(brokenOrder!.id);
+    expect(result.cancelled.map((c) => c.tradeId)).toContain(fineOrder!.id);
+    expect(result.cancelled.map((c) => c.tradeId)).not.toContain(brokenOrder!.id);
     expect(result.failures).toHaveLength(1);
     expect(result.failures[0]).toMatchObject({ tradeId: brokenOrder!.id });
     expect(result.failures[0]?.error).toBeInstanceOf(HoldingInvariantError);
@@ -1060,7 +1081,7 @@ describe('expireDayOrders', () => {
       expiresAt: '2020-01-01T00:00:00.000Z',
     });
     const result = await expireDayOrders(db);
-    expect(result.cancelledIds).toContain(order!.id);
+    expect(result.cancelled.map((c) => c.tradeId)).toContain(order!.id);
     expect(await getCash(db, gamePlayerId)).toBe(10000);
   });
 
@@ -1080,7 +1101,7 @@ describe('expireDayOrders', () => {
     const first = await expireDayOrders(db);
     const second = await expireDayOrders(db);
 
-    expect([...first.cancelledIds, ...second.cancelledIds]).toEqual([order!.id]);
+    expect([...first.cancelled, ...second.cancelled].map((c) => c.tradeId)).toEqual([order!.id]);
     expect([...first.failures, ...second.failures]).toEqual([]);
     expect(await getCash(db, gamePlayerId)).toBe(10000);
   });
@@ -1097,7 +1118,7 @@ describe('expireDayOrders', () => {
       limitPrice: 100,
     });
     const result = await expireDayOrders(db);
-    expect(result.cancelledIds).toHaveLength(0);
+    expect(result.cancelled.map((c) => c.tradeId)).toHaveLength(0);
   });
 });
 
@@ -1209,7 +1230,7 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
 
     const result = await expireDayOrders(db);
 
-    expect(result).toEqual({ cancelledIds: [pending.id], failures: [] });
+    expect(result).toEqual({ cancelled: [{ tradeId: pending.id, gamePlayerId, reason: 'TIF_EXPIRED' }], failures: [] });
     expect(await tradeOf(db, pending.id)).toMatchObject({ status: 'cancelled', cancelReason: 'TIF_EXPIRED' });
     expect(await getCash(db, gamePlayerId)).toBe(10000);
   });
@@ -1263,9 +1284,9 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     const second = await cancelOpenOrdersInEndedGames(db, 1);
     const third = await cancelOpenOrdersInEndedGames(db, 1);
 
-    expect([first, second].map((r) => r.cancelledIds.length)).toEqual([1, 1]);
-    expect(new Set([...first.cancelledIds, ...second.cancelledIds])).toEqual(new Set([buy.id, sell!.id]));
-    expect(third).toEqual({ cancelledIds: [], failures: [] });
+    expect([first, second].map((r) => r.cancelled.length)).toEqual([1, 1]);
+    expect(new Set([...first.cancelled, ...second.cancelled].map((c) => c.tradeId))).toEqual(new Set([buy.id, sell!.id]));
+    expect(third).toEqual({ cancelled: [], failures: [] });
     expect(await tradeOf(db, buy.id)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
     expect(await tradeOf(db, sell!.id)).toMatchObject({ status: 'cancelled', cancelReason: 'GAME_ENDED' });
     expect(await getCash(db, ended.gamePlayerId)).toBe(10000);
@@ -1290,7 +1311,7 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
 
     const result = await cancelOpenOrdersInEndedGames(db);
 
-    expect(result.cancelledIds).toEqual([fineBuy.id]);
+    expect(result.cancelled.map((c) => c.tradeId)).toEqual([fineBuy.id]);
     expect(result.failures).toEqual([{ tradeId: brokenSell!.id, error: expect.any(HoldingInvariantError) }]);
     corruptedOnPurpose();
   });

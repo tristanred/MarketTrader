@@ -8,6 +8,7 @@ import type { EventBus } from '../events/bus.js';
 import type { TradeOrigin } from '../events/types.js';
 import type { GameClientRegistry } from '../ws/registry.js';
 import type { ExecuteTradeResult } from './trade.js';
+import type { CancelledOrder } from './order-lifecycle.js';
 import { emitTradeEvents } from './trade-emit.js';
 import { recordSnapshot } from './portfolio-snapshot.js';
 
@@ -18,12 +19,12 @@ const PLAYER_CACHE_MAX = 5_000;
 
 /**
  * A committed order transition, as {@link OrderAnnouncer.announce} takes it.
- * `reason` on a cancel is the order's cancel reason, sent to clients as is.
+ * Each cancelled order carries the reason stored on its row, sent to clients as is.
  */
 export type OrderOutcome =
   | { kind: 'placed'; gamePlayerId: string; orders: readonly WorkingOrder[] }
   | { kind: 'filled'; result: ExecuteTradeResult; origin: TradeOrigin }
-  | { kind: 'cancelled'; gamePlayerId: string; tradeIds: readonly string[]; reason: string }
+  | { kind: 'cancelled'; orders: readonly CancelledOrder[] }
   | { kind: 'triggered'; gamePlayerId: string; tradeId: string; triggerPrice: number };
 
 /** What {@link OrderAnnouncer} announces through. Without a registry nothing reaches sockets; without a bus nothing reaches the domain. */
@@ -109,24 +110,27 @@ export class OrderAnnouncer {
   }
 
   private async dispatch(outcome: OrderOutcome, touched: Set<string>): Promise<void> {
+    const { registry } = this.deps;
+    if (outcome.kind === 'cancelled') {
+      for (const order of outcome.orders) {
+        const player = await this.playerOf(order.gamePlayerId);
+        if (!player) continue;
+        registry?.broadcast(player.gameId, {
+          event: 'order_cancelled',
+          data: { playerId: player.userId, tradeId: order.tradeId, reason: order.reason },
+        });
+      }
+      return;
+    }
     const gamePlayerId = outcome.kind === 'filled' ? outcome.result.trade.gamePlayerId : outcome.gamePlayerId;
     const player = await this.playerOf(gamePlayerId);
     // Deleted with its game between the commit and here: nobody is left to tell.
     if (!player) return;
-    const { registry } = this.deps;
 
     switch (outcome.kind) {
       case 'placed':
         for (const order of outcome.orders) {
           registry?.broadcast(player.gameId, { event: 'order_placed', data: { playerId: player.userId, order } });
-        }
-        return;
-      case 'cancelled':
-        for (const tradeId of outcome.tradeIds) {
-          registry?.broadcast(player.gameId, {
-            event: 'order_cancelled',
-            data: { playerId: player.userId, tradeId, reason: outcome.reason },
-          });
         }
         return;
       case 'triggered':

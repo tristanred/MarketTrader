@@ -5,7 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import { cancelOpenOrder, OpenOrderNotFoundError } from '../../services/order-lifecycle.js';
+import { cancelledOrders, cancelOpenOrder, OpenOrderNotFoundError } from '../../services/order-lifecycle.js';
 import { isOpenOrderStatus } from '../../services/open-order.js';
 import { fillOpenOrder } from '../../services/trade.js';
 import type { StockProvider } from '../../providers/index.js';
@@ -62,17 +62,17 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
 
       // Through the one cancel, so whatever the order holds (cash for a buy,
       // shares for a sell) is released with it.
-      const reason = 'admin_cancel';
+      const input = { gamePlayerId: trade.gamePlayerId, tradeId: id, reason: 'admin_cancel' };
       let cancelledIds: string[];
       try {
-        ({ cancelledIds } = await cancelOpenOrder(db, { gamePlayerId: trade.gamePlayerId, tradeId: id, reason }));
+        ({ cancelledIds } = await cancelOpenOrder(db, input));
       } catch (err) {
         if (err instanceof OpenOrderNotFoundError) {
           return reply.status(409).send({ error: 'race_lost' });
         }
         throw err;
       }
-      await announcer.announce({ kind: 'cancelled', gamePlayerId: trade.gamePlayerId, tradeIds: cancelledIds, reason });
+      await announcer.announce({ kind: 'cancelled', orders: cancelledOrders(input, cancelledIds) });
 
       await db.transaction(async (tx) => {
         await recordAdminAction(tx, {

@@ -92,8 +92,8 @@ to another order.
   asserts it after every order test.
 - **One writer.** Every insert, update and delete on `portfolios` is in
   `services/holdings.ts` (`reserveShares`, `releaseShares`,
-  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`),
-  as guarded relative writes inside the caller's transaction. A row is deleted
+  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`,
+  `repriceBuyInHolding`), as guarded writes inside the caller's transaction. A row is deleted
   only there, when `quantity` reaches 0, together with the position's
   `position_high_water` marks.
 - **Fills.** A sell reads cost basis and open date from the row its own write
@@ -119,6 +119,45 @@ puts them back once, from the player's executed trades, and records that it ran
 in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
+
+### Cash and what an open order holds
+
+`game_players.cash_balance` is the cash a player can spend now. ADR-021 gives it
+one writer, `services/cash.ts`, as ADR-020 does for holdings:
+
+- **Relative, guarded writes.** `debitCash` takes an amount only where the
+  balance still covers it (`INSUFFICIENT_FUNDS` otherwise), `creditCash` adds
+  one; both run inside the caller's transaction. The absolute writes are
+  `resetGameCash` (`GameLifecycle.reset`, which deletes the players' trades and
+  holdings in the same transaction) and `setCashBalance` (the admin's chosen
+  balance). A seat's starting balance is part of the insert that creates it.
+- **What an open order holds** moves through `services/order-reservation.ts`. A
+  resting buy takes its `reservedCash` out of the balance at placement, a resting
+  sell raises the holding's `reserved_quantity`; a bracket's take-profit and
+  stop-loss legs take nothing. `reserveForOrder` runs right after the order's
+  insert, on the row it returned, so it debits the stored figure (rounded to the
+  cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
+  `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
+  order reserved, so a fill below the reserved price refunds the difference.
+- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
+  take the cash row, then the holding, then the existing `trades` row being
+  flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,
+  then the holdings, then resets the cash, so on Postgres it can deadlock with a
+  concurrent fill in that game (one transaction is aborted; no money moves).
+- **Test invariant.** `expectCashInvariant` replays a player's balance from the
+  starting cash, executed trades and open buys after the order and admin tests.
+
+**Admin trade edits.** `POST /admin/trades/:id/reverse` undoes an executed
+trade's cash and shares (`reverseFill`); `PATCH /admin/trades/:id/price` moves
+cash by the price difference and, for a buy, re-derives the holding's average
+cost by replaying the position's executed trades at the new price. Both read
+the balance and holding inside their transaction and are guarded on the trade's
+status and price, so a reversal and an edit that race cannot both apply: the
+loser answers 409 `race_lost`. A buy edit on a holding that is not what its
+trades replay to (an admin share grant or removal, or a cost basis from before
+v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
+achievements are not re-derived, nor is the average after a reversal (*Known
+Gaps*).
 
 ### Pricing a holding
 
@@ -594,6 +633,45 @@ triggers anything, so the window is what is left of one tick: a game whose end
 falls between the sweep and the fills in that same tick can still fill then.
 The `fill-ignores-end-date` CodeQL warnings stay open for this. Bounding the
 fill queries by `games.endDate` would close it.
+
+### Admin trade edits leave statistics and achievements as they were
+
+`TODO(admin-trade-edit-derived-values)`. `POST /admin/trades/:id/reverse` and
+`PATCH /admin/trades/:id/price` move cash and shares and, for a buy price edit,
+re-derive the holding's average cost (*Cash and what an open order holds*).
+Three derived things are not brought back in line:
+
+- **`game_player_stats`.** The trade counts, volume, realized P&L, win/loss
+  counts, streaks, extremes and per-day counters are accumulated once per fill
+  and never rebuilt. A reversed sell of 10 bought at 90 and sold at 150 still
+  counts 2 trades, 2,400 of volume and 600 of realized P&L; editing that sell
+  to 130 and the buy to 100 still shows 600 where 300 is right. There is no
+  recompute to call: the trade row does not store a sell's realized P&L, the
+  streaks and extremes cannot be decremented, and a rebuild from trades would
+  also rewrite the zero P&L that pre-v1.5.0 order fills deliberately keep
+  (ADR-020). The fix is a per-player rebuild that replays executed trades
+  through the same arithmetic as `applyTradeStats` / `applyPositionCloseStats`,
+  run in the admin action's transaction, with an owner decision on whether old
+  fills may be re-scored.
+- **Average cost after a reversal.** Reversing one buy of a multi-lot position
+  leaves its price in the average (10 @ 100 + 10 @ 200, second reversed: 150
+  where 100 is right), and reversing a sell that closed a position re-opens it
+  at the sale price. Such a position no longer replays to its stored average,
+  so every later buy price edit on it is refused with `holding_history_mismatch`
+  and nothing an admin can do clears that. `repriceBuyInHolding`'s replay would
+  serve here too, but a reversal can leave a history the replay cannot order (a
+  sell earlier than any remaining buy), which needs its own refusal.
+- **Fills in the same millisecond.** The replay orders fills by `executedAt`,
+  then `placedAt`, then id. Two fills of one position that tie on both times
+  may replay in the wrong order; the check against the stored holding then
+  refuses the edit rather than write a wrong cost.
+- **Achievements.** Unlocks are permanent and progress counters only
+  increase, so a reversed or re-priced trade keeps any achievement it earned
+  (`first-sale`, the realized-P&L and streak achievements), and stale stats
+  can unlock more later.
+
+The skipped tests in `tests/routes/admin/trade-edit-derived-values.test.ts`
+state the expected values.
 
 ### The status sweep scans the games table
 

@@ -110,6 +110,15 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   `removeReservedShares` / `removeAvailableShares` / `addShares` inside the caller's transaction. A
   reservation that does not match its open order throws `HoldingInvariantError` — never clamp or
   re-create the row.
+- **`game_players.cash_balance` is written only by `services/cash.ts`** (ADR-021). `debitCash` /
+  `creditCash` are relative, guarded writes inside the caller's transaction. The absolute writes
+  are named for their one purpose: `resetGameCash` (the reset, which deletes the trades and holdings
+  in the same transaction) and `setCashBalance` (the admin's chosen balance). A new seat's first
+  balance is set by its `INSERT`. What an open order holds — cash for a buy, shares for a sell —
+  moves only through `reserveForOrder` / `releaseOrderHold` / `settleFill` / `reverseFill` in
+  `services/order-reservation.ts`, which read it from the order's stored row; take locks cash row,
+  then holding, then the existing `trades` row. CodeQL: `cash-write-outside-cash-module`,
+  `absolute-balance-write`.
 - `db` is typed as `LibSQLDatabase` everywhere, but on Postgres numeric columns come back as **strings**
   at runtime — wrap monetary reads (`cashBalance`, `price`, `avgCostBasis`) in `Number(...)`.
 - Driver selection at startup:

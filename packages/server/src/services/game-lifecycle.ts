@@ -12,6 +12,7 @@ import { recordSnapshot } from './portfolio-snapshot.js';
 import { generateInviteCode } from './invite-code.js';
 import { recordAdminAction } from './admin-audit.js';
 import { deleteHoldingsAlongWithOrders } from './holdings.js';
+import { resetGameCash } from './cash.js';
 import { toIsoUtc } from '../limits/account.js';
 
 type GameRow = typeof schema.games.$inferSelect;
@@ -350,10 +351,7 @@ export class GameLifecycle {
       if (playerIds.length > 0) {
         await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
         await deleteHoldingsAlongWithOrders(tx, playerIds);
-        await tx
-          .update(gamePlayers)
-          .set({ cashBalance: Number(game.startingBalance) })
-          .where(eq(gamePlayers.gameId, gameId));
+        await resetGameCash(tx, gameId, Number(game.startingBalance));
       }
       await recordAdminAction(tx, {
         adminUserId: adminId,

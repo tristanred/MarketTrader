@@ -180,7 +180,7 @@ describe('PATCH /admin/trades/:id/price', () => {
     const res = await app.inject({ method: 'POST', url: `/admin/trades/${bought.id}/reverse`, headers: auth() });
 
     expect(res.statusCode).toBe(409);
-    expect(res.json<{ error: string }>().error).toBe('race_lost');
+    expect(res.json<{ error: string; message: string }>()).toMatchObject({ error: 'race_lost', message: expect.stringMatching(/nothing was changed/) });
     expect(await tradeRow(bought.id)).toMatchObject({ status: 'executed', price: 80 });
     expect(await cashOf(gamePlayerId)).toBe(START - 800);
   });
@@ -197,7 +197,7 @@ describe('PATCH /admin/trades/:id/price', () => {
 
     // The delta was computed from a price that is no longer on the row.
     expect(res.statusCode).toBe(409);
-    expect(res.json<{ error: string }>().error).toBe('race_lost');
+    expect(res.json<{ error: string; message: string }>()).toMatchObject({ error: 'race_lost', message: expect.stringMatching(/nothing was changed/) });
     const finalPrice = Number((await tradeRow(bought.id)).price);
     expect(finalPrice).toBe(80);
     expect(await cashOf(gamePlayerId)).toBe(START - 10 * finalPrice);

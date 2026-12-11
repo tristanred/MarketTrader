@@ -22,6 +22,11 @@ import type { EventBus } from '../../events/bus.js';
 import type { GameClientRegistry } from '../../ws/registry.js';
 import type { TradeDirection } from '@markettrader/shared';
 
+const RACE_LOST = {
+  error: 'race_lost',
+  message: 'The trade or the player’s cash or holding changed while this was being applied; nothing was changed. Reload and try again.',
+} as const;
+
 const idParams = z.object({ id: z.string() });
 const forceExecBody = z.object({ price: z.number().positive().optional() });
 const priceBody = z.object({ price: z.number().positive() });
@@ -267,7 +272,7 @@ export function adminTradesRoutes(
             .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_reverse' })
             .where(and(eq(trades.id, id), eq(trades.status, 'executed'), eq(trades.price, price)))
             .returning({ id: trades.id });
-          if (flipped.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
+          if (flipped.length === 0) throw new AdminRefusal(409, RACE_LOST);
 
           await recordAdminAction(tx, {
             adminUserId: adminId,
@@ -282,7 +287,7 @@ export function adminTradesRoutes(
         if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
         // A guarded write lost to an order or trade that committed after the read.
         if (err instanceof TradeError && (err.code === 'INSUFFICIENT_SHARES' || err.code === 'INSUFFICIENT_FUNDS')) {
-          return reply.status(409).send({ error: 'race_lost' });
+          return reply.status(409).send(RACE_LOST);
         }
         throw err;
       }
@@ -336,7 +341,7 @@ export function adminTradesRoutes(
           if (trade.direction === 'buy') {
             const position = { gamePlayerId: trade.gamePlayerId, symbol: trade.symbol };
             if (!(await repriceBuyInHolding(tx, position, id, newPrice))) {
-              throw new AdminRefusal(409, { error: 'race_lost' });
+              throw new AdminRefusal(409, RACE_LOST);
             }
           }
 
@@ -347,7 +352,7 @@ export function adminTradesRoutes(
             .set({ price: newPrice })
             .where(and(eq(trades.id, id), eq(trades.status, 'executed'), eq(trades.price, oldPrice)))
             .returning({ id: trades.id });
-          if (edited.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
+          if (edited.length === 0) throw new AdminRefusal(409, RACE_LOST);
 
           await recordAdminAction(tx, {
             adminUserId: adminId,
@@ -366,7 +371,7 @@ export function adminTradesRoutes(
         }
         // The guarded debit lost to a trade that committed after the read.
         if (err instanceof TradeError && err.code === 'INSUFFICIENT_FUNDS') {
-          return reply.status(409).send({ error: 'race_lost' });
+          return reply.status(409).send(RACE_LOST);
         }
         throw err;
       }

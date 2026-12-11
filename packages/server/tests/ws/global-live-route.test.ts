@@ -7,6 +7,7 @@ import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
 import { WS_AUTH_SUBPROTOCOL } from '../../src/ws/subprotocol.js';
+import { WS_INVALID_FRAME_CLOSE_CODE } from '../../src/ws/close-codes.js';
 
 async function registerUser(app: FastifyInstance, username: string) {
   const res = await app.inject({
@@ -70,5 +71,13 @@ describe('GET /ws/live (global socket)', () => {
     await waitForOpen(ws);
     expect(ws.readyState).toBe(WebSocket.OPEN);
     ws.close();
+  });
+
+  it('closes with 4400 on any data frame — the route accepts none', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live`, [WS_AUTH_SUBPROTOCOL, token]);
+    await waitForOpen(ws);
+    const closed = waitForClose(ws);
+    ws.send(JSON.stringify({ event: 'subscribe', data: { symbols: ['AAPL'] } }));
+    expect(await closed).toBe(WS_INVALID_FRAME_CLOSE_CODE);
   });
 });

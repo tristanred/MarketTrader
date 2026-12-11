@@ -84,7 +84,7 @@ export interface WsSessionSpec<G, F, R extends FastifyRequest = FastifyRequest> 
    * Omit when the grant cannot be revoked short of the account.
    */
   reauthorize?(sessions: readonly WsSession<G>[]): Promise<ReadonlySet<WsSession<G>>>;
-  /** Omit to ignore inbound frames altogether. */
+  /** Omit when the route accepts no frames: any data frame then closes the socket with 4400. */
   inbound?: WsInbound<G, F>;
   /** After-admission work, e.g. a replay; runs with every listener already attached. */
   onAdmitted?(session: WsSession<G>): Promise<void>;
@@ -245,9 +245,6 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
     let overflowed = false;
     socket.on('message', (raw: Buffer) => {
       try {
-        const { inbound } = spec;
-        // A route that accepts no frames ignores them, as `/ws/live` always has.
-        if (!inbound) return;
         if (admitting) {
           if (overflowed) return;
           if (queuedDuringAdmission === MAX_FRAMES_DURING_ADMISSION) {
@@ -263,8 +260,10 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
         }
         afterAdmission(async (session) => {
           if (overflowed) return;
-          const frame = decodeFrame(inbound.schema, raw);
-          if (frame === undefined) {
+          const { inbound } = spec;
+          // A route that declares no frames accepts none.
+          const frame = inbound ? decodeFrame(inbound.schema, raw) : undefined;
+          if (!inbound || frame === undefined) {
             // No legitimate client sends one, and answering nothing lets a
             // peer keep probing for free.
             closeSocket(socket, WS_INVALID_FRAME_CLOSE_CODE, 'Invalid frame');

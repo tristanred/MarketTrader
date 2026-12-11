@@ -12,7 +12,8 @@ import { createWsSessions } from './session.js';
  *
  * Admission, the connection cap and the revalidation sweep are the shared
  * session's ({@link createWsSessions}); this route adds no authorization
- * beyond an enabled account and accepts no client frames.
+ * beyond an enabled account and accepts no client frames: any data frame
+ * closes the socket with 4400.
  *
  * @param wsLimits - Per-user socket limits (`wsConnections`).
  * @param revalidateIntervalMs - Overrides `WS_REVALIDATE_INTERVAL_MS`; tests

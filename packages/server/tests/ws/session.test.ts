@@ -128,6 +128,7 @@ describe('the WebSocket session', () => {
   const revoked = new Set<string>();
   let authorizeHold: Hold | null = null;
   let admittedHold: Hold | null = null;
+  let quietAuthorizeHold: Hold | null = null;
 
   beforeAll(async () => {
     db = await createTestDb();
@@ -190,7 +191,10 @@ describe('the WebSocket session', () => {
           name: 'quiet ws',
           upgradesPerMinute: 1000,
           registry: quietRegistry,
-          authorize: async () => ({ ok: true, grant: null }),
+          authorize: async () => {
+            if (quietAuthorizeHold) await quietAuthorizeHold.pass();
+            return { ok: true, grant: null };
+          },
         },
         SWEEP_MS,
       );
@@ -206,8 +210,10 @@ describe('the WebSocket session', () => {
   afterEach(async () => {
     authorizeHold?.open();
     admittedHold?.open();
+    quietAuthorizeHold?.open();
     authorizeHold = null;
     admittedHold = null;
+    quietAuthorizeHold = null;
     // Isolation: a failed case must not leave a socket that a later
     // `onlyServerSocket` or cap count trips over.
     for (const socket of app.websocketServer.clients) socket.terminate();
@@ -521,15 +527,31 @@ describe('the WebSocket session', () => {
       }
     });
 
-    it('ignores every frame on a route that declares none', async () => {
+    it('closes with 4400 on any frame to a route that declares none', async () => {
       const user = await makeUser('session-frames-quiet');
+      for (const frame of ['{not json', note('well formed')]) {
+        const client = connect(user.token, '/test/quiet');
+        await waitForOpen(client);
+        await until(() => quietRegistry.countForUser(user.userId) === 1, 'socket registered');
+        const closed = waitForClose(client);
+        client.send(frame);
+        expect(await closed).toEqual({ code: WS_INVALID_FRAME_CLOSE_CODE, reason: 'Invalid frame' });
+        await serverSocketsDrained();
+      }
+    });
+
+    it('judges a frame to a route that declares none only after admission', async () => {
+      const user = await makeUser('session-frames-quiet-window');
+      quietAuthorizeHold = new Hold();
       const client = connect(user.token, '/test/quiet');
       await waitForOpen(client);
-      client.send('{not json');
-      client.send(note('ignored'));
-      expect(await staysOpen(client, 100)).toBe(true);
-      client.close();
-      await serverSocketsDrained();
+      await quietAuthorizeHold.reached;
+
+      const closed = waitForClose(client);
+      await sendAndDeliver(client, [note('early')]);
+      expect(await staysOpen(client, 50)).toBe(true);
+      quietAuthorizeHold.open();
+      expect((await closed).code).toBe(WS_INVALID_FRAME_CLOSE_CODE);
     });
   });
 

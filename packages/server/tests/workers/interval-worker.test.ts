@@ -87,6 +87,30 @@ describe('startIntervalWorker', () => {
     expect(calls).toBeGreaterThanOrEqual(2);
   });
 
+  // A loop must never be what keeps the process alive: a test that forgets
+  // stop(), or a shutdown path that skips it, would otherwise hang on exit.
+  it('never holds the event loop open, at start or after a tick re-arms it', async () => {
+    const armed: NodeJS.Timeout[] = [];
+    const real = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      const handle = real(fn, ms);
+      armed.push(handle);
+      return handle;
+    }) as typeof setTimeout);
+    try {
+      const worker = startIntervalWorker('test-unref', async () => {}, 5);
+      await new Promise((r) => real(r, 30));
+      await worker.stop();
+      expect(armed.length).toBeGreaterThan(1);
+      expect(armed.every((h) => !h.hasRef())).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('fires the first tick at start with immediate, and not without it', async () => {
     const eager = vi.fn(async () => {});
     const lazy = vi.fn(async () => {});

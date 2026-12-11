@@ -29,67 +29,67 @@ describe('startWsHeartbeat', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it('pings every open socket on each tick', () => {
+  it('pings every open socket on each tick', async () => {
     const a = new FakeSocket();
     const b = new FakeSocket();
     const handle = startWsHeartbeat(asSockets(a, b), { intervalMs: 30_000 });
 
-    vi.advanceTimersByTime(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(a.pings).toBe(1);
     expect(b.pings).toBe(1);
 
     a.replyPong();
     b.replyPong();
-    vi.advanceTimersByTime(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(a.pings).toBe(2);
     expect(b.pings).toBe(2);
 
-    handle.stop();
+    await handle.stop();
   });
 
-  it('terminates a socket that missed the previous pong', () => {
+  it('terminates a socket that missed the previous pong', async () => {
     const socket = new FakeSocket();
     const handle = startWsHeartbeat(asSockets(socket), { intervalMs: 30_000 });
 
-    vi.advanceTimersByTime(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(socket.terminated).toBe(false);
 
     // No pong in between — the peer is gone even though the TCP socket looks fine.
-    vi.advanceTimersByTime(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(socket.terminated).toBe(true);
     expect(socket.pings).toBe(1);
 
-    handle.stop();
+    await handle.stop();
   });
 
-  it('keeps a socket alive as long as it answers each ping', () => {
+  it('keeps a socket alive as long as it answers each ping', async () => {
     const socket = new FakeSocket();
     const handle = startWsHeartbeat(asSockets(socket), { intervalMs: 30_000 });
 
     for (let i = 0; i < 5; i++) {
-      vi.advanceTimersByTime(30_000);
+      await vi.advanceTimersByTimeAsync(30_000);
       socket.replyPong();
     }
 
     expect(socket.terminated).toBe(false);
     expect(socket.pings).toBe(5);
 
-    handle.stop();
+    await handle.stop();
   });
 
-  it('skips sockets that are not open', () => {
+  it('skips sockets that are not open', async () => {
     const socket = new FakeSocket();
     socket.readyState = 0;
     const handle = startWsHeartbeat(asSockets(socket), { intervalMs: 30_000 });
 
-    vi.advanceTimersByTime(90_000);
+    await vi.advanceTimersByTimeAsync(90_000);
     expect(socket.pings).toBe(0);
     expect(socket.terminated).toBe(false);
 
-    handle.stop();
+    await handle.stop();
   });
 
-  it('survives a socket whose ping() throws', () => {
+  it('survives a socket whose ping() throws', async () => {
     const bad = new FakeSocket();
     bad.ping = () => {
       throw new Error('socket gone');
@@ -97,19 +97,42 @@ describe('startWsHeartbeat', () => {
     const good = new FakeSocket();
     const handle = startWsHeartbeat(asSockets(bad, good), { intervalMs: 30_000 });
 
-    expect(() => vi.advanceTimersByTime(30_000)).not.toThrow();
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(good.pings).toBe(1);
 
-    handle.stop();
+    await handle.stop();
   });
 
-  it('stops ticking after stop()', () => {
+  // A throw from the timer callback itself used to escape as an uncaught exception.
+  it('logs a round that throws while enumerating sockets and runs the next one', async () => {
+    const socket = new FakeSocket();
+    let failNext = true;
+    const logger = { error: vi.fn() };
+    const handle = startWsHeartbeat(
+      () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('registry mutated during iteration');
+        }
+        return [socket] as unknown as WebSocket[];
+      },
+      { intervalMs: 30_000, logger },
+    );
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(socket.pings).toBe(1);
+
+    await handle.stop();
+  });
+
+  it('stops ticking after stop()', async () => {
     const socket = new FakeSocket();
     const handle = startWsHeartbeat(asSockets(socket), { intervalMs: 30_000 });
 
-    vi.advanceTimersByTime(30_000);
-    handle.stop();
-    vi.advanceTimersByTime(300_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await handle.stop();
+    await vi.advanceTimersByTimeAsync(300_000);
 
     expect(socket.pings).toBe(1);
     expect(socket.terminated).toBe(false);

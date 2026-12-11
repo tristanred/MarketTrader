@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createIsolatedTestDb } from '../helpers/isolated-db.js';
-import { expectReservationInvariant } from '../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { availableShares, placeWorkingOrder } from '../../src/services/working-order.js';
 import { reservePendingTrade } from '../../src/services/pending-trade.js';
@@ -24,16 +24,28 @@ type Db = Awaited<ReturnType<typeof createIsolatedTestDb>>['db'];
  * expire. Each test gets a database of its own, so a sweep's outcomes and the
  * reservation check after the test are exactly this test's orders.
  */
-let current: { db: Db; dispose: () => Promise<void>; corrupted: boolean } | null = null;
+let current: {
+  db: Db;
+  dispose: () => Promise<void>;
+  corrupted: boolean;
+  balanceSetByHand: string[];
+} | null = null;
 beforeEach(async () => {
-  current = { ...(await createIsolatedTestDb()), corrupted: false };
+  current = { ...(await createIsolatedTestDb()), corrupted: false, balanceSetByHand: [] };
 });
 afterEach(async () => {
   if (!current) return;
   try {
     // Whatever a test does to its orders, each holding must end up reserving
-    // exactly what its open sells ask for — unless it broke one on purpose.
+    // exactly what its open sells ask for — unless it broke one on purpose —
+    // and every balance must replay from the player's trades and open orders.
     if (!current.corrupted) await expectReservationInvariant(current.db);
+    const players = await current.db.select({ id: schema.gamePlayers.id }).from(schema.gamePlayers);
+    await expectCashInvariant(
+      current.db,
+      players.map((p) => p.id),
+      { balanceSetByHand: current.balanceSetByHand },
+    );
   } finally {
     await current.dispose();
     current = null;
@@ -43,6 +55,12 @@ afterEach(async () => {
 /** For tests that break a holding on purpose: skips the invariant check they set out to violate. */
 function corruptedOnPurpose(): void {
   if (current) current.corrupted = true;
+}
+
+/** Sets a player's balance directly; no trade explains it, so the cash replay skips them. */
+async function setCashByHand(db: Db, gamePlayerId: string, cash: number): Promise<void> {
+  await db.update(schema.gamePlayers).set({ cashBalance: cash }).where(eq(schema.gamePlayers.id, gamePlayerId));
+  current?.balanceSetByHand.push(gamePlayerId);
 }
 
 /** Adds a player, in a game of their own, to this test's database. */
@@ -222,10 +240,7 @@ describe('sweepOpenOrders — pending orders', () => {
       quantity: 5,
       reservedPrice: 100, // reserved 500; remaining = 9500
     });
-    await db
-      .update(schema.gamePlayers)
-      .set({ cashBalance: 0 }) // simulate the player spending everything else
-      .where(eq(schema.gamePlayers.id, gamePlayerId));
+    await setCashByHand(db, gamePlayerId, 0); // simulate the player spending everything else
 
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 200 }); // 5*200 = 1000 > 0 + 500
@@ -251,10 +266,7 @@ describe('sweepOpenOrders — pending orders', () => {
       quantity: 5,
       reservedPrice: 100,
     });
-    await db
-      .update(schema.gamePlayers)
-      .set({ cashBalance: 0 })
-      .where(eq(schema.gamePlayers.id, gamePlayerId));
+    await setCashByHand(db, gamePlayerId, 0);
     const provider = new MockStockProvider();
     provider.setQuote('SETA', { price: 200 });
 
@@ -1004,6 +1016,27 @@ describe('expireDayOrders', () => {
     });
     const result = await expireDayOrders(db);
     expect(result.cancelledIds).toContain(order!.id);
+    expect(await getCash(db, gamePlayerId)).toBe(10000);
+  });
+
+  it('refunds an expired order once, however many times expiry runs', async () => {
+    const { db, gamePlayerId } = await seed();
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'EXP1',
+      direction: 'buy',
+      quantity: 5,
+      orderType: 'limit',
+      timeInForce: 'day',
+      limitPrice: 100,
+      expiresAt: '2020-01-01T00:00:00.000Z',
+    });
+
+    const first = await expireDayOrders(db);
+    const second = await expireDayOrders(db);
+
+    expect([...first.cancelledIds, ...second.cancelledIds]).toEqual([order!.id]);
+    expect([...first.failures, ...second.failures]).toEqual([]);
     expect(await getCash(db, gamePlayerId)).toBe(10000);
   });
 

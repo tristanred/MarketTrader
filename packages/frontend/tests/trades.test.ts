@@ -134,6 +134,57 @@ describe('usePlaceTrade — response discrimination', () => {
       expect(res.orders[0]?.orderType).toBe('limit');
     }
   });
+
+  // Safe to resend: the route's only 401 comes from `authenticate` in onRequest,
+  // before the handler, so the refused request placed nothing.
+  it('refreshes an expired token and places the order once, with the new token', async () => {
+    const placements: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/auth/refresh')) {
+        return new Response(
+          JSON.stringify({ token: 'fresh', user: { id: 'u', username: 'a', groups: [] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const auth = new Headers(init?.headers).get('Authorization') ?? '';
+      placements.push(auth);
+      if (auth !== 'Bearer fresh') return new Response('unauthorized', { status: 401 });
+      return new Response(
+        JSON.stringify({
+          trade: { id: 't1', symbol: 'AAPL', direction: 'buy', quantity: 1, price: 100 },
+          cashBalance: 9900,
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() => usePlaceTrade('g1'), { wrapper: wrapper() });
+    const res = await result.current.mutateAsync({ symbol: 'AAPL', direction: 'buy', quantity: 1 });
+
+    expect(res.kind).toBe('executed');
+    expect(placements).toEqual(['Bearer t', 'Bearer fresh']);
+  });
+
+  it('keeps a refused order’s body on the error it throws', async () => {
+    const refusal = { code: 'LIMIT_EXCEEDED', limit: 'trades', message: 'Too many trades' };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(refusal), {
+            status: 429,
+            headers: { 'content-type': 'application/json' },
+          }),
+      ),
+    );
+    const { result } = renderHook(() => usePlaceTrade('g1'), { wrapper: wrapper() });
+
+    await expect(
+      result.current.mutateAsync({ symbol: 'AAPL', direction: 'buy', quantity: 1 }),
+    ).rejects.toMatchObject({ status: 429, body: refusal });
+  });
 });
 
 describe('useWorkingOrders', () => {

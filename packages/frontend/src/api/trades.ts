@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiFetch, API_BASE, ApiError } from '@/lib/api';
+import { apiFetch, apiFetchWithStatus, ApiError } from '@/lib/api';
 import { useAuthStore } from '@/stores/authStore';
 import { applyGameEvent, type GameEvent } from '@/api/game-events';
 import type {
@@ -87,37 +87,19 @@ export type PlaceTradeResponse =
 
 /**
  * Calls `POST /games/:id/trades` and discriminates the response by status code:
- * 201 → executed, 202 → pending. The hook layer mirrors {@link apiFetch}'s
- * auth/refresh behavior because we need raw status code access here.
+ * 201 → executed, 202 → working (`orders`) or pending (`pending`). Goes through
+ * {@link apiFetchWithStatus}, so an expired token is refreshed and the order
+ * resent once — safe because the route's 401 comes from `authenticate`, before
+ * the handler runs. A refusal throws {@link ApiError} with the server's body.
  */
 async function placeTradeRaw(gameId: string, body: PlaceTradeRequest): Promise<PlaceTradeResponse> {
-  const token = useAuthStore.getState().token;
-  const headers = new Headers({ 'Content-Type': 'application/json' });
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  const res = await fetch(`${API_BASE}/games/${gameId}/trades`, {
-    method: 'POST',
-    headers,
-    credentials: 'include',
-    body: JSON.stringify(body),
-  });
-  if (res.status === 201) {
-    const data = (await res.json()) as Omit<PlaceTradeExecuted, 'kind'>;
-    return { kind: 'executed', ...data };
-  }
-  if (res.status === 202) {
-    const data = (await res.json()) as
-      | { pending: PendingTrade }
-      | { orders: WorkingOrder[] };
-    if ('orders' in data) return { kind: 'working', orders: data.orders };
-    return { kind: 'pending', pending: data.pending };
-  }
-  let parsed: unknown = null;
-  try {
-    parsed = await res.json();
-  } catch {
-    // empty body
-  }
-  throw new ApiError(res.status, parsed, `${res.status} ${res.statusText}`);
+  const res = await apiFetchWithStatus<
+    Omit<PlaceTradeExecuted, 'kind'> | { pending: PendingTrade } | { orders: WorkingOrder[] }
+  >(`/games/${gameId}/trades`, { method: 'POST', body });
+  if (res.status === 201 && 'trade' in res.data) return { kind: 'executed', ...res.data };
+  if (res.status === 202 && 'orders' in res.data) return { kind: 'working', orders: res.data.orders };
+  if (res.status === 202 && 'pending' in res.data) return { kind: 'pending', pending: res.data.pending };
+  throw new ApiError(res.status, res.data, `${res.status} unexpected trade response`);
 }
 
 /** Places an order; a fill counts as `trade_executed`, a resting or queued order as `order_placed`. */

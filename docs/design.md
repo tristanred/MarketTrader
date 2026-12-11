@@ -38,6 +38,31 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Server fetches current price, validates (enough cash to buy, enough shares to sell), executes immediately
 - Balance and portfolio updated atomically
 
+**The order ticket** (`frontend/src/lib/orderTicket.ts`, no React) holds the trade dialog's rules;
+`TradeOrderDialog` only renders what it returns. It takes the position view's `MarketPrice | null`
+and the shares no open sell holds, and decides Max, Total, the dollar Amount, the allocation bar,
+which price fields are valid, and the request body. A buy is sized and priced at the price the
+server reserves cash at:
+
+| Order | Price a buy is sized at | A sell is capped by |
+|---|---|---|
+| Market (filled now, or queued while closed) | the quote | shares owned − shares in open sells |
+| Limit, stop-limit | the limit | the same |
+| Stop | the stop | the same |
+| Bracket | the entry limit, or the quote for a market entry | the same |
+
+A sell's estimate is at the quote: it holds shares, not cash. With no market price the ticket
+sizes no buy of any type and shows no figure, though a sell is still sized from its shares. Max is
+the largest quantity the server's own `price × quantity > cash` test accepts, in the same
+floating-point arithmetic. `packages/shared/fixtures/order-reservation-cases.json` is one table
+read by a server route test and the ticket's test, so a change to what the server reserves fails
+one of them until the table and the ticket follow. Field errors name the rule broken; a bracket's
+take profit must be above its stop loss on a buy and below it on a sell, the only ordering
+`validateWorkingOrderShape` checks (it does not compare either with the entry). A market order is
+sent without a term. The confirmation is built from the response alone: a fill at the price and
+quantity the server filled, a resting order at the prices it stored, a queued order with the cash
+it held.
+
 ### 5. Monitor portfolio
 - View current holdings with unrealized P&L; a holding whose price cannot be fetched is shown at cost, with no price and no P&L (see *Pricing a holding*)
 - View trade history

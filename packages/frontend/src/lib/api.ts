@@ -42,6 +42,17 @@ type ApiOptions = Omit<RequestInit, 'body'> & {
  * auth store so the app routes back to /login.
  */
 export async function apiFetch<T = unknown>(path: string, options: ApiOptions = {}): Promise<T> {
+  return (await apiFetchWithStatus<T>(path, options)).data;
+}
+
+/**
+ * {@link apiFetch} for routes whose 2xx status carries meaning (201 vs 202):
+ * the same auth, refresh-and-retry and {@link ApiError} on a non-2xx, plus the status.
+ */
+export async function apiFetchWithStatus<T = unknown>(
+  path: string,
+  options: ApiOptions = {},
+): Promise<{ status: number; data: T }> {
   const { body, headers, _retried, skipAuth, ...rest } = options;
   const token = useAuthStore.getState().token;
 
@@ -61,7 +72,7 @@ export async function apiFetch<T = unknown>(path: string, options: ApiOptions = 
   if (res.status === 401 && !_retried && path !== '/auth/refresh' && !skipAuth) {
     const refreshed = await tryRefresh();
     if (refreshed) {
-      return apiFetch<T>(path, { ...options, _retried: true });
+      return apiFetchWithStatus<T>(path, { ...options, _retried: true });
     }
   }
 
@@ -75,8 +86,8 @@ export async function apiFetch<T = unknown>(path: string, options: ApiOptions = 
     throw new ApiError(res.status, parsed, `${res.status} ${res.statusText}`);
   }
 
-  if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
+  if (res.status === 204) return { status: 204, data: undefined as T };
+  return { status: res.status, data: (await res.json()) as T };
 }
 
 // Singleflight: collapse concurrent refresh attempts (e.g. several requests

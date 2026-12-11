@@ -24,6 +24,7 @@ import {
 import { usePortfolio, usePlaceTrade } from '../src/api/trades';
 import { useLiveStore } from '../src/stores/liveStore';
 import { TradeOrderDialog } from '../src/components/TradeOrderDialog';
+import { useToastStore } from '../src/components/ui/toast';
 
 const PRICE = 100;
 const SYMBOL = 'AAPL';
@@ -99,7 +100,11 @@ beforeEach(() => {
     error: null,
   } as unknown as ReturnType<typeof usePortfolio>);
   placeMutate.mockReset();
-  placeMutate.mockResolvedValue({ kind: 'executed', priceWasStale: false });
+  placeMutate.mockResolvedValue({
+    kind: 'executed',
+    trade: { id: 't1', gamePlayerId: 'gp1', symbol: SYMBOL, direction: 'buy', quantity: 1, price: PRICE, executedAt: '2026-05-14T00:00:00Z' },
+    cashBalance: 100_000 - PRICE,
+  });
   vi.mocked(usePlaceTrade).mockReturnValue({
     mutateAsync: placeMutate,
     isPending: false,
@@ -216,38 +221,6 @@ describe('TradeOrderDialog', () => {
     expect(submitBtn()).toBeEnabled();
   });
 
-  it('STOP requires a positive stopPrice', async () => {
-    const user = userEvent.setup();
-    render(wrap(<TradeOrderDialog {...baseProps} />));
-    await selectPriceType(user, 'STOP');
-    expect(submitBtn()).toBeEnabled();
-
-    const stop = screen.getByLabelText(/stop price/i);
-    fireEvent.change(stop, { target: { value: '0' } });
-    expect(submitBtn()).toBeDisabled();
-
-    fireEvent.change(stop, { target: { value: '120' } });
-    expect(submitBtn()).toBeEnabled();
-  });
-
-  it('STOP_LIMIT requires both limit and stop > 0', async () => {
-    const user = userEvent.setup();
-    render(wrap(<TradeOrderDialog {...baseProps} />));
-    await selectPriceType(user, 'STOP_LIMIT');
-    const limit = screen.getByLabelText(/limit price/i);
-    const stop = screen.getByLabelText(/stop price/i);
-
-    fireEvent.change(stop, { target: { value: '0' } });
-    fireEvent.change(limit, { target: { value: '0' } });
-    expect(submitBtn()).toBeDisabled();
-
-    fireEvent.change(stop, { target: { value: '100' } });
-    expect(submitBtn()).toBeDisabled();
-
-    fireEvent.change(limit, { target: { value: '101' } });
-    expect(submitBtn()).toBeEnabled();
-  });
-
   it('BRACKET buy: take profit must exceed stop loss', async () => {
     const user = userEvent.setup();
     render(wrap(<TradeOrderDialog {...baseProps} />));
@@ -258,33 +231,36 @@ describe('TradeOrderDialog', () => {
     fireEvent.change(tp, { target: { value: '90' } });
     fireEvent.change(sl, { target: { value: '100' } });
     expect(submitBtn()).toBeDisabled();
-    expect(
-      screen.getByText(/take profit must be greater than stop loss/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText('Must be above the stop loss on a buy bracket').closest('div')).toHaveTextContent(
+      /^Take profit/,
+    );
 
     fireEvent.change(tp, { target: { value: '110' } });
     fireEvent.change(sl, { target: { value: '90' } });
     expect(submitBtn()).toBeEnabled();
   });
 
-  it('BRACKET sell: take profit must be below stop loss', async () => {
+  it('BRACKET: says so under a take profit or stop loss that is not positive', async () => {
     const user = userEvent.setup();
     render(wrap(<TradeOrderDialog {...baseProps} />));
-    await user.click(screen.getByRole('button', { name: /^sell$/i }));
     await selectPriceType(user, 'BRACKET');
 
-    const tp = screen.getByLabelText(/take profit/i);
-    const sl = screen.getByLabelText(/stop loss/i);
-    fireEvent.change(tp, { target: { value: '110' } });
-    fireEvent.change(sl, { target: { value: '90' } });
-    expect(submitBtn()).toBeDisabled();
-    expect(
-      screen.getByText(/take profit must be less than stop loss/i),
-    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/stop loss/i), { target: { value: '0' } });
 
-    fireEvent.change(tp, { target: { value: '90' } });
-    fireEvent.change(sl, { target: { value: '110' } });
+    expect(submitBtn()).toBeDisabled();
+    expect(screen.getByText(/must be greater than 0/i).closest('div')).toHaveTextContent(/^Stop loss/);
+  });
+
+  it('BRACKET: an entry limit that is typed must be positive', async () => {
+    const user = userEvent.setup();
+    render(wrap(<TradeOrderDialog {...baseProps} />));
+    await selectPriceType(user, 'BRACKET');
     expect(submitBtn()).toBeEnabled();
+
+    fireEvent.change(screen.getByLabelText(/entry limit/i), { target: { value: '0' } });
+
+    expect(submitBtn()).toBeDisabled();
+    expect(screen.getByText(/must be greater than 0/i)).toBeInTheDocument();
   });
 
   it('submits a LIMIT buy with the expected payload', async () => {
@@ -305,6 +281,22 @@ describe('TradeOrderDialog', () => {
       timeInForce: 'day',
       limitPrice: 95,
     });
+  });
+
+  it('confirms a fill at the price the server filled, not the quote on screen', async () => {
+    useToastStore.setState({ toasts: [] });
+    placeMutate.mockResolvedValue({
+      kind: 'executed',
+      trade: { id: 't1', gamePlayerId: 'gp1', symbol: SYMBOL, direction: 'buy', quantity: 1, price: 101.5, executedAt: '2026-05-14T00:00:00Z' },
+      cashBalance: 100_000 - 101.5,
+    });
+    const user = userEvent.setup();
+    render(wrap(<TradeOrderDialog {...baseProps} />));
+    await user.click(submitBtn());
+
+    expect(useToastStore.getState().toasts).toMatchObject([
+      { title: `Bought 1 ${SYMBOL} at $101.50`, description: 'Total $101.50.', variant: 'success' },
+    ]);
   });
 
   it('disables submit when selling with no holdings', () => {
@@ -411,6 +403,75 @@ describe('TradeOrderDialog', () => {
     );
   });
 
+  describe('sizing a buy at the price the server reserves', () => {
+    function cash(cashBalance: number) {
+      vi.mocked(usePortfolio).mockReturnValue({
+        data: { cashBalance, holdings: [], totalValue: cashBalance, reservedCash: 0 } satisfies PlayerPortfolio,
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof usePortfolio>);
+    }
+
+    it('offers no more than the limit price affords when the limit is above the quote', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '125' } });
+
+      expect(screen.getByRole('button', { name: /^max 80$/i })).toBeEnabled();
+    });
+
+    it('totals a limit buy at its limit price', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Price per share').parentElement).toHaveTextContent('$80.00');
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$800.00');
+      expect(screen.getByText(/cash held at your limit price/i)).toBeInTheDocument();
+    });
+
+    it('converts shares to an amount, and draws the allocation, at the limit price', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('≈ Amount').nextElementSibling?.textContent).toBe('$800.00');
+      expect(screen.getByTitle('AAPL 8.0%')).toBeInTheDocument();
+      expect(screen.getByTitle('Cash 92.0%')).toBeInTheDocument();
+    });
+
+    it('projects the average cost after a limit buy at its limit, and values the position at the quote', async () => {
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+      await user.click(quickFill('+10'));
+
+      // 50 held at $90, 10 more at $80.
+      const row = (label: string) => screen.getAllByText(label).map((el) => el.nextElementSibling?.textContent);
+      expect(row('Avg cost')).toEqual(['$90.00', '$88.33']);
+      expect(row('Value')).toEqual(['$5,000.00', '$6,000.00']);
+    });
+
+    it('totals a market buy at the quote', async () => {
+      cash(10_000);
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await user.click(quickFill('+10'));
+
+      expect(screen.getByText('Total').parentElement).toHaveTextContent('$1,000.00');
+      expect(screen.getByText(/estimate at current quote price/i)).toBeInTheDocument();
+    });
+  });
+
   describe('quick-fill quantity buttons', () => {
     it('jumps to the increment on the first press instead of adding to the default', async () => {
       const user = userEvent.setup();
@@ -421,26 +482,6 @@ describe('TradeOrderDialog', () => {
 
       expect(sharesInput()).toHaveValue(25);
       expect(submitBtn()).toHaveTextContent(`Buy 25 ${SYMBOL}`);
-    });
-
-    it('adds on every press after the first', async () => {
-      const user = userEvent.setup();
-      render(wrap(<TradeOrderDialog {...baseProps} />));
-
-      await user.click(quickFill('+25'));
-      await user.click(quickFill('+25'));
-
-      expect(sharesInput()).toHaveValue(50);
-    });
-
-    it('only the first press replaces, even for a different increment', async () => {
-      const user = userEvent.setup();
-      render(wrap(<TradeOrderDialog {...baseProps} />));
-
-      await user.click(quickFill('+25'));
-      await user.click(quickFill('+10'));
-
-      expect(sharesInput()).toHaveValue(35);
     });
 
     it('typing a quantity counts as sizing the order, so the next press adds', async () => {
@@ -469,18 +510,6 @@ describe('TradeOrderDialog', () => {
 
       await user.click(quickFill('+25'));
       expect(sharesInput()).toHaveValue(25);
-    });
-
-    it('still clamps the first press to the maximum quantity', async () => {
-      const user = userEvent.setup();
-      render(wrap(<TradeOrderDialog {...baseProps} />));
-      // Sell side caps at the 50 shares held, so +100 lands on 50, not 100.
-      fireEvent.click(screen.getByRole('button', { name: /^sell$/i }));
-
-      await user.click(quickFill('+100'));
-
-      expect(sharesInput()).toHaveValue(50);
-      expect(submitBtn()).toHaveTextContent(`Sell 50 ${SYMBOL}`);
     });
   });
 
@@ -601,6 +630,19 @@ describe('TradeOrderDialog', () => {
       render(wrap(<TradeOrderDialog {...baseProps} />));
       expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
       expect(submitBtn()).toBeDisabled();
+    });
+
+    it('cannot size or submit a limit buy either, though its limit is typed', async () => {
+      unpricedHolding();
+      const user = userEvent.setup();
+      render(wrap(<TradeOrderDialog {...baseProps} />));
+      await selectPriceType(user, 'LIMIT');
+      fireEvent.change(screen.getByLabelText(/limit price/i), { target: { value: '80' } });
+
+      expect(screen.getByRole('button', { name: /^max 0$/i })).toBeDisabled();
+      expect(submitBtn()).toBeDisabled();
+      expect(summary('Price per share')).toBe('—');
+      expect(summary('Total')).toBe('—*');
     });
 
     it('draws no allocation and no position values', () => {

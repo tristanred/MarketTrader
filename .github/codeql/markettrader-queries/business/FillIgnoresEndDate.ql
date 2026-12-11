@@ -1,6 +1,6 @@
 /**
  * @name Fill path trusts games.status without endDate
- * @description games.status only moves to 'ended' when recomputeGameStatus runs, so a worker that fills or settles orders for games filtered by status='active' must also bound games.endDate (or recompute first), or it trades past the competition deadline.
+ * @description games.status only moves to 'ended' when GameLifecycle.recomputeStatus runs, so a worker that fills or settles orders for games filtered by status='active' must also bound games.endDate (or recompute first), or it trades past the competition deadline.
  * @kind problem
  * @problem.severity warning
  * @id markettrader/fill-ignores-end-date
@@ -46,7 +46,7 @@ predicate isFillPath(Function f) {
 /** Holds if `f` brings statuses up to date before trusting them. */
 predicate recomputesStatus(Function f) {
   exists(DataFlow::CallNode c |
-    c.getCalleeName() = ["recomputeGameStatus", "recomputeMany"] and
+    c.getCalleeName() = ["recomputeStatus", "recomputeStatuses"] and
     f = Business::enclosingContainer(c.asExpr())
   )
 }
@@ -75,5 +75,5 @@ where
   not recomputesStatus(f) and
   not boundsEndDate(whereArgument(filter))
 select filter,
-  "$@ selects orders to fill by games.status = 'active' alone, and this path never recomputes game status, so orders keep filling after endDate until some request happens to recompute it. Add gt(games.endDate, nowIso) to this where clause (recomputeGameStatus treats now >= endDate as ended), or call recomputeGameStatus first.",
+  "$@ selects orders to fill by games.status = 'active' alone, and this path never recomputes game status, so orders keep filling after endDate until some request happens to recompute it. Add gt(games.endDate, nowIso) to this where clause (GameLifecycle.recomputeStatus treats now >= endDate as ended), or call recomputeStatus first.",
   f, Business::functionLabel(f)

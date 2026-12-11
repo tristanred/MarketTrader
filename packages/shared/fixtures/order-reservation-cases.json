@@ -1,0 +1,85 @@
+{
+  "$comment": "What the server holds back when an order is placed, and so the largest quantity the trade ticket may offer. Read by packages/server/tests/routes/trading-reservation-sizing.test.ts (places each case against the real route) and packages/frontend/tests/lib/orderTicket.test.ts (evaluates each case with lib/orderTicket.ts). Nothing else keeps the two sides in step: change a rule on one side and that side's test fails here. Every case uses a $100 quote and $10,000 of cash.",
+  "quote": 100,
+  "cash": 10000,
+  "cases": [
+    {
+      "name": "a market buy is sized at the quote",
+      "order": { "direction": "buy", "orderType": "market" },
+      "unitPrice": 100,
+      "maxQuantity": 100
+    },
+    {
+      "name": "a market buy placed while the market is closed is reserved at the quote",
+      "marketClosed": true,
+      "order": { "direction": "buy", "orderType": "market" },
+      "unitPrice": 100,
+      "maxQuantity": 100
+    },
+    {
+      "name": "a limit buy above the quote is reserved at its limit",
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 125 },
+      "unitPrice": 125,
+      "maxQuantity": 80
+    },
+    {
+      "name": "a limit buy below the quote is reserved at its limit",
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 80 },
+      "unitPrice": 80,
+      "maxQuantity": 125
+    },
+    {
+      "name": "a limit buy whose price does not divide the cash rounds down",
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 30 },
+      "unitPrice": 30,
+      "maxQuantity": 333
+    },
+    {
+      "name": "a stop buy is reserved at its stop",
+      "order": { "direction": "buy", "orderType": "stop", "stopPrice": 125 },
+      "unitPrice": 125,
+      "maxQuantity": 80
+    },
+    {
+      "name": "a stop-limit buy is reserved at its limit, not its stop",
+      "order": { "direction": "buy", "orderType": "stop_limit", "stopPrice": 125, "limitPrice": 80 },
+      "unitPrice": 80,
+      "maxQuantity": 125
+    },
+    {
+      "name": "a bracket buy with an entry limit is reserved at that limit",
+      "order": {
+        "direction": "buy",
+        "orderType": "bracket",
+        "limitPrice": 125,
+        "takeProfitPrice": 150,
+        "stopLossPrice": 100
+      },
+      "unitPrice": 125,
+      "maxQuantity": 80
+    },
+    {
+      "name": "a bracket buy with a market entry is reserved at the quote",
+      "order": {
+        "direction": "buy",
+        "orderType": "bracket",
+        "takeProfitPrice": 150,
+        "stopLossPrice": 50
+      },
+      "unitPrice": 100,
+      "maxQuantity": 100
+    },
+    {
+      "name": "a limit sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "limit", "limitPrice": 125 },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a market sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "market" },
+      "maxQuantity": 20
+    }
+  ]
+}

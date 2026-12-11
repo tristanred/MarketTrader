@@ -119,7 +119,7 @@ WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 | `cash-write-outside-cash-module` | Every update of `gamePlayers.cashBalance` is in `services/cash.ts` (ADR-021); a seat's first balance is an insert and not covered | Holds |
 | `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | Holds (the creator seat is inserted in the game's transaction, in `GameLifecycle.create`) |
 | `open-order-cap-missing` | Working/pending inserts sit behind `assertOpenOrderCapacity` (the resolved `openOrders` limit) | Holds |
-| `direct-pending-cancel` | An open (pending or working) order is cancelled only through `cancelOpenOrder` (`services/order-lifecycle.ts`), which releases cash *and* shares and cascades to bracket legs; the OCO sibling cancel in `services/open-order.ts` is the one other writer (legs hold nothing) | Holds |
+| `direct-pending-cancel` | No update flips an open (pending or working) trade to `cancelled` outside `services/order-lifecycle.ts` (whose `cancelOpenOrder` releases cash *and* shares and cascades to bracket legs) and `services/open-order.ts` (the OCO sibling cancel; legs hold nothing) | Holds |
 | `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
 | `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | Holds (the one sweep, `sweepOpenOrders`, bounds `games.endDate` in SQL; the pack before it reported 2, on the two loops it replaced) |
 | `valuation-adds-back-open-sells` | A valuation never adds quantity × price for open orders: an open sell's shares are still in `portfolios` (ADR-020) | Holds |

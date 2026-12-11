@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { createIsolatedTestDb } from '../helpers/isolated-db.js';
 import { expectCashInvariant, expectReservationInvariant } from '../helpers/invariants.js';
@@ -660,6 +660,46 @@ describe('sweepOpenOrders — stop_limit', () => {
     provider.setQuote('AAPL', { price: 96 });
     const o2 = await sweepOpenOrders(db, provider);
     expect(o2.filter((o) => o.kind === 'filled')).toHaveLength(1);
+  });
+
+  // A throw out of the sweep would lose the outcomes of fills it had already
+  // committed, and the tick announces nothing it was not handed.
+  it('a stop trigger that cannot be recorded is reported, and the fills before it still are', async () => {
+    const { db, gamePlayerId } = await seed();
+    const [limit] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'TRGA',
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'limit',
+      timeInForce: 'gtc',
+      limitPrice: 50,
+    });
+    const [stopLimit] = await placeWorkingOrder(db, {
+      gamePlayerId,
+      symbol: 'TRGB',
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'stop_limit',
+      timeInForce: 'gtc',
+      stopPrice: 100,
+      limitPrice: 105,
+    });
+    const provider = new MockStockProvider();
+    provider.setQuote('TRGA', { price: 40 });
+    provider.setQuote('TRGB', { price: 110 });
+    // The trigger is the sweep's only write outside a transaction.
+    vi.spyOn(db, 'update').mockImplementationOnce(() => {
+      throw new Error('database unavailable');
+    });
+
+    const outcomes = await sweepOpenOrders(db, provider);
+
+    expect(outcomes.map((o) => [o.kind, o.tradeId])).toEqual([
+      ['filled', limit!.id],
+      ['failed', stopLimit!.id],
+    ]);
+    vi.restoreAllMocks();
   });
 });
 

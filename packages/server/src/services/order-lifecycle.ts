@@ -214,23 +214,27 @@ export async function sweepOpenOrders(db: Db, provider: StockProvider): Promise<
     const stage = row.status as OpenOrderStatus;
     const quote = quotes.get(row.symbol);
     if (quote == null) continue;
+    const ids = { stage, tradeId: row.id, gamePlayerId: row.gamePlayerId };
 
     if (stage === 'working') {
       if (!isTriggered(row, quote)) continue;
       if (row.orderType === 'stop_limit' && row.stopTriggeredAt == null) {
-        const flipped = await db
-          .update(trades)
-          .set({ stopTriggeredAt: new Date().toISOString() })
-          .where(and(eq(trades.id, row.id), eq(trades.status, 'working'), isNull(trades.stopTriggeredAt)))
-          .returning({ id: trades.id });
-        if (flipped.length > 0) {
-          outcomes.push({ kind: 'triggered', stage, tradeId: row.id, gamePlayerId: row.gamePlayerId, triggerPrice: quote });
+        try {
+          const flipped = await db
+            .update(trades)
+            .set({ stopTriggeredAt: new Date().toISOString() })
+            .where(and(eq(trades.id, row.id), eq(trades.status, 'working'), isNull(trades.stopTriggeredAt)))
+            .returning({ id: trades.id });
+          if (flipped.length > 0) {
+            outcomes.push({ kind: 'triggered', stage, tradeId: row.id, gamePlayerId: row.gamePlayerId, triggerPrice: quote });
+          }
+        } catch (err) {
+          outcomes.push({ kind: 'failed', ...ids, error: err });
         }
         continue;
       }
     }
 
-    const ids = { stage, tradeId: row.id, gamePlayerId: row.gamePlayerId };
     try {
       // The quote is a network round-trip old, so the order may have been
       // cancelled since `row` was read: the fill's flip is guarded on the row

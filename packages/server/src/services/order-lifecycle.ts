@@ -11,6 +11,35 @@ import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
 /** Most single-symbol quote requests in flight when the provider has no batch path. */
 const MAX_CONCURRENT_QUOTES = 8;
 
+/**
+ * Which symbols a capped sweep quotes: the next `max` after the last one it
+ * took, in sorted order, wrapping around. Keyed by symbol rather than by
+ * position, so every symbol is reached within ceil(n / max) sweeps however
+ * the set changes in between. The worker keeps one across ticks.
+ */
+export class SweepRotation {
+  private after: string | null = null;
+
+  /** The symbols to quote this sweep, all of them when they fit under `max`. */
+  take(symbols: string[], max: number): string[] {
+    if (symbols.length <= max) return symbols;
+    const sorted = [...symbols].sort();
+    const after = this.after;
+    const start = after === null ? 0 : Math.max(0, sorted.findIndex((s) => s > after));
+    const taken = [...sorted.slice(start), ...sorted.slice(0, start)].slice(0, max);
+    this.after = taken[taken.length - 1] ?? null;
+    return taken;
+  }
+}
+
+/** Bounds a sweep's quote fan-out; see {@link sweepOpenOrders}. */
+export interface SweepFanOut {
+  /** Most distinct symbols one sweep quotes. */
+  maxSymbols: number;
+  /** Carries the position between sweeps, so the symbols past the cap are reached later. */
+  rotation: SweepRotation;
+}
+
 type TradeRow = typeof schema.trades.$inferSelect;
 
 /** No open order matched, or it was filled or cancelled before this call could claim it. */
@@ -214,15 +243,22 @@ export type SweepOutcome =
  * end date (the stored status can lag the clock), while the market is open
  * (the caller decides that). Pending orders are filled first, at the current
  * quote; working orders fill when {@link isTriggered} holds and, for a bracket
- * leg, once its entry has filled. One quote per symbol, through the provider's
- * batch path. Every fill goes through {@link fillOpenOrder}, so a bracket leg's
- * fill cancels its sibling. An order whose fill can no longer be funded is
- * cancelled through {@link cancelOpenOrder}.
+ * leg, once its entry has filled. Every fill goes through {@link fillOpenOrder},
+ * so a bracket leg's fill cancels its sibling. An order whose fill can no
+ * longer be funded is cancelled through {@link cancelOpenOrder}.
+ *
+ * One quote per symbol, through the provider's batch path. With `fanOut`, at
+ * most `maxSymbols` symbols per sweep and the rest on the following ones (their
+ * orders wait, as they do when a quote fails); without it, every symbol.
  *
  * Outcomes are in processing order: every pending order before every working one.
  * One order never blocks another: an unexpected error becomes a `failed` outcome.
  */
-export async function sweepOpenOrders(db: Db, provider: StockProvider): Promise<SweepOutcome[]> {
+export async function sweepOpenOrders(
+  db: Db,
+  provider: StockProvider,
+  fanOut?: SweepFanOut,
+): Promise<SweepOutcome[]> {
   const { games, gamePlayers, trades } = schema;
   const open = await db
     .select({ row: trades })
@@ -245,7 +281,8 @@ export async function sweepOpenOrders(db: Db, provider: StockProvider): Promise<
   const armed = await filledParents(db, rows);
   const eligible = rows.filter((row) => row.parentTradeId == null || armed.has(row.parentTradeId));
 
-  const quotes = await quoteSymbols(provider, [...new Set(eligible.map((row) => row.symbol))]);
+  const symbols = [...new Set(eligible.map((row) => row.symbol))];
+  const quotes = await quoteSymbols(provider, fanOut ? fanOut.rotation.take(symbols, fanOut.maxSymbols) : symbols);
   const outcomes: SweepOutcome[] = [];
 
   for (const row of eligible) {
@@ -334,18 +371,22 @@ async function filledParents(db: Db, rows: TradeRow[]): Promise<Set<string>> {
 }
 
 /**
- * Current price per symbol, at most {@link MAX_CONCURRENT_QUOTES} requests in
- * flight. A symbol with no usable quote is left out, and its orders wait for
- * the next sweep.
- *
- * Per symbol rather than through `getQuotes`: `CachedProvider.getQuotes` keys
- * a fetched quote by the `symbol` the upstream returns, which need not be the
- * ticker stored on the order, and an order whose quote is filed under another
- * key would never fill. No upstream has a batch endpoint today, so the batch
- * path would make the same single requests.
+ * Current price per symbol, through the provider's batch path, which keys each
+ * quote by the symbol asked for. A provider with no batch path is asked one
+ * symbol at a time, at most {@link MAX_CONCURRENT_QUOTES} in flight. A symbol
+ * with no usable quote is left out, and its orders wait for the next sweep.
  */
 async function quoteSymbols(provider: StockProvider, symbols: string[]): Promise<Map<string, number>> {
   const prices = new Map<string, number>();
+  if (symbols.length === 0) return prices;
+  if (provider.getQuotes) {
+    try {
+      for (const [symbol, quote] of await provider.getQuotes(symbols)) prices.set(symbol, quote.price);
+    } catch {
+      // Best-effort like a single failed quote: every order waits for the next sweep.
+    }
+    return prices;
+  }
   for (let start = 0; start < symbols.length; start += MAX_CONCURRENT_QUOTES) {
     const chunk = symbols.slice(start, start + MAX_CONCURRENT_QUOTES);
     const settled = await Promise.all(

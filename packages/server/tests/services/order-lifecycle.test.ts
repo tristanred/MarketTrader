@@ -15,7 +15,11 @@ import {
   expireDayOrders,
   OpenOrderNotFoundError,
   sweepOpenOrders,
+  SweepRotation,
 } from '../../src/services/order-lifecycle.js';
+import { CachedProvider } from '../../src/providers/cached-provider.js';
+import { RuntimeConfig } from '../../src/config/runtime-config.js';
+import type { StockQuote } from '@markettrader/shared';
 import { schema } from '../../src/db/index.js';
 
 type Db = Awaited<ReturnType<typeof createIsolatedTestDb>>['db'];
@@ -1281,5 +1285,67 @@ describe('order lifecycle — place, sweep, cancel, expire', () => {
     expect(result.cancelledIds).toEqual([fineBuy.id]);
     expect(result.failures).toEqual([{ tradeId: brokenSell!.id, error: expect.any(HoldingInvariantError) }]);
     corruptedOnPurpose();
+  });
+
+  it('quotes through the batch path, keyed by the stored ticker even when the upstream spells it otherwise', async () => {
+    const { db, gamePlayerId } = await seed();
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId, symbol: 'LCK', direction: 'buy', quantity: 1,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 100,
+    });
+    const inner = new MockStockProvider();
+    const single = vi.spyOn(inner, 'getQuote');
+    const asked: string[][] = [];
+    const quote = (symbol: string): StockQuote => ({
+      symbol, price: 90, change: 0, changePercent: 0, fetchedAt: new Date().toISOString(),
+    });
+    Object.assign(inner, {
+      getQuotes: async (symbols: string[]) => {
+        asked.push(symbols);
+        return new Map(symbols.map((s) => [s.toLowerCase(), quote(s.toLowerCase())]));
+      },
+    });
+    const provider = new CachedProvider(db, inner, RuntimeConfig.fromEnvironment());
+
+    const outcomes = await sweepOpenOrders(db, provider);
+
+    expect(outcomes.map((o) => [o.kind, o.tradeId])).toEqual([['filled', order!.id]]);
+    expect(asked).toEqual([['LCK']]);
+    expect(single).not.toHaveBeenCalled();
+  });
+
+  it('a capped sweep quotes at most maxSymbols and reaches the rest on the next sweeps', async () => {
+    const { db, gamePlayerId } = await seed();
+    const ids = new Map<string, string>();
+    for (const symbol of ['LCN', 'LCL', 'LCM']) {
+      const [order] = await placeWorkingOrder(db, {
+        gamePlayerId, symbol, direction: 'buy', quantity: 1,
+        orderType: 'limit', timeInForce: 'gtc', limitPrice: 100,
+      });
+      ids.set(symbol, order!.id);
+    }
+    const provider = new MockStockProvider();
+    for (const symbol of ids.keys()) provider.setQuote(symbol, { price: 90 });
+    const quoted = vi.spyOn(provider, 'getQuote');
+    const fanOut = { maxSymbols: 2, rotation: new SweepRotation() };
+
+    const first = await sweepOpenOrders(db, provider, fanOut);
+    const second = await sweepOpenOrders(db, provider, fanOut);
+
+    expect(quoted.mock.calls.map((c) => c[0])).toEqual(['LCL', 'LCM', 'LCN']);
+    expect(first.map((o) => o.tradeId)).toEqual([ids.get('LCL'), ids.get('LCM')]);
+    expect(second.map((o) => o.tradeId)).toEqual([ids.get('LCN')]);
+  });
+});
+
+describe('SweepRotation', () => {
+  it('takes everything when it fits, and otherwise walks the sorted set from where it stopped', () => {
+    const rotation = new SweepRotation();
+    expect(rotation.take(['B', 'A'], 5)).toEqual(['B', 'A']);
+    expect(rotation.take(['C', 'A', 'B', 'D'], 3)).toEqual(['A', 'B', 'C']);
+    expect(rotation.take(['C', 'A', 'B', 'D'], 3)).toEqual(['D', 'A', 'B']);
+    // A symbol that joined behind the cursor waits one lap, never forever.
+    expect(rotation.take(['A', 'B', 'BB', 'C', 'D'], 3)).toEqual(['BB', 'C', 'D']);
+    expect(rotation.take(['A', 'B', 'BB', 'C', 'D'], 3)).toEqual(['A', 'B', 'BB']);
   });
 });

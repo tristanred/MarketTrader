@@ -4,7 +4,12 @@ import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
-import { cancelOpenOrdersInEndedGames, expireDayOrders, sweepOpenOrders } from '../services/order-lifecycle.js';
+import {
+  cancelOpenOrdersInEndedGames,
+  expireDayOrders,
+  sweepOpenOrders,
+  SweepRotation,
+} from '../services/order-lifecycle.js';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import { emitTradeEvents } from '../services/trade-emit.js';
 import type { GameClientRegistry } from '../ws/registry.js';
@@ -31,6 +36,9 @@ import type { MarketState, TradeDirection } from '@markettrader/shared';
  *  3. Broadcast `trade_executed`, `order_cancelled`, `order_triggered` events
  *     and a per-game `leaderboard_update`.
  * `config` is read every tick, so the live extended-hours policy applies at once.
+ * The sweep quotes at most `PRICE_POLLER_MAX_SYMBOLS` symbols per tick;
+ * `sweepRotation` carries where it stopped to the next tick (a fresh one per
+ * tick when omitted).
  */
 export async function runPendingOrdersTick(deps: {
   db: Db;
@@ -41,6 +49,7 @@ export async function runPendingOrdersTick(deps: {
   lifecycle: GameLifecycle;
   config: ConfigReader;
   logger?: FastifyBaseLogger;
+  sweepRotation?: SweepRotation;
 }): Promise<void> {
   const { db, provider, marketStatusProvider, registry, bus, logger } = deps;
   const { gamePlayers } = schema;
@@ -84,7 +93,13 @@ export async function runPendingOrdersTick(deps: {
   const marketOpen =
     state != null && isTradingOpen(state, deps.config.get('MARKET_HOURS_INCLUDE_EXTENDED'));
 
-  const outcomes = marketOpen ? await sweepOpenOrders(db, provider) : [];
+  // Admins and LIMITS_ENABLED=false have no open-order cap, so the symbol set
+  // is unbounded without this ceiling (CLAUDE.md, "Bound the poller's fan-out").
+  const fanOut = {
+    maxSymbols: deps.config.get('PRICE_POLLER_MAX_SYMBOLS'),
+    rotation: deps.sweepRotation ?? new SweepRotation(),
+  };
+  const outcomes = marketOpen ? await sweepOpenOrders(db, provider, fanOut) : [];
   // The sweep reports every pending order before every working one, and the
   // two are announced differently: a settle is neither metered nor announced
   // when it cancels.
@@ -296,9 +311,10 @@ export function startPendingOrdersWorker(deps: {
   intervalMs?: number;
 }): IntervalWorker {
   const intervalMs = deps.intervalMs ?? (() => deps.config.get('PENDING_ORDERS_TICK_MS'));
+  const sweepRotation = new SweepRotation();
   return startIntervalWorker(
     'pending-orders',
-    () => runPendingOrdersTick(deps),
+    () => runPendingOrdersTick({ ...deps, sweepRotation }),
     intervalMs,
     (err) => deps.logger?.error({ err }, 'pending-orders tick failed'),
   );

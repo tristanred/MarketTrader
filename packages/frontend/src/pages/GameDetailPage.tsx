@@ -31,6 +31,7 @@ import { OpenOrdersList } from '@/components/OpenOrdersList';
 import { GameTradeDialogs } from '@/components/GameTradeDialogs';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
 import { Skeleton } from '@/components/ui/skeleton';
+import { canTradeIn } from '@/lib/positionView';
 import { ApiError } from '@/lib/api';
 import type { ActivityEvent } from '@/components/game/arena';
 import type { TradeDirection } from '@markettrader/shared';
@@ -330,7 +331,7 @@ function ArenaBody({
           symbol={selectedSymbol}
           {...quoteData}
           {...(selectedSymbol ? { onOpenQuote: () => openQuote(selectedSymbol) } : {})}
-          {...(selectedSymbol && gameData.status !== 'pending'
+          {...(selectedSymbol && canTradeIn(gameData.status)
             ? {
                 onTrade: (direction: TradeDirection) => openTradeOrder(selectedSymbol, direction),
               }

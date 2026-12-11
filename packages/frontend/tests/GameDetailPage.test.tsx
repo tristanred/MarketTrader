@@ -238,15 +238,14 @@ describe('GameDetailPage', () => {
     });
 
     // Business Rule 5: the server refuses every trade unless the game is active.
-    // Both fail today — the page gates on `status !== 'pending'`.
-    it.fails('disables Buy and Sell once the game has ended', () => {
+    it('disables Buy and Sell once the game has ended', () => {
       gameFixture.status = 'ended';
       render(wrap());
       expect(tradeButtons().buy).toBeDisabled();
       expect(tradeButtons().sell).toBeDisabled();
     });
 
-    it.fails('offers no Trade button in the quote window once the game has ended', async () => {
+    it('offers no Trade button in the quote window once the game has ended', async () => {
       gameFixture.status = 'ended';
       render(wrap());
       useQuoteDialogStore.getState().openQuote('AAPL');

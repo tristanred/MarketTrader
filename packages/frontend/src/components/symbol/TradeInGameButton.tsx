@@ -4,6 +4,7 @@ import { TradeOrderDialog } from '@/components/TradeOrderDialog';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
 import { cn } from '@/lib/utils';
 import { getDayCounter } from '@/lib/gameDay';
+import { canTradeIn } from '@/lib/positionView';
 import type { Game, TradeDirection } from '@markettrader/shared';
 
 export interface TradeInGameButtonProps {
@@ -40,7 +41,7 @@ export function TradeInGameButton({
   const [activeGame, setActiveGame] = useState<Game | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const activeGames = (games.data ?? []).filter((g) => g.status === 'active');
+  const activeGames = (games.data ?? []).filter((g) => canTradeIn(g.status));
 
   useEffect(() => {
     if (!menuOpen) return;

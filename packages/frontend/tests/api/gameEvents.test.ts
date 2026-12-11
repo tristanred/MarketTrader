@@ -1,0 +1,175 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { QueryClient, type QueryKey } from '@tanstack/react-query';
+import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
+import { applyGameEvent, type GameEventScope } from '../../src/api/game-events';
+import { gameKeys } from '../../src/api/games';
+import { tradeKeys } from '../../src/api/trades';
+import { leaderboardHistoryKeys } from '../../src/api/leaderboard-history';
+import { achievementKeys } from '../../src/api/achievements';
+
+const GAME = 'g1';
+const OTHER_GAME = 'g2';
+const ME = 'u-me';
+const THEM = 'u-them';
+const scope: GameEventScope = { gameId: GAME, viewerUserId: ME };
+
+const detail: GameWithLeaderboard = {
+  id: GAME,
+  name: 'Test game',
+  startDate: '2026-05-01T00:00:00Z',
+  endDate: '2026-06-01T00:00:00Z',
+  startingBalance: 10_000,
+  allowShortSelling: false,
+  allowLimitOrders: true,
+  allowStopOrders: true,
+  allowBracketOrders: true,
+  allowGTC: true,
+  achievementsEnabled: true,
+  visibility: 'private',
+  inviteCode: null,
+  status: 'active',
+  createdBy: ME,
+  createdAt: '2026-04-30T00:00:00Z',
+  leaderboard: [
+    { playerId: ME, gamePlayerId: 'gp-me', username: 'me', cashBalance: 10_000, totalValue: 10_000, rank: 1 },
+    { playerId: THEM, gamePlayerId: 'gp-them', username: 'them', cashBalance: 10_000, totalValue: 10_000, rank: 2 },
+  ],
+  viewerGamePlayerId: 'gp-me',
+};
+
+const reordered: LeaderboardEntry[] = [
+  { playerId: THEM, gamePlayerId: 'gp-them', username: 'them', cashBalance: 8_200, totalValue: 10_400, rank: 1 },
+  { playerId: ME, gamePlayerId: 'gp-me', username: 'me', cashBalance: 10_000, totalValue: 10_000, rank: 2 },
+];
+
+/** Every cache entry a game event may touch, for both games. */
+const keys = {
+  detail: gameKeys.detail(GAME),
+  portfolio: tradeKeys.portfolio(GAME),
+  history: tradeKeys.history(GAME),
+  pending: tradeKeys.pending(GAME),
+  working: tradeKeys.working(GAME),
+  leaderboardHistory5d: leaderboardHistoryKeys.forGame(GAME, '5d', 60),
+  leaderboardHistoryAll: leaderboardHistoryKeys.forGame(GAME, 'all', 240),
+  achievementsFeed: achievementKeys.game(GAME),
+  achievementsMine: achievementKeys.player(GAME, 'gp-me'),
+  otherDetail: gameKeys.detail(OTHER_GAME),
+  otherWorking: tradeKeys.working(OTHER_GAME),
+  otherLeaderboardHistory: leaderboardHistoryKeys.forGame(OTHER_GAME, '5d', 60),
+  otherAchievements: achievementKeys.game(OTHER_GAME),
+} satisfies Record<string, QueryKey>;
+type Name = keyof typeof keys;
+
+let qc: QueryClient;
+
+beforeEach(() => {
+  qc = new QueryClient();
+  for (const [name, key] of Object.entries(keys)) {
+    qc.setQueryData(key, name === 'detail' || name === 'otherDetail' ? detail : { seeded: name });
+  }
+});
+
+/** Names of the seeded entries the event left invalidated, sorted. */
+function staleAfter(...events: Parameters<typeof applyGameEvent>[2][]): Name[] {
+  for (const e of events) applyGameEvent(qc, scope, e);
+  return (Object.keys(keys) as Name[]).filter((n) => qc.getQueryState(keys[n])?.isInvalidated).sort();
+}
+
+const by = (playerId: string) => ({ playerId });
+
+describe('applyGameEvent', () => {
+  describe('leaderboard_update', () => {
+    it('writes the entries where the leaderboard panel reads them and keeps the rest of the game', () => {
+      applyGameEvent(qc, scope, { event: 'leaderboard_update', data: reordered });
+      expect(qc.getQueryData<GameWithLeaderboard>(keys.detail)).toEqual({ ...detail, leaderboard: reordered });
+      expect(qc.getQueryData<GameWithLeaderboard>(keys.otherDetail)).toEqual(detail);
+    });
+
+    it('marks every range of this game’s leaderboard history stale, and nothing else', () => {
+      expect(staleAfter({ event: 'leaderboard_update', data: reordered })).toEqual([
+        'leaderboardHistory5d',
+        'leaderboardHistoryAll',
+      ]);
+    });
+
+    it('does not seed a game the cache has never loaded', () => {
+      const empty = new QueryClient();
+      applyGameEvent(empty, scope, { event: 'leaderboard_update', data: reordered });
+      expect(empty.getQueryData(keys.detail)).toBeUndefined();
+    });
+
+    it('is idempotent', () => {
+      const e = { event: 'leaderboard_update', data: reordered } as const;
+      applyGameEvent(qc, scope, e);
+      const once = qc.getQueryData(keys.detail);
+      applyGameEvent(qc, scope, e);
+      expect(qc.getQueryData(keys.detail)).toBe(once);
+    });
+  });
+
+  describe('trade_executed', () => {
+    // Another player's fill leaves their leaderboard row to the
+    // leaderboard_update that follows it: refetching the game here would put
+    // every viewer's GET behind every trade and undo the server's throttle.
+    it("refreshes the viewer's orders on anyone's fill, and nothing of theirs that it cannot change", () => {
+      expect(staleAfter({ event: 'trade_executed', data: by(THEM) })).toEqual(['pending', 'working']);
+    });
+
+    it("refreshes the viewer's history, portfolio and leaderboard row on their own fill", () => {
+      expect(staleAfter({ event: 'trade_executed', data: by(ME) })).toEqual([
+        'detail',
+        'history',
+        'pending',
+        'portfolio',
+        'working',
+      ]);
+    });
+  });
+
+  describe('order_placed', () => {
+    it("refreshes only the working list for someone else's order", () => {
+      expect(staleAfter({ event: 'order_placed', data: by(THEM) })).toEqual(['working']);
+    });
+
+    it("refreshes the viewer's open orders, buying power and leaderboard row, not their executed history", () => {
+      expect(staleAfter({ event: 'order_placed', data: by(ME) })).toEqual([
+        'detail',
+        'pending',
+        'portfolio',
+        'working',
+      ]);
+    });
+  });
+
+  describe('order_cancelled', () => {
+    it("refreshes open orders and the portfolio for anyone's cancel", () => {
+      expect(staleAfter({ event: 'order_cancelled', data: by(THEM) })).toEqual([
+        'pending',
+        'portfolio',
+        'working',
+      ]);
+    });
+
+    it("also refreshes the viewer's leaderboard row for their own", () => {
+      expect(staleAfter({ event: 'order_cancelled', data: by(ME) })).toEqual([
+        'detail',
+        'pending',
+        'portfolio',
+        'working',
+      ]);
+    });
+  });
+
+  it('order_triggered refreshes the working list', () => {
+    expect(staleAfter({ event: 'order_triggered', data: by(THEM) })).toEqual(['working']);
+  });
+
+  it("achievement_unlocked refreshes this game's feed and every player's view of it", () => {
+    expect(staleAfter({ event: 'achievement_unlocked' })).toEqual(['achievementsFeed', 'achievementsMine']);
+  });
+
+  it('treats nothing as the viewer’s own before sign-in', () => {
+    applyGameEvent(qc, { gameId: GAME, viewerUserId: null }, { event: 'trade_executed', data: by(ME) });
+    expect(qc.getQueryState(keys.portfolio)?.isInvalidated).toBe(false);
+  });
+});

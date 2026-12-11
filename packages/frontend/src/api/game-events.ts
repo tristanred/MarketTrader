@@ -1,0 +1,90 @@
+import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
+import { gameKeys } from '@/api/games';
+import { tradeKeys } from '@/api/trades';
+import { leaderboardHistoryKeys } from '@/api/leaderboard-history';
+import { achievementKeys } from '@/api/achievements';
+
+/**
+ * Something that happened in a game, as far as the query cache is concerned.
+ * The game socket's frames satisfy it as they arrive; the trade mutations build
+ * the same shapes from their responses. `playerId` is always a *user* id.
+ * `order_placed` covers any order the server is now holding — resting, or
+ * queued for the open — and `order_cancelled` either kind leaving.
+ */
+export type GameEvent =
+  | { event: 'leaderboard_update'; data: LeaderboardEntry[] }
+  | { event: 'trade_executed'; data: { playerId: string } }
+  | { event: 'order_placed'; data: { playerId: string } }
+  | { event: 'order_cancelled'; data: { playerId: string } }
+  | { event: 'order_triggered'; data: { playerId: string } }
+  | { event: 'achievement_unlocked' };
+
+/** The game being viewed and who is viewing it; `viewerUserId` is null before sign-in. */
+export interface GameEventScope {
+  gameId: string;
+  viewerUserId: string | null;
+}
+
+/**
+ * Brings the query cache up to date with one game event: writes what the event
+ * carries and marks stale what it does not. Idempotent, so the same outcome
+ * arriving from a mutation and again from the socket costs a refetch, never a
+ * wrong value.
+ */
+export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEvent): void {
+  const { gameId } = scope;
+  // Each trade key names one query, but `history` is a prefix of `pending`
+  // and `working`; matching exactly keeps a stale history from refetching both.
+  const stale = (queryKey: QueryKey) => void qc.invalidateQueries({ queryKey, exact: true });
+  const staleFamily = (queryKey: QueryKey) => void qc.invalidateQueries({ queryKey });
+  const own = (playerId: string) => scope.viewerUserId !== null && playerId === scope.viewerUserId;
+
+  switch (e.event) {
+    case 'leaderboard_update':
+      qc.setQueryData<GameWithLeaderboard>(gameKeys.detail(gameId), (game) =>
+        game ? { ...game, leaderboard: e.data } : game,
+      );
+      // The server writes a history snapshot just before this broadcast.
+      staleFamily(leaderboardHistoryKeys.inGame(gameId));
+      return;
+    case 'trade_executed':
+      // Any fill may be the settler filling one of the viewer's resting orders.
+      stale(tradeKeys.working(gameId));
+      stale(tradeKeys.pending(gameId));
+      if (own(e.data.playerId)) {
+        stale(tradeKeys.history(gameId));
+        stale(tradeKeys.portfolio(gameId));
+        // A broadcast leaderboard may never come: the route throttles it.
+        stale(gameKeys.detail(gameId));
+      }
+      return;
+    case 'order_placed':
+      stale(tradeKeys.working(gameId));
+      if (own(e.data.playerId)) {
+        stale(tradeKeys.pending(gameId));
+        // The order holds cash or shares: buying power, the "N in orders"
+        // marks and the viewer's leaderboard cash all move, and the server
+        // broadcasts no leaderboard for a placement.
+        stale(tradeKeys.portfolio(gameId));
+        stale(gameKeys.detail(gameId));
+      }
+      return;
+    case 'order_cancelled':
+      stale(tradeKeys.working(gameId));
+      stale(tradeKeys.pending(gameId));
+      stale(tradeKeys.portfolio(gameId));
+      if (own(e.data.playerId)) stale(gameKeys.detail(gameId));
+      return;
+    case 'order_triggered':
+      stale(tradeKeys.working(gameId));
+      return;
+    case 'achievement_unlocked':
+      staleFamily(achievementKeys.inGame(gameId));
+      return;
+    default: {
+      const unhandled: never = e;
+      throw new Error(`unhandled game event ${JSON.stringify(unhandled)}`);
+    }
+  }
+}

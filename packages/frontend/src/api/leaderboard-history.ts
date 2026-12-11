@@ -7,14 +7,16 @@ import type {
 
 export const leaderboardHistoryKeys = {
   all: ['leaderboard-history'] as const,
+  /** Prefix of every history query for one game, whatever its range. */
+  inGame: (gameId: string) => [...leaderboardHistoryKeys.all, gameId] as const,
   forGame: (gameId: string, range: LeaderboardHistoryRange, maxPoints: number) =>
-    [...leaderboardHistoryKeys.all, gameId, range, maxPoints] as const,
+    [...leaderboardHistoryKeys.inGame(gameId), range, maxPoints] as const,
 };
 
 /**
  * Fetches `/games/:id/leaderboard/history` and caches per (gameId, range,
- * maxPoints) tuple. The `useGameSocket` hook invalidates the `all` root key
- * on every `leaderboard_update` event, so an executed trade refreshes
+ * maxPoints) tuple. {@link applyGameEvent} invalidates the game's `inGame`
+ * prefix on every `leaderboard_update`, so an executed trade refreshes
  * sparklines without a new WS message type.
  *
  * @param maxPoints  Sparklines call this with ~60; the dedicated page uses

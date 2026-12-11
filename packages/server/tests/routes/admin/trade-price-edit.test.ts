@@ -168,6 +168,23 @@ describe('PATCH /admin/trades/:id/price', () => {
     expect(await tradeRow(bought.id)).toMatchObject({ status: 'cancelled', price: 100 });
   });
 
+  // Regression: the reversal's flip was guarded on the status only, so it refunded a price an edit had replaced.
+  it('a reversal does not refund a price that an edit replaced between its read and its write', async () => {
+    const gamePlayerId = await newPlayer();
+    const { trade: bought } = await trade(gamePlayerId, 'buy', 10, 100);
+    commitBeforeNextTransaction(async () => {
+      const res = await editPrice(bought.id, 80);
+      expect(res.statusCode, res.body).toBe(204);
+    });
+
+    const res = await app.inject({ method: 'POST', url: `/admin/trades/${bought.id}/reverse`, headers: auth() });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ error: string }>().error).toBe('race_lost');
+    expect(await tradeRow(bought.id)).toMatchObject({ status: 'executed', price: 80 });
+    expect(await cashOf(gamePlayerId)).toBe(START - 800);
+  });
+
   it('leaves cash consistent with the final price when another edit commits in between', async () => {
     const gamePlayerId = await newPlayer();
     const { trade: bought } = await trade(gamePlayerId, 'buy', 10, 100);

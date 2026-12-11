@@ -259,12 +259,12 @@ export function adminTradesRoutes(
             new Date().toISOString(),
           );
 
-          // Guarded on the status this handler validated, so two reversals of
-          // one trade cannot both apply.
+          // Guarded on the status and price the amount was computed from, so two
+          // reversals cannot both apply, nor one undo a price an edit replaced.
           const flipped = await tx
             .update(trades)
             .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_reverse' })
-            .where(and(eq(trades.id, id), eq(trades.status, 'executed')))
+            .where(and(eq(trades.id, id), eq(trades.status, 'executed'), eq(trades.price, price)))
             .returning({ id: trades.id });
           if (flipped.length === 0) throw new AdminRefusal(409, { error: 'race_lost' });
 

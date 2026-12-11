@@ -646,17 +646,49 @@ describe('the WebSocket session', () => {
       });
       await local.listen({ port: 0, host: '127.0.0.1' });
       const localPort = (local.server.address() as AddressInfo).port;
-      const connectLocal = async (user: { userId: string; username: string }) => {
-        const client = new WebSocket(`ws://127.0.0.1:${localPort}/t`, [
-          WS_AUTH_SUBPROTOCOL,
-          signAccessToken(local, { id: user.userId, username: user.username }),
-        ]);
+      const connectLocal = async (
+        user: { userId: string; username: string },
+        token = signAccessToken(local, { id: user.userId, username: user.username }),
+      ) => {
+        const client = new WebSocket(`ws://127.0.0.1:${localPort}/t`, [WS_AUTH_SUBPROTOCOL, token]);
         await waitForOpen(client);
         await until(() => localRegistry.countForUser(user.userId) === 1, 'socket registered');
         return client;
       };
       return { local, localRegistry, connectLocal };
     }
+
+    it('still closes what it can decide without the read when re-authorization throws', async () => {
+      const healthy = await makeUser('session-sweep-reauth-throws-healthy');
+      const disabled = await makeUser('session-sweep-reauth-throws-disabled');
+      const expiring = await makeUser('session-sweep-reauth-throws-expiry');
+      const { local, connectLocal } = await startLocalApp(db, async () => {
+        throw new Error('membership read failed');
+      });
+      try {
+        const healthyClient = await connectLocal(healthy);
+        const disabledClient = await connectLocal(disabled);
+        const expiringClient = await connectLocal(
+          expiring,
+          local.jwt.sign({ id: expiring.userId, username: expiring.username, type: 'access' }, { expiresIn: '1s' }),
+        );
+        await db.update(schema.users).set({ disabled: true }).where(eq(schema.users.id, disabled.userId));
+
+        const stillOpen = staysOpen(healthyClient, 1500);
+        expect(await waitForClose(disabledClient)).toEqual({
+          code: WS_POLICY_CLOSE_CODE,
+          reason: 'Authorization revoked',
+        });
+        expect(await waitForClose(expiringClient, 4000)).toEqual({
+          code: WS_POLICY_CLOSE_CODE,
+          reason: 'Token expired',
+        });
+        // Fails open on what the failed read would have decided.
+        expect(await stillOpen).toBe(true);
+      } finally {
+        await local.close();
+      }
+    });
 
     it('refuses to build on an app with no backgroundWork to own the sweep', async () => {
       const bare = Fastify({ logger: false });

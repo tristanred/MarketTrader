@@ -299,8 +299,10 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
   /**
    * Re-runs the upgrade-time decision against current state for every
    * registered socket: token unexpired, account present and enabled, and the
-   * route's own authorization. Anything that fails is closed with 1008.
-   * Without it a 15-minute credential becomes an unbounded session.
+   * route's own authorization. Anything that fails is closed with 1008, each
+   * check as soon as it is decided, so a later read that throws leaves the
+   * earlier closes standing. Without it a 15-minute credential becomes an
+   * unbounded session.
    */
   async function revalidate(): Promise<void> {
     const nowSeconds = Math.floor(Date.now() / 1000);
@@ -323,13 +325,17 @@ export function createWsSessions<G, F = never, R extends FastifyRequest = Fastif
       .from(schema.users)
       .where(inArray(schema.users.id, userIds));
     const enabled = new Set(rows.filter((row) => !row.disabled).map((row) => row.id));
-    const withAccount = live.filter((session) => enabled.has(session.subject.account.id));
-    const stillAuthorized: ReadonlySet<WsSession<G>> =
-      spec.reauthorize && withAccount.length > 0
-        ? await spec.reauthorize(withAccount)
-        : new Set(withAccount);
-
+    // Closed before re-authorization runs, so a throw from the route's read
+    // cannot keep open a socket the account read has already condemned.
+    const withAccount: WsSession<G>[] = [];
     for (const session of live) {
+      if (enabled.has(session.subject.account.id)) withAccount.push(session);
+      else closeSocket(session.socket, WS_POLICY_CLOSE_CODE, 'Authorization revoked');
+    }
+    if (!spec.reauthorize || withAccount.length === 0) return;
+
+    const stillAuthorized = await spec.reauthorize(withAccount);
+    for (const session of withAccount) {
       if (!stillAuthorized.has(session)) {
         closeSocket(session.socket, WS_POLICY_CLOSE_CODE, 'Authorization revoked');
       }

@@ -1,4 +1,4 @@
-import { eq, and, gte, sql } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import { SpanStatusCode } from '@opentelemetry/api';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
@@ -7,6 +7,7 @@ import { TradeError } from '../providers/index.js';
 import { meters, tracer } from '../observability/telemetry.js';
 import { applyTradeStats, applyPositionCloseStats } from './game-player-stats.js';
 import { holdsOwnReservation, isOrderOpen } from './order-reservation.js';
+import { creditCash, debitCash } from './cash.js';
 import {
   addShares,
   availableShares,
@@ -256,22 +257,13 @@ async function runTrade(db: Db, params: ExecuteTradeParams): Promise<ExecuteTrad
 
     if (direction === 'buy') {
       // A resting buy's reservation is already out of cashBalance, so only the
-      // shortfall above it has to come from the live balance — and it may be
-      // negative, which just refunds the unused part of the reservation.
+      // shortfall above it has to come from the live balance; a fill below the
+      // reserved price refunds the unused part instead.
       const fromBalance = cost - reservedCash;
-      const deducted = await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${fromBalance}` })
-        .where(and(eq(gamePlayers.id, gamePlayerId), gte(gamePlayers.cashBalance, fromBalance)))
-        .returning({ id: gamePlayers.id });
-      if (deducted.length === 0) {
-        throw new TradeError('INSUFFICIENT_FUNDS', 'Insufficient cash balance for this purchase');
-      }
+      if (fromBalance >= 0) await debitCash(tx, gamePlayerId, fromBalance);
+      else await creditCash(tx, gamePlayerId, -fromBalance);
     } else {
-      await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${cost}` })
-        .where(eq(gamePlayers.id, gamePlayerId));
+      await creditCash(tx, gamePlayerId, cost);
     }
 
     let sold: RemovedShares | null = null;

@@ -1,4 +1,4 @@
-import { eq, and, gte, sql } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { PendingTrade, TradeDirection, Trade } from '@markettrader/shared';
@@ -9,6 +9,7 @@ import { assertTradableSymbol } from './symbol.js';
 import type { ResolvedLimit } from '../limits/resolver.js';
 import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
 import { isOrderOpen } from './order-reservation.js';
+import { creditCash, debitCash } from './cash.js';
 import { availableShares, HoldingInvariantError, releaseShares, reserveShares } from './holdings.js';
 
 /** Parameters for queueing a trade that will settle at next market open. */
@@ -78,14 +79,7 @@ export async function reservePendingTrade(
 
     if (direction === 'buy') {
       validateBuy(Number(player.cashBalance), reservedPrice, quantity);
-      const deducted = await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${cost}` })
-        .where(and(eq(gamePlayers.id, gamePlayerId), gte(gamePlayers.cashBalance, cost)))
-        .returning({ id: gamePlayers.id });
-      if (deducted.length === 0) {
-        throw new TradeError('INSUFFICIENT_FUNDS', 'Insufficient cash balance for this purchase');
-      }
+      await debitCash(tx, gamePlayerId, cost);
     } else {
       validateSell(await availableShares(tx, { gamePlayerId, symbol }), quantity);
       await reserveShares(tx, { gamePlayerId, symbol }, quantity);
@@ -149,7 +143,7 @@ export async function cancelPendingTrade(
   pendingId: string,
   reason = 'USER_CANCELLED',
 ): Promise<void> {
-  const { gamePlayers, trades } = schema;
+  const { trades } = schema;
 
   await db.transaction(async (tx) => {
     // Ownership and status are read inside the transaction, and the terminal
@@ -169,11 +163,7 @@ export async function cancelPendingTrade(
     if (!row) throw new PendingTradeNotFoundError();
 
     if (row.direction === 'buy') {
-      const refund = Number(row.reservedCash ?? 0);
-      await tx
-        .update(gamePlayers)
-        .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${refund}` })
-        .where(eq(gamePlayers.id, gamePlayerId));
+      await creditCash(tx, gamePlayerId, Number(row.reservedCash ?? 0));
     } else {
       try {
         await releaseShares(tx, { gamePlayerId, symbol: row.symbol }, row.quantity);

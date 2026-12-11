@@ -11,18 +11,7 @@ import { computeLeaderboard } from '../services/leaderboard.js';
 import { getLeaderboardHistory } from '../services/leaderboard-history.js';
 import { checkGameBounds } from '../services/game-bounds.js';
 import type { Limits } from '../limits/index.js';
-import { LIMIT_CATALOGUE } from '../limits/catalogue.js';
 import { rateLimitFor } from '../limits/rate.js';
-import {
-  countActiveGamesJoined,
-  countActiveGamesOwned,
-  countGamesCreatedSince,
-  countGamesJoinedSince,
-  oldestGameCreatedSince,
-  oldestJoinSince,
-  windowStart,
-} from '../limits/quota-counts.js';
-import { secondsUntilWindowFrees } from '../limits/enforce.js';
 
 const browseQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).optional().default(20),
@@ -68,13 +57,8 @@ const createGameSchema = z
  * so `POST /games` runs these too.
  */
 async function enforceSeatLimits(db: Db, limits: Limits, request: FastifyRequest, userId: string): Promise<void> {
-  const now = Date.now();
-  await limits.enforcer.enforce(request, 'activeGamesJoined', () => countActiveGamesJoined(db, userId));
-  const since = windowStart('gamesJoined', now);
-  await limits.enforcer.enforce(request, 'gamesJoined', () => countGamesJoinedSince(db, userId, since), {
-    retryAfter: async () =>
-      secondsUntilWindowFrees(await oldestJoinSince(db, userId, since), LIMIT_CATALOGUE.gamesJoined.windowMs!, now),
-  });
+  await limits.enforcer.enforceCount(request, 'activeGamesJoined', db, { userId });
+  await limits.enforcer.enforceCount(request, 'gamesJoined', db, { userId });
 }
 
 /**
@@ -164,22 +148,8 @@ export function gameRoutes(db: Db, limits: Limits, lifecycle: GameLifecycle) {
       // retries on a unique-constraint error, which would abort a Postgres
       // transaction. The only overshoot this allows is one user racing
       // their own concurrent creates.
-      const now = Date.now();
-      await limits.enforcer.enforce(request, 'activeGamesOwned', () => countActiveGamesOwned(db, userId));
-      const createdSince = windowStart('gamesCreated', now);
-      await limits.enforcer.enforce(
-        request,
-        'gamesCreated',
-        () => countGamesCreatedSince(db, userId, createdSince),
-        {
-          retryAfter: async () =>
-            secondsUntilWindowFrees(
-              await oldestGameCreatedSince(db, userId, createdSince),
-              LIMIT_CATALOGUE.gamesCreated.windowMs!,
-              now,
-            ),
-        },
-      );
+      await limits.enforcer.enforceCount(request, 'activeGamesOwned', db, { userId });
+      await limits.enforcer.enforceCount(request, 'gamesCreated', db, { userId });
       await enforceSeatLimits(db, limits, request, userId);
 
       const created = await lifecycle.create(

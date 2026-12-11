@@ -14,34 +14,29 @@ import lib.MarketTrader
 import business.BusinessLib
 
 /**
- * Writes whose whole purpose is an absolute value:
- * - `PATCH /admin/players/:playerId/cash` sets the balance to an operator-chosen value;
- * - `GameLifecycle.reset` (`services/game-lifecycle.ts`, behind `POST /admin/games/:id/reset`)
- *   restores every player to `startingBalance` in the same transaction that
- *   deletes all their trades and holdings.
- * Neither derives the new value from an earlier read, so there is no update to lose.
- * The exemption is tied to the value as well as the place (the operator's value
- * straight from `request.body`, resp. a `startingBalance`), so any other
- * absolute write added there is still flagged.
+ * The two absolute balance writes `services/cash.ts` exists to own:
+ * - `setCashBalance` sets the balance to an operator-chosen value (admin cash edit);
+ * - `resetGameCash` restores every player to `startingBalance` for a reset that
+ *   deletes their trades and holdings in the same transaction.
+ * Neither derives the new value from an earlier read, so there is no update to
+ * lose. The exemption is tied to the value as well as the function (the
+ * function's own `value` / `startingBalance` parameter, written as passed), so
+ * any other absolute write in them, or anywhere else in the module, is still
+ * flagged. Every other cash write is confined to the module by
+ * `cash-write-outside-cash-module`.
  */
 predicate intentionalAbsoluteWrite(Business::DrizzleWrite w, DataFlow::Node value) {
-  exists(MarketTrader::RouteRegistration r | r = Business::enclosingRoute(w.asExpr()) |
-    r.getMethodName() = "patch" and
-    r.getPath() = "/admin/players/:playerId/cash" and
-    fromRequestBody(value)
-  )
-  or
-  inLifecycleReset(w) and
-  exists(PropAccess p | p.getParent*() = value.asExpr() | p.getPropertyName() = "startingBalance")
-}
-
-/** Holds if `w` sits (at any depth) inside `GameLifecycle.reset`. */
-predicate inLifecycleReset(Business::DrizzleWrite w) {
-  MarketTrader::serverFile(w.getFile(), "services/game-lifecycle.ts") and
-  exists(MethodDeclaration m |
-    m.getName() = "reset" and
-    m.getDeclaringClass().getName() = "GameLifecycle" and
-    m.getBody() = Business::enclosingContainer(w.asExpr())
+  MarketTrader::serverFile(w.getFile(), "services/cash.ts") and
+  exists(Function f, Parameter p, string fn, string param |
+    fn = "setCashBalance" and param = "value"
+    or
+    fn = "resetGameCash" and param = "startingBalance"
+  |
+    w.getContainer() = f and
+    f.getName() = fn and
+    p = f.getAParameter() and
+    p.getName() = param and
+    value.getALocalSource() = DataFlow::parameterNode(p)
   )
 }
 
@@ -54,15 +49,6 @@ predicate inLifecycleReset(Business::DrizzleWrite w) {
  */
 predicate inOneTimeConversion(Business::DrizzleWrite w) {
   MarketTrader::serverFile(w.getFile(), "db/backfill-reserved-quantity.ts")
-}
-
-/** Holds if `v` is `request.body.x`, or a variable destructured from `request.body`. */
-predicate fromRequestBody(DataFlow::Node v) {
-  exists(MarketTrader::RequestInput b, DataFlow::PropRead pr |
-    b.getKind() = "body" and
-    pr = v.getALocalSource() and
-    b.(DataFlow::SourceNode).flowsTo(pr.getBase())
-  )
 }
 
 from Business::DrizzleWrite w, string column, DataFlow::Node value

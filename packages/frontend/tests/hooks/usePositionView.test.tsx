@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlayerPortfolio, StockQuote } from '@markettrader/shared';
 import { useLiveStore } from '@/stores/liveStore';
 import { usePositionView } from '@/hooks/usePositionView';
@@ -40,6 +40,32 @@ describe('usePositionView', () => {
     act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 110)]));
     expect(result.current.price).toEqual({ value: 110, source: 'live', delayed: false });
     expect(result.current.position?.value).toBe(1_100);
+  });
+
+  describe('while the socket is down', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it('shows a quote refetched after the last tick', () => {
+      vi.setSystemTime(1_000_000);
+      act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 110)]));
+      const { result, rerender } = renderHook(
+        (quote: { data: { price: number }; dataUpdatedAt: number }) =>
+          usePositionView('AAPL', { portfolio: PORTFOLIO, quote: quote.data, quoteObservedAt: quote.dataUpdatedAt }),
+        { initialProps: { data: { price: 102 }, dataUpdatedAt: 940_000 } },
+      );
+      expect(result.current.price).toEqual({ value: 110, source: 'live', delayed: false });
+
+      // The socket stays silent; the quote query refetches a minute later.
+      rerender({ data: { price: 115 }, dataUpdatedAt: 1_060_000 });
+      expect(result.current.price).toEqual({ value: 115, source: 'quote', delayed: false });
+      expect(result.current.position?.value).toBe(1_150);
+
+      // The socket comes back: its next tick is newer than the quote again.
+      vi.setSystemTime(1_065_000);
+      act(() => useLiveStore.getState().applyPriceUpdate([tick('AAPL', 116)]));
+      expect(result.current.price).toEqual({ value: 116, source: 'live', delayed: false });
+    });
   });
 
   it("labels a stale tick's price as delayed", () => {

@@ -117,8 +117,8 @@ to another order.
   asserts it after every order test.
 - **One writer.** Every insert, update and delete on `portfolios` is in
   `services/holdings.ts` (`reserveShares`, `releaseShares`,
-  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`),
-  as guarded relative writes inside the caller's transaction. A row is deleted
+  `removeReservedShares`, `removeAvailableShares`, `addShares`, `wipeHoldings`,
+  `repriceBuyInHolding`), as guarded writes inside the caller's transaction. A row is deleted
   only there, when `quantity` reaches 0, together with the position's
   `position_high_water` marks.
 - **Fills.** A sell reads cost basis and open date from the row its own write
@@ -145,6 +145,45 @@ in `system_settings` (`data_migration.reserved_quantity`). See ADR-020 and
 `docs/deployment.md` → *Releases that convert data*. Sells that filled from an
 order before v1.5.0 keep the zero realized P&L they were recorded with.
 
+### Cash and what an open order holds
+
+`game_players.cash_balance` is the cash a player can spend now. ADR-021 gives it
+one writer, `services/cash.ts`, as ADR-020 does for holdings:
+
+- **Relative, guarded writes.** `debitCash` takes an amount only where the
+  balance still covers it (`INSUFFICIENT_FUNDS` otherwise), `creditCash` adds
+  one; both run inside the caller's transaction. The absolute writes are
+  `resetGameCash` (`GameLifecycle.reset`, which deletes the players' trades and
+  holdings in the same transaction) and `setCashBalance` (the admin's chosen
+  balance). A seat's starting balance is part of the insert that creates it.
+- **What an open order holds** moves through `services/order-reservation.ts`. A
+  resting buy takes its `reservedCash` out of the balance at placement, a resting
+  sell raises the holding's `reserved_quantity`; a bracket's take-profit and
+  stop-loss legs take nothing. `reserveForOrder` runs right after the order's
+  insert, on the row it returned, so it debits the stored figure (rounded to the
+  cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
+  `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
+  order reserved, so a fill below the reserved price refunds the difference.
+- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
+  take the cash row, then the holding, then the existing `trades` row being
+  flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,
+  then the holdings, then resets the cash, so on Postgres it can deadlock with a
+  concurrent fill in that game (one transaction is aborted; no money moves).
+- **Test invariant.** `expectCashInvariant` replays a player's balance from the
+  starting cash, executed trades and open buys after the order and admin tests.
+
+**Admin trade edits.** `POST /admin/trades/:id/reverse` undoes an executed
+trade's cash and shares (`reverseFill`); `PATCH /admin/trades/:id/price` moves
+cash by the price difference and, for a buy, re-derives the holding's average
+cost by replaying the position's executed trades at the new price. Both read
+the balance and holding inside their transaction and are guarded on the trade's
+status and price, so a reversal and an edit that race cannot both apply: the
+loser answers 409 `race_lost`. A buy edit on a holding that is not what its
+trades replay to (an admin share grant or removal, or a cost basis from before
+v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
+achievements are not re-derived, nor is the average after a reversal (*Known
+Gaps*).
+
 ### Pricing a holding
 
 A position always has a carrying value, but a number is only called a price if
@@ -169,12 +208,19 @@ contract.
 
 **The position view** (`frontend/src/lib/positionView.ts`, hook
 `hooks/usePositionView.ts`) is the one place the frontend joins a holding with
-prices. Precedence: the symbol's live WebSocket tick, then the REST quote, then
-REST details, then the holding's server price — the last only when the server
-quoted it. Each source carries its own staleness, so `delayed` follows whichever
-won. The result is a `MarketPrice | null` and a `Position` that is either
-`valuedAt: 'market'` (with P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller
-cannot trade on a carrying value without a type error or an explicit null check.
+prices. Of the market-price sources — the symbol's live WebSocket tick, the REST
+quote and REST details — the one this browser observed most recently wins: a
+tick's time is when `liveStore` applied the frame (`observedAt`), a query's is
+its `dataUpdatedAt`, and server timestamps are never compared with client ones.
+Ties, and sources passed without a time (which count as oldest), fall back to
+the order tick, quote, details. This matters while the game socket is down: the
+store keeps its last tick through a reconnect, and a quote refetched since then
+must not lose to it. Only when none of the three holds a price does the
+holding's server price count, and only when the server quoted it. Each source
+carries its own staleness, so `delayed` follows whichever won. The result is a
+`MarketPrice | null` and a `Position` that is either `valuedAt: 'market'` (with
+P&L) or `valuedAt: 'cost'` (P&L `null`), so a caller cannot trade on a carrying
+value without a type error or an explicit null check.
 The holdings rail, the arena quote strip and portfolio total, the quote window,
 the trade dialog and the admin portfolio view all read prices through it.
 
@@ -388,9 +434,10 @@ Every abuse control is a **limit** with a key (`LimitKey`, `packages/shared/src/
 - Trades, cancels and code lookups: `@fastify/rate-limit`, keyed per user, sized by the resolver (`rateLimitFor`). The two cancel routes share one `app.rateLimit` handler, so they draw on one budget.
 - API requests: the in-memory `UsageTracker`, from a global `preHandler`.
 - `subscribe` frames: a per-user `SlidingWindowCounter` inside the `/games/:id/live` route, shared across that user's sockets.
-- Quotas and the game/watchlist caps: `limits.enforcer.enforce(...)`, counting the real rows (`limits/quota-counts.ts`).
-- Stock analyses: `limits.enforcer.enforceFor(...)` over the user's `ok` rows in `stock_analyses`. It runs with no transaction, while the user is marked busy for the whole generation (ADR-019).
-- Open orders: `assertOpenOrderCapacity` inside the order's transaction, with the resolver's max, on both the working and the pending path.
+- Every key has one entry in `LIMIT_COUNTS` (`limits/quota-counts.ts`) saying how it is counted. Enforcement and the admin usage figure both read it, so they cannot drift apart.
+- Quotas and the game/watchlist caps: `limits.enforcer.enforceCount(request, key, reader, ids)`, which counts the real rows through the key's entry and takes `Retry-After` from the oldest row still in the window. The watchlist caps count and insert under a per-user `KeyedLock`, as registration does per address. Game create and join are enforced just before the insert, with no lock (one user racing their own requests can overshoot by one).
+- Stock analyses: `limits.enforcer.enforceCountFor(...)` over the user's `ok` rows in `stock_analyses`. It runs with no transaction, while the user is marked busy for the whole generation (ADR-019).
+- Open orders: `assertOpenOrderCapacity` inside the order's transaction, with the resolver's max, on both the working and the pending path. It counts through the `openOrders` entry but checks `open + rows to insert`, because a bracket inserts three.
 - Sockets: `admitConnection` (`ws/limits.ts`) against both live registries at upgrade.
 
 **How a refusal looks:**
@@ -420,7 +467,7 @@ The first three are checked on `POST /games` (400 `{ error }`, an input error ra
   - the top consumers over 24 h or 7 d, by requests or by denials
   - every active override
 - Each user's admin page has a "Limits & usage" card:
-  - effective limit, basis, and usage. `used` is null where it cannot be attributed to the user: the plugin-backed rates (trades, cancels, code lookups), `wsSubscribes`, and the per-IP registration quota. `apiRequests` is the only rate with a value.
+  - effective limit, basis, and usage. `used` is the count enforcement reads (`usedBy`), one query per key. A per-game or per-list cap shows its fullest scope, and open orders count only games still running, since an ended game refuses every order. `used` is null where no count can be read: the plugin-backed rates (trades, cancels, code lookups), `wsSubscribes`, and the per-IP registration quota for an account with no recorded registration address. `apiRequests` is the only rate with a value.
   - the override editor
   - the registration IP, with the other accounts registered from it
   - 7-day request volume by route
@@ -611,6 +658,45 @@ triggers anything, so the window is what is left of one tick: a game whose end
 falls between the sweep and the fills in that same tick can still fill then.
 The `fill-ignores-end-date` CodeQL warnings stay open for this. Bounding the
 fill queries by `games.endDate` would close it.
+
+### Admin trade edits leave statistics and achievements as they were
+
+`TODO(admin-trade-edit-derived-values)`. `POST /admin/trades/:id/reverse` and
+`PATCH /admin/trades/:id/price` move cash and shares and, for a buy price edit,
+re-derive the holding's average cost (*Cash and what an open order holds*).
+Three derived things are not brought back in line:
+
+- **`game_player_stats`.** The trade counts, volume, realized P&L, win/loss
+  counts, streaks, extremes and per-day counters are accumulated once per fill
+  and never rebuilt. A reversed sell of 10 bought at 90 and sold at 150 still
+  counts 2 trades, 2,400 of volume and 600 of realized P&L; editing that sell
+  to 130 and the buy to 100 still shows 600 where 300 is right. There is no
+  recompute to call: the trade row does not store a sell's realized P&L, the
+  streaks and extremes cannot be decremented, and a rebuild from trades would
+  also rewrite the zero P&L that pre-v1.5.0 order fills deliberately keep
+  (ADR-020). The fix is a per-player rebuild that replays executed trades
+  through the same arithmetic as `applyTradeStats` / `applyPositionCloseStats`,
+  run in the admin action's transaction, with an owner decision on whether old
+  fills may be re-scored.
+- **Average cost after a reversal.** Reversing one buy of a multi-lot position
+  leaves its price in the average (10 @ 100 + 10 @ 200, second reversed: 150
+  where 100 is right), and reversing a sell that closed a position re-opens it
+  at the sale price. Such a position no longer replays to its stored average,
+  so every later buy price edit on it is refused with `holding_history_mismatch`
+  and nothing an admin can do clears that. `repriceBuyInHolding`'s replay would
+  serve here too, but a reversal can leave a history the replay cannot order (a
+  sell earlier than any remaining buy), which needs its own refusal.
+- **Fills in the same millisecond.** The replay orders fills by `executedAt`,
+  then `placedAt`, then id. Two fills of one position that tie on both times
+  may replay in the wrong order; the check against the stored holding then
+  refuses the edit rather than write a wrong cost.
+- **Achievements.** Unlocks are permanent and progress counters only
+  increase, so a reversed or re-priced trade keeps any achievement it earned
+  (`first-sale`, the realized-P&L and streak achievements), and stale stats
+  can unlock more later.
+
+The skipped tests in `tests/routes/admin/trade-edit-derived-values.test.ts`
+state the expected values.
 
 ### The status sweep scans the games table
 

@@ -208,6 +208,13 @@ export async function buildApp(
   app.addHook('onClose', async () => {
     stopAnalytics();
   });
+  // Workers, routes and services emit without awaiting, so a handler's database
+  // work can outlive whatever emitted it. Added after the two subscriber hooks
+  // above, so it runs before them: their handlers finish while still subscribed,
+  // and before the caller closes the database.
+  app.addHook('onClose', async () => {
+    await bus.drain();
+  });
 
   // Fan ticker-tape config changes out to every connected /ws/live client so
   // the frontend can invalidate its cached symbol list without polling.
@@ -262,7 +269,7 @@ export async function buildApp(
   // Registered here, started together below, and stopped from one onClose hook
   // in reverse order. That hook is added after every other one in this
   // function, and Fastify runs onClose hooks last-added first, so every loop has
-  // drained before the bus subscribers and the analysis service stop.
+  // finished before the analysis service stops and the bus drains.
   const background = new BackgroundWork({ enabled: !disablePoller });
   app.decorate('backgroundWork', background);
 

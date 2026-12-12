@@ -120,7 +120,7 @@ WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 | `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | Holds (the creator seat is inserted in the game's transaction, in `GameLifecycle.create`) |
 | `open-order-cap-missing` | Working/pending inserts sit behind `assertOpenOrderCapacity` (the resolved `openOrders` limit) | Holds |
 | `direct-pending-cancel` | No update flips an open (pending or working) trade to `cancelled` outside `services/order-lifecycle.ts` (whose `cancelOpenOrder` releases cash *and* shares and cascades to bracket legs) and `services/open-order.ts` (the OCO sibling cancel; legs hold nothing) | Holds |
-| `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 8 |
+| `audit-outside-mutation-transaction` | `recordAdminAction` runs in the mutation's transaction | 6: five admin achievement routes, the admin bulk cancel (the admin trade cancel and force-execute write theirs in the change's transaction) |
 | `fill-ignores-end-date` | Fill/settle paths bound `games.endDate` or recompute status | Holds (the one sweep, `sweepOpenOrders`, bounds `games.endDate` in SQL; the pack before it reported 2, on the two loops it replaced) |
 | `valuation-adds-back-open-sells` | A valuation never adds quantity × price for open orders: an open sell's shares are still in `portfolios` (ADR-020) | Holds |
 | `portfolios-write-outside-holdings` | Every insert/update/delete on `portfolios` is in `services/holdings.ts` (or the one-time conversion) | Holds |

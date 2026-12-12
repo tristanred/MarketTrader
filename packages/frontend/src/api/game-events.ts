@@ -86,9 +86,9 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
     case 'order_placed':
       stale(tradeKeys.working(gameId));
       stale(tradeKeys.pending(gameId));
-      // The order holds cash or shares: buying power, the "N in orders"
-      // marks and the viewer's leaderboard cash all move, and the server
-      // broadcasts no leaderboard for a placement.
+      // The order holds cash or shares: buying power and the "N in orders"
+      // marks move. The standings should not — their cash counts what open
+      // orders hold — so the detail refetch only guards a server that differs.
       stale(tradeKeys.portfolio(gameId));
       stale(gameKeys.detail(gameId));
       return;

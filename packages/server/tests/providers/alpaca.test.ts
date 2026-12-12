@@ -30,3 +30,35 @@ describe('AlpacaProvider.getQuote failures', () => {
     expect(quote.price).toBe(123.45);
   });
 });
+
+describe('AlpacaProvider.getDetails failures', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reports a transport failure as PROVIDER_ERROR', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed')));
+    const err = await new AlpacaProvider('id', 'secret').getDetails('AAPL').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StockProviderError);
+    expect((err as StockProviderError).code).toBe('PROVIDER_ERROR');
+  });
+
+  it('reports an unreadable snapshot body as PROVIDER_ERROR', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response('<html>', { status: 200 })));
+    const err = await new AlpacaProvider('id', 'secret').getDetails('AAPL').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StockProviderError);
+    expect((err as StockProviderError).code).toBe('PROVIDER_ERROR');
+  });
+
+  it('still reads a well-formed snapshot', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(
+        async () => new Response(JSON.stringify({ latestTrade: { p: 123.45 }, prevDailyBar: { c: 120 } }), { status: 200 }),
+      ),
+    );
+    const details = await new AlpacaProvider('id', 'secret').getDetails('AAPL');
+    expect(details.price).toBe(123.45);
+    expect(details.previousClose).toBe(120);
+  });
+});

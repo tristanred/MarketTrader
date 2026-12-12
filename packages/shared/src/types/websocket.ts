@@ -82,9 +82,21 @@ export interface WsErrorEvent {
 }
 
 /** Union of all event shapes the server can push to a connected client. */
+/**
+ * Pushed to one player's sockets only when something other than their own
+ * trading changed their cash, holdings, orders or trade history: an admin
+ * edit, a game reset, or their removal from the game. It carries no detail —
+ * the client re-reads its own data.
+ */
+export interface WsPortfolioChangedEvent {
+  event: 'portfolio_changed';
+  data: { playerId: string };
+}
+
 export type WsServerEvent =
   | WsPriceUpdateEvent
   | WsTradeExecutedEvent
+  | WsPortfolioChangedEvent
   | WsLeaderboardUpdateEvent
   | WsOrderPlacedEvent
   | WsOrderCancelledEvent

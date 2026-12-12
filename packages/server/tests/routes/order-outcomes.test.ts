@@ -100,7 +100,9 @@ describe('order outcomes — what each transition announces', () => {
   }
 
   // Achievement unlocks also ride the game socket; they are not order outcomes.
-  const ORDER_SOCKET_EVENTS = new Set(['order_placed', 'order_cancelled', 'order_triggered', 'trade_executed', 'leaderboard_update']);
+  const ORDER_SOCKET_EVENTS = new Set([
+    'order_placed', 'order_cancelled', 'order_triggered', 'trade_executed', 'portfolio_changed', 'leaderboard_update',
+  ]);
   const ORDER_BUS_EVENTS = new Set(['trade.executed', 'holdings.changed', 'position.closed', 'snapshot.recorded']);
 
   /** Every event sent in the game, whole-game or to one player, in the order sent. */
@@ -481,6 +483,90 @@ describe('order outcomes — what each transition announces', () => {
       await tick();
       expect(socketNames(gameId)).toEqual(['order_triggered']);
       expect(settledOutcomes()).toContain('triggered');
+    });
+  });
+
+  // An admin change to a player's account reaches the player as portfolio_changed
+  // (their own sockets only) and everyone as the leaderboard it moves.
+  describe('admin adjustments', () => {
+    async function withFill() {
+      const seeded = await seedGame();
+      const res = await place(seeded.gameId, seeded.headers, { symbol: 'AAPL', direction: 'buy', quantity: 2 });
+      expect(res.statusCode, res.body).toBe(201);
+      const tradeId = res.json<{ trade: { id: string } }>().trade.id;
+      const [gp] = await db
+        .select({ id: schema.gamePlayers.id })
+        .from(schema.gamePlayers)
+        .where(eq(schema.gamePlayers.gameId, seeded.gameId));
+      await quiet();
+      clearSockets();
+      return { ...seeded, tradeId, gamePlayerId: gp!.id };
+    }
+
+    function expectAdjusted(gameId: string, userId: string) {
+      expect(socketNames(gameId)).toEqual(['portfolio_changed', 'leaderboard_update']);
+      expect(socketEvents(gameId)[0]).toEqual({ event: 'portfolio_changed', data: { playerId: userId } });
+      expect(toPlayer.mock.calls.filter(([g]) => g === gameId).map(([, to]) => to)).toEqual([userId]);
+    }
+
+    it('reversing a trade', async () => {
+      const { gameId, userId, tradeId } = await withFill();
+      const res = await app.inject({ method: 'POST', url: `/admin/trades/${tradeId}/reverse`, headers: adminHeaders });
+      expect(res.statusCode, res.body).toBe(204);
+      await quiet();
+      expectAdjusted(gameId, userId);
+    });
+
+    it('editing a fill price', async () => {
+      const { gameId, userId, tradeId } = await withFill();
+      const res = await app.inject({
+        method: 'PATCH', url: `/admin/trades/${tradeId}/price`, headers: adminHeaders, payload: { price: 140 },
+      });
+      expect(res.statusCode, res.body).toBe(204);
+      await quiet();
+      expectAdjusted(gameId, userId);
+    });
+
+    it('setting cash, adjusting holdings and wiping holdings', async () => {
+      const { gameId, userId, gamePlayerId } = await withFill();
+      const requests = [
+        { method: 'PATCH' as const, url: `/admin/players/${gamePlayerId}/cash`, payload: { cashBalance: 5000 }, status: 204 },
+        { method: 'POST' as const, url: `/admin/players/${gamePlayerId}/holdings`, payload: { symbol: 'AAPL', quantityDelta: 1 }, status: 204 },
+        { method: 'DELETE' as const, url: `/admin/players/${gamePlayerId}/holdings`, payload: undefined, status: 200 },
+      ];
+      for (const r of requests) {
+        clearSockets();
+        const res = await app.inject({ method: r.method, url: r.url, headers: adminHeaders, ...(r.payload && { payload: r.payload }) });
+        expect(res.statusCode, `${r.method} ${r.url}: ${res.body}`).toBe(r.status);
+        await quiet();
+        expectAdjusted(gameId, userId);
+      }
+    });
+
+    it('resetting the game tells every player', async () => {
+      const { gameId, userId } = await withFill();
+      const rival = await registerUser(app, `oo-rival-${rand()}`);
+      const joined = await app.inject({ method: 'POST', url: `/games/${gameId}/join`, headers: rival.headers, payload: {} });
+      expect(joined.statusCode, joined.body).toBe(201);
+      clearSockets();
+      const res = await app.inject({ method: 'POST', url: `/admin/games/${gameId}/reset?force=true`, headers: adminHeaders });
+      expect(res.statusCode, res.body).toBe(204);
+      await quiet();
+      expect(socketNames(gameId)).toEqual(['portfolio_changed', 'portfolio_changed', 'leaderboard_update']);
+      expect(toPlayer.mock.calls.filter(([g]) => g === gameId).map(([, to]) => to).sort()).toEqual([userId, rival.userId].sort());
+    });
+
+    it('removing a player tells them, and everyone gets the board without them', async () => {
+      const { gameId, userId, gamePlayerId } = await withFill();
+      const res = await app.inject({
+        method: 'DELETE', url: `/admin/games/${gameId}/players/${gamePlayerId}`, headers: adminHeaders,
+      });
+      expect(res.statusCode, res.body).toBe(204);
+      await quiet();
+      expectAdjusted(gameId, userId);
+      const board = socketEvents(gameId)[1];
+      expect(board).toMatchObject({ event: 'leaderboard_update' });
+      expect(board!.event === 'leaderboard_update' && board!.data.map((e) => e.playerId)).not.toContain(userId);
     });
   });
 });

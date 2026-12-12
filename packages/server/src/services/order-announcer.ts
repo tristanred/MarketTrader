@@ -18,14 +18,18 @@ const DEFAULT_LEADERBOARD_THROTTLE_MS = 1_000;
 const PLAYER_CACHE_MAX = 5_000;
 
 /**
- * A committed order transition, as {@link OrderAnnouncer.announce} takes it.
- * Each cancelled order carries the reason stored on its row, sent to clients as is.
+ * A committed order transition, or an admin change to players' accounts, as
+ * {@link OrderAnnouncer.announce} takes it. Each cancelled order carries the
+ * reason stored on its row, sent to clients as is. `adjusted` names players by
+ * gamePlayerId; `removed` names one whose row is already gone.
  */
 export type OrderOutcome =
   | { kind: 'placed'; gamePlayerId: string; orders: readonly (WorkingOrder | PendingTrade)[] }
   | { kind: 'filled'; result: ExecuteTradeResult; origin: TradeOrigin }
   | { kind: 'cancelled'; orders: readonly CancelledOrder[] }
-  | { kind: 'triggered'; gamePlayerId: string; tradeId: string; triggerPrice: number };
+  | { kind: 'triggered'; gamePlayerId: string; tradeId: string; triggerPrice: number }
+  | { kind: 'adjusted'; gamePlayerIds: readonly string[] }
+  | { kind: 'removed'; gameId: string; userId: string };
 
 /** What {@link OrderAnnouncer} announces through. Without a registry nothing reaches sockets; without a bus nothing reaches the domain. */
 export interface OrderAnnouncerDeps {
@@ -53,9 +57,10 @@ interface Board {
 /**
  * Everything that follows a committed order transition, in one place: the
  * socket event, the domain events on the bus, and — after a fill — a snapshot
- * and a `leaderboard_update`, in that order after `trade_executed`. Order
- * events and `trade_executed` go only to the sockets of the player who owns
- * the order; `leaderboard_update` goes to the whole game.
+ * and a `leaderboard_update`, in that order after `trade_executed`. An admin
+ * adjustment sends `portfolio_changed`, then the same refresh. Order events,
+ * `trade_executed` and `portfolio_changed` go only to the sockets of the
+ * player concerned; `leaderboard_update` goes to the whole game.
  *
  * One instance per app, shared by the trade routes, the admin routes and the
  * pending-orders worker, so they share one leaderboard throttle per game. The
@@ -81,7 +86,7 @@ export class OrderAnnouncer {
 
   /**
    * Announces outcomes in order, then asks for one leaderboard refresh per game
-   * a fill touched. Resolves once their socket and bus events are out; the
+   * a fill or an adjustment touched. Resolves once their socket and bus events are out; the
    * follow-on work (holdings events, the refresh) carries on behind it —
    * {@link settled} waits for what has started. Never rejects: a failure is
    * logged at error, because the transition it describes has already committed.
@@ -124,6 +129,17 @@ export class OrderAnnouncer {
       }
       return;
     }
+    if (outcome.kind === 'removed') {
+      this.announceAdjusted(outcome, touched);
+      return;
+    }
+    if (outcome.kind === 'adjusted') {
+      for (const gamePlayerId of outcome.gamePlayerIds) {
+        const player = await this.playerOf(gamePlayerId);
+        if (player) this.announceAdjusted(player, touched);
+      }
+      return;
+    }
     const gamePlayerId = outcome.kind === 'filled' ? outcome.result.trade.gamePlayerId : outcome.gamePlayerId;
     const player = await this.playerOf(gamePlayerId);
     // Deleted with its game between the commit and here: nobody is left to tell.
@@ -146,6 +162,14 @@ export class OrderAnnouncer {
         touched.add(player.gameId);
         return;
     }
+  }
+
+  private announceAdjusted(player: { gameId: string; userId: string }, touched: Set<string>): void {
+    this.deps.registry?.sendToPlayer(player.gameId, player.userId, {
+      event: 'portfolio_changed',
+      data: { playerId: player.userId },
+    });
+    touched.add(player.gameId);
   }
 
   private announceFill(

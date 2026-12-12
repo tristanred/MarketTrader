@@ -26,7 +26,7 @@ export type GameRecord = { id: string; startDate: string; endDate: string; statu
 /**
  * What a {@link GameLifecycle} needs. The bus is not optional: a transition
  * without it loses its effects. `config` supplies the live `GAME_MAX_PLAYERS`.
- * Without `announcer`, the orders a game's end cancels reach no socket.
+ * Without `announcer`, neither the orders a game's end cancels nor a reset reach any socket.
  */
 export interface GameLifecycleDeps {
   db: Db;
@@ -336,6 +336,7 @@ export class GameLifecycle {
    * starting cash, audited in the same transaction; `has_dependents` when trades
    * exist unless `force`. Status, snapshots, stats and achievements are kept, so
    * an ended game stays ended and its finale is neither undone nor re-run.
+   * Each player is then sent `portfolio_changed` and the game a fresh leaderboard.
    */
   async reset(adminId: string, gameId: string, force: boolean): Promise<ResetResult> {
     const { db } = this;
@@ -351,7 +352,7 @@ export class GameLifecycle {
     const tradeCount = Number(tradesRow[0]?.c ?? 0);
     if (!force && tradeCount > 0) return { kind: 'has_dependents', executedTrades: tradeCount };
 
-    await db.transaction(async (tx) => {
+    const resetPlayers = await db.transaction(async (tx) => {
       const playerRows = await tx.select({ id: gamePlayers.id }).from(gamePlayers).where(eq(gamePlayers.gameId, gameId));
       const playerIds = playerRows.map((p) => p.id);
       if (playerIds.length > 0) {
@@ -366,7 +367,9 @@ export class GameLifecycle {
         targetId: gameId,
         metadata: { wipedTrades: tradeCount, playerCount: playerIds.length, force },
       });
+      return playerIds;
     });
+    await this.announcer?.announce({ kind: 'adjusted', gamePlayerIds: resetPlayers });
     return { kind: 'reset' };
   }
 

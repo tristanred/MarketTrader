@@ -42,7 +42,7 @@ export function adminRoutes(
   return async function (app: FastifyInstance): Promise<void> {
     await app.register(adminUsersRoutes(db));
     await app.register(adminGamesRoutes(db, lifecycle, announcer));
-    await app.register(adminPortfoliosRoutes(db, provider));
+    await app.register(adminPortfoliosRoutes(db, provider, announcer));
     await app.register(adminTradesRoutes(db, provider, announcer));
     await app.register(adminSystemRoutes(db, systemSettings));
     await app.register(adminConfigRoutes(configOverrides));

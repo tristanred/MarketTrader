@@ -203,6 +203,22 @@ describe('applyGameEvent', () => {
     });
   });
 
+  describe('portfolio_changed', () => {
+    it("refreshes all of the viewer's own data: an admin or a reset changed it", () => {
+      expect(staleAfter({ event: 'portfolio_changed', data: by(ME) })).toEqual([
+        'detail',
+        'history',
+        'pending',
+        'portfolio',
+        'working',
+      ]);
+    });
+
+    it("is ignored when it names someone else (the server sends it only to its player)", () => {
+      expect(staleAfter({ event: 'portfolio_changed', data: by(THEM) })).toEqual([]);
+    });
+  });
+
   it("achievement_unlocked refreshes this game's feed and every player's view of it", () => {
     expect(staleAfter({ event: 'achievement_unlocked' })).toEqual(['achievementsFeed', 'achievementsMine']);
   });

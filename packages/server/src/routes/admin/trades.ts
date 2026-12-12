@@ -282,6 +282,7 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
         throw err;
       }
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [trade.gamePlayerId] });
       return reply.status(204).send();
     });
 
@@ -366,6 +367,7 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
         throw err;
       }
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [trade.gamePlayerId] });
       return reply.status(204).send();
     });
   };

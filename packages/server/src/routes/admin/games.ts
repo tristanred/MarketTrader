@@ -331,6 +331,8 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: Or
         });
       });
 
+      // The row is gone, so the announcer is told who it belonged to.
+      await announcer.announce({ kind: 'removed', gameId: id, userId: existing.userId });
       return reply.status(204).send();
     });
 

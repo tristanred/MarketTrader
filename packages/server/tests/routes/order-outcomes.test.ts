@@ -556,6 +556,33 @@ describe('order outcomes — what each transition announces', () => {
       expect(toPlayer.mock.calls.filter(([g]) => g === gameId).map(([, to]) => to).sort()).toEqual([userId, rival.userId].sort());
     });
 
+    // The finale is not re-run: a game that is not active gets the board, but
+    // no snapshot row and no snapshot.recorded (which drives day-counter and
+    // rank achievements).
+    it('an adjustment in an ended game refreshes the board without recording a snapshot', async () => {
+      const { gameId, userId, gamePlayerId } = await withFill();
+      const ended = await app.inject({
+        method: 'POST', url: `/admin/games/${gameId}/status`, headers: adminHeaders, payload: { status: 'ended' },
+      });
+      expect(ended.statusCode, ended.body).toBe(204);
+      await quiet();
+      const snapshots = async () =>
+        (await db.select().from(schema.portfolioSnapshots).where(eq(schema.portfolioSnapshots.gameId, gameId))).length;
+      const before = await snapshots();
+      clearSockets();
+      emit.mockClear();
+
+      const res = await app.inject({
+        method: 'PATCH', url: `/admin/players/${gamePlayerId}/cash`, headers: adminHeaders, payload: { cashBalance: 5000 },
+      });
+      expect(res.statusCode, res.body).toBe(204);
+      await quiet();
+
+      expectAdjusted(gameId, userId);
+      expect(await snapshots()).toBe(before);
+      expect(busNames(gameId)).not.toContain('snapshot.recorded');
+    });
+
     it('removing a player tells them, and everyone gets the board without them', async () => {
       const { gameId, userId, gamePlayerId } = await withFill();
       const res = await app.inject({

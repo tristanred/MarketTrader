@@ -11,6 +11,7 @@ import type { ExecuteTradeResult } from './trade.js';
 import type { CancelledOrder } from './order-lifecycle.js';
 import { emitTradeEvents } from './trade-emit.js';
 import { recordSnapshot } from './portfolio-snapshot.js';
+import { computeLeaderboard } from './leaderboard.js';
 
 const DEFAULT_LEADERBOARD_THROTTLE_MS = 1_000;
 // game_player → (game, user) never changes once written, so entries are never
@@ -66,7 +67,8 @@ interface Board {
  * pending-orders worker, so they share one leaderboard throttle per game. The
  * throttle defers rather than drops: a fill inside the window gets a refresh at
  * its end, so the last fill of a burst is always on the leaderboard. A
- * deferred refresh is a timer, never something a caller waits on.
+ * deferred refresh is a timer, never something a caller waits on. A refresh
+ * records a snapshot only in an active game; otherwise it only broadcasts.
  */
 export class OrderAnnouncer {
   private readonly players = new Map<string, { gameId: string; userId: string }>();
@@ -293,11 +295,22 @@ export class OrderAnnouncer {
   }
 
   private async runRefresh(gameId: string): Promise<void> {
+    const { db, bus, registry } = this.deps;
     try {
-      // recordSnapshot computes the leaderboard once and returns it, so the
-      // broadcast below costs no second query.
-      const entries = await recordSnapshot(this.deps.db, gameId, this.deps.bus);
-      this.deps.registry?.broadcast(gameId, { event: 'leaderboard_update', data: entries });
+      const [game] = await db
+        .select({ status: schema.games.status })
+        .from(schema.games)
+        .where(eq(schema.games.id, gameId))
+        .limit(1);
+      if (!game) return;
+      // Snapshots belong to active games, as in the snapshot worker: an admin
+      // edit after the end must not add a post-finale point or re-run the
+      // day-counter and rank stats a snapshot drives. recordSnapshot computes
+      // the leaderboard once and returns it, so the broadcast costs no second query.
+      const entries = game.status === 'active'
+        ? await recordSnapshot(db, gameId, bus)
+        : await computeLeaderboard(db, gameId);
+      registry?.broadcast(gameId, { event: 'leaderboard_update', data: entries });
     } catch (err) {
       this.deps.logger?.error({ err, gameId }, 'leaderboard refresh failed');
     }

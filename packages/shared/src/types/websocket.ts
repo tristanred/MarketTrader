@@ -1,7 +1,7 @@
 import type { LimitKey } from './limits.js';
 import type { StockQuote } from './stock.js';
 import type { LeaderboardEntry } from './game.js';
-import type { TradeDirection, WorkingOrder } from './player.js';
+import type { PendingTrade, TradeDirection, WorkingOrder } from './player.js';
 import type { IndexQuote } from './system-settings.js';
 import type { WsAchievementUnlockedEvent } from './achievement.js';
 
@@ -34,10 +34,13 @@ export interface WsLeaderboardUpdateEvent {
   data: LeaderboardEntry[];
 }
 
-/** Pushed to the owner's sockets only when a limit/stop/bracket order is placed and starts resting. */
+/**
+ * Pushed to the owner's sockets only when an order starts resting (a limit,
+ * stop or bracket {@link WorkingOrder}) or is queued for the open ({@link PendingTrade}).
+ */
 export interface WsOrderPlacedEvent {
   event: 'order_placed';
-  data: { playerId: string; order: WorkingOrder };
+  data: { playerId: string; order: WorkingOrder | PendingTrade };
 }
 
 /**

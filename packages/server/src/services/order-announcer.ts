@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
-import type { TradeDirection, WorkingOrder } from '@markettrader/shared';
+import type { PendingTrade, TradeDirection, WorkingOrder } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
@@ -22,7 +22,7 @@ const PLAYER_CACHE_MAX = 5_000;
  * Each cancelled order carries the reason stored on its row, sent to clients as is.
  */
 export type OrderOutcome =
-  | { kind: 'placed'; gamePlayerId: string; orders: readonly WorkingOrder[] }
+  | { kind: 'placed'; gamePlayerId: string; orders: readonly (WorkingOrder | PendingTrade)[] }
   | { kind: 'filled'; result: ExecuteTradeResult; origin: TradeOrigin }
   | { kind: 'cancelled'; orders: readonly CancelledOrder[] }
   | { kind: 'triggered'; gamePlayerId: string; tradeId: string; triggerPrice: number };

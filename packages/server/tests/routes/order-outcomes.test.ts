@@ -165,21 +165,24 @@ describe('order outcomes — what each transition announces', () => {
   }
 
   describe('placed', () => {
-    it('a working order sends order_placed and refreshes nothing', async () => {
-      const { gameId, headers } = await seedGame();
+    it('a working order sends order_placed to its owner and refreshes nothing', async () => {
+      const { gameId, headers, userId } = await seedGame();
       await placeRestingLimit(gameId, headers);
       await quiet();
       expect(socketNames(gameId)).toEqual(['order_placed']);
       expect(busNames(gameId)).toEqual([]);
-      // Game-wide, with the whole resting order: every rival sees its price.
+      expect(toPlayer.mock.calls.map(([g, to]) => [g, to])).toEqual([[gameId, userId]]);
       expect(socketEvents(gameId)[0]).toMatchObject({ data: { order: { limitPrice: 100, reservedCash: 100 } } });
     });
 
-    it('a pending order announces nothing (gap 1 — order_placed carries a WorkingOrder)', async () => {
-      const { gameId, headers } = await seedGame();
-      await placePending(gameId, headers);
+    it('a queued order sends order_placed to its owner and refreshes nothing', async () => {
+      const { gameId, headers, userId } = await seedGame();
+      const pendingId = await placePending(gameId, headers);
       await quiet();
-      expect(socketNames(gameId)).toEqual([]);
+      expect(socketNames(gameId)).toEqual(['order_placed']);
+      expect(busNames(gameId)).toEqual([]);
+      expect(toPlayer.mock.calls.map(([g, to]) => [g, to])).toEqual([[gameId, userId]]);
+      expect(socketEvents(gameId)[0]).toMatchObject({ data: { playerId: userId, order: { id: pendingId, reservedPrice: 150 } } });
     });
   });
 
@@ -211,6 +214,7 @@ describe('order outcomes — what each transition announces', () => {
     it('a settle fill does the same, and meters filled', async () => {
       const { gameId, headers } = await seedGame();
       await placePending(gameId, headers);
+      clearSockets();
       await tick();
       expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
       expect(busNames(gameId)).toEqual(
@@ -254,6 +258,7 @@ describe('order outcomes — what each transition announces', () => {
     it('a player cancelling a pending order sends order_cancelled', async () => {
       const { gameId, headers } = await seedGame();
       const pendingId = await placePending(gameId, headers);
+      clearSockets();
       const res = await app.inject({ method: 'DELETE', url: `/games/${gameId}/trades/pending/${pendingId}`, headers });
       expect(res.statusCode).toBe(204);
       expect(socketEvents(gameId)).toEqual([
@@ -387,6 +392,7 @@ describe('order outcomes — what each transition announces', () => {
     it('a pending order cancelled at settle sends order_cancelled and meters cancelled', async () => {
       const { gameId, headers } = await seedGame();
       const pendingId = await placePending(gameId, headers, 60);
+      clearSockets();
       provider.setQuote('AAPL', { price: 200 });
       await tick();
       const [row] = await db.select().from(schema.trades).where(eq(schema.trades.id, pendingId));

@@ -339,6 +339,7 @@ export function tradingRoutes(
                 reservedPrice: reservedQuote.price,
                 openOrderLimit,
               });
+              await announcer.announce({ kind: 'placed', gamePlayerId: gamePlayer.id, orders: [pending] });
               return reply.status(202).send({ pending });
             } catch (err) {
               if (err instanceof TradeError) {

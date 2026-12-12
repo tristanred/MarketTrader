@@ -99,6 +99,9 @@ describe('runPendingOrdersTick — announcements', () => {
       broadcast: (gameId: string, event: WsServerEvent) => {
         if (gameId === game!.id) sent.push(event);
       },
+      sendToPlayer: (gameId: string, _userId: string, event: WsServerEvent) => {
+        if (gameId === game!.id) sent.push(event);
+      },
     } as unknown as GameClientRegistry;
     const bus = new EventBus();
     const executed: Array<{ tradeId: string; origin: string }> = [];
@@ -214,6 +217,9 @@ describe('runPendingOrdersTick — announcements', () => {
     const sent: WsServerEvent[] = [];
     const registry = {
       broadcast: (g: string, event: WsServerEvent) => {
+        if (g === gameId) sent.push(event);
+      },
+      sendToPlayer: (g: string, _userId: string, event: WsServerEvent) => {
         if (g === gameId) sent.push(event);
       },
     } as unknown as GameClientRegistry;

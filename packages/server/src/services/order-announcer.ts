@@ -52,8 +52,9 @@ interface Board {
 
 /**
  * Everything that follows a committed order transition, in one place: the
- * game's socket event, the domain events on the bus, and — after a fill — a
- * snapshot and a `leaderboard_update`, in that order after `trade_executed`.
+ * socket event, the domain events on the bus, and — after a fill — a snapshot
+ * and a `leaderboard_update`, in that order after `trade_executed`. An order
+ * event goes only to the sockets of the player who owns the order.
  *
  * One instance per app, shared by the trade routes, the admin routes and the
  * pending-orders worker, so they share one leaderboard throttle per game. The
@@ -115,7 +116,7 @@ export class OrderAnnouncer {
       for (const order of outcome.orders) {
         const player = await this.playerOf(order.gamePlayerId);
         if (!player) continue;
-        registry?.broadcast(player.gameId, {
+        registry?.sendToPlayer(player.gameId, player.userId, {
           event: 'order_cancelled',
           data: { playerId: player.userId, tradeId: order.tradeId, reason: order.reason },
         });
@@ -130,11 +131,11 @@ export class OrderAnnouncer {
     switch (outcome.kind) {
       case 'placed':
         for (const order of outcome.orders) {
-          registry?.broadcast(player.gameId, { event: 'order_placed', data: { playerId: player.userId, order } });
+          registry?.sendToPlayer(player.gameId, player.userId, { event: 'order_placed', data: { playerId: player.userId, order } });
         }
         return;
       case 'triggered':
-        registry?.broadcast(player.gameId, {
+        registry?.sendToPlayer(player.gameId, player.userId, {
           event: 'order_triggered',
           data: { playerId: player.userId, tradeId: outcome.tradeId, triggerPrice: outcome.triggerPrice },
         });

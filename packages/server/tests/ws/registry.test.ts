@@ -58,6 +58,23 @@ describe('GameClientRegistry', () => {
     expect(JSON.parse(messages[0]!)).toMatchObject({ event: 'leaderboard_update' });
   });
 
+  it('sendToPlayer reaches every OPEN socket of that user in that game, and no other socket', () => {
+    const got: Record<string, string[]> = {};
+    const socket = (name: string, readyState = 1) =>
+      ({ readyState, send: (m: string) => (got[name] ??= []).push(m) }) as unknown as WebSocket;
+    registry.add('game-1', 'owner', socket('owner-tab-1'));
+    registry.add('game-1', 'owner', socket('owner-tab-2'));
+    registry.add('game-1', 'owner', socket('owner-closed', 3));
+    registry.add('game-1', 'rival', socket('rival'));
+    registry.add('game-2', 'owner', socket('owner-other-game'));
+
+    registry.sendToPlayer('game-1', 'owner', {
+      event: 'order_cancelled', data: { playerId: 'owner', tradeId: 't', reason: 'USER_CANCELLED' },
+    });
+
+    expect(Object.keys(got).sort()).toEqual(['owner-tab-1', 'owner-tab-2']);
+  });
+
   it('broadcastFiltered sends only to clients subscribed to the symbols', () => {
     const messages1: string[] = [];
     const messages2: string[] = [];

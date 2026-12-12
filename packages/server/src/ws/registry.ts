@@ -87,6 +87,21 @@ export class GameClientRegistry {
   }
 
   /**
+   * Sends an event to the OPEN sockets `userId` holds in one game, and to no
+   * other socket. Everything about one player's orders goes this way.
+   */
+  sendToPlayer(gameId: string, userId: string, event: WsServerEvent): void {
+    const clients = this.games.get(gameId);
+    if (!clients) return;
+    let payload: string | undefined;
+    for (const [socket, entry] of clients) {
+      if (entry.playerId !== userId || socket.readyState !== 1 /* OPEN */) continue;
+      payload ??= JSON.stringify(event);
+      try { socket.send(payload); } catch { /* socket closed between check and send */ }
+    }
+  }
+
+  /**
    * Sends one event to a single socket — used for unicast replay on connect.
    * Silently skips sockets in a non-OPEN state, matching {@link broadcast}'s
    * fail-soft posture.

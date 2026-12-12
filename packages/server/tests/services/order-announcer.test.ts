@@ -11,13 +11,17 @@ import { GameClientRegistry } from '../../src/ws/registry.js';
 import { executeTrade } from '../../src/services/trade.js';
 import { OrderAnnouncer, type OrderAnnouncerDeps } from '../../src/services/order-announcer.js';
 
-/** Records every broadcast instead of writing to sockets. */
+/** Records every send instead of writing to sockets; `to` is the user for a send to one player. */
 class RecordingRegistry extends GameClientRegistry {
-  readonly sent: Array<{ gameId: string; event: WsServerEvent }> = [];
+  readonly sent: Array<{ gameId: string; to?: string; event: WsServerEvent }> = [];
   failOn: string | null = null;
   override broadcast(gameId: string, event: WsServerEvent): void {
     if (event.event === this.failOn) throw new Error(`broadcast of ${event.event} failed`);
     this.sent.push({ gameId, event });
+  }
+  override sendToPlayer(gameId: string, userId: string, event: WsServerEvent): void {
+    if (event.event === this.failOn) throw new Error(`send of ${event.event} failed`);
+    this.sent.push({ gameId, to: userId, event });
   }
   names(): string[] {
     return this.sent.map((s) => s.event.event);
@@ -82,17 +86,17 @@ function setup(overrides: Partial<OrderAnnouncerDeps> = {}) {
 }
 
 describe('OrderAnnouncer', () => {
-  it('announces a placement as one order_placed per order, naming the user', async () => {
+  it('announces a placement as one order_placed per order, to the owner only', async () => {
     const { announcer, registry, gamePlayerId, gameId, userId } = await setup();
     const orders = [{ id: 'a' }, { id: 'b' }] as WorkingOrder[];
     await announcer.announce({ kind: 'placed', gamePlayerId, orders });
     expect(registry.sent).toEqual([
-      { gameId, event: { event: 'order_placed', data: { playerId: userId, order: orders[0] } } },
-      { gameId, event: { event: 'order_placed', data: { playerId: userId, order: orders[1] } } },
+      { gameId, to: userId, event: { event: 'order_placed', data: { playerId: userId, order: orders[0] } } },
+      { gameId, to: userId, event: { event: 'order_placed', data: { playerId: userId, order: orders[1] } } },
     ]);
   });
 
-  it('announces a cancel as one order_cancelled per order, each with its own reason', async () => {
+  it('announces a cancel as one order_cancelled per order, each with its own reason, to the owner only', async () => {
     const { announcer, registry, gamePlayerId, userId } = await setup();
     await announcer.announce({
       kind: 'cancelled',
@@ -101,17 +105,18 @@ describe('OrderAnnouncer', () => {
         { tradeId: 'b', gamePlayerId, reason: 'PARENT_CANCELLED' },
       ],
     });
+    expect(registry.sent.map((s) => s.to)).toEqual([userId, userId]);
     expect(registry.sent.map((s) => s.event)).toEqual([
       { event: 'order_cancelled', data: { playerId: userId, tradeId: 'a', reason: 'admin_cancel' } },
       { event: 'order_cancelled', data: { playerId: userId, tradeId: 'b', reason: 'PARENT_CANCELLED' } },
     ]);
   });
 
-  it('announces a trigger as order_triggered', async () => {
-    const { announcer, registry, gamePlayerId, userId } = await setup();
+  it('announces a trigger as order_triggered, to the owner only', async () => {
+    const { announcer, registry, gamePlayerId, gameId, userId } = await setup();
     await announcer.announce({ kind: 'triggered', gamePlayerId, tradeId: 'a', triggerPrice: 12 });
-    expect(registry.sent.map((s) => s.event)).toEqual([
-      { event: 'order_triggered', data: { playerId: userId, tradeId: 'a', triggerPrice: 12 } },
+    expect(registry.sent).toEqual([
+      { gameId, to: userId, event: { event: 'order_triggered', data: { playerId: userId, tradeId: 'a', triggerPrice: 12 } } },
     ]);
   });
 

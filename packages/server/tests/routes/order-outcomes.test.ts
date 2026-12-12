@@ -38,6 +38,11 @@ describe('order outcomes — what each transition announces', () => {
   let meterProvider: metricsSdk.MeterProvider;
 
   const broadcast = vi.spyOn(GameClientRegistry.prototype, 'broadcast');
+  const toPlayer = vi.spyOn(GameClientRegistry.prototype, 'sendToPlayer');
+  const clearSockets = () => {
+    broadcast.mockClear();
+    toPlayer.mockClear();
+  };
   const emit = vi.spyOn(EventBus.prototype, 'emit');
   let settled: { mock: { calls: unknown[][] }; mockClear: () => void };
 
@@ -64,7 +69,7 @@ describe('order outcomes — what each transition announces', () => {
   beforeEach(() => {
     provider.setQuote('AAPL', { price: 150 });
     marketStatus.setResult({ state: 'REGULAR' });
-    broadcast.mockClear();
+    clearSockets();
     emit.mockClear();
     settled.mockClear();
   });
@@ -98,10 +103,16 @@ describe('order outcomes — what each transition announces', () => {
   const ORDER_SOCKET_EVENTS = new Set(['order_placed', 'order_cancelled', 'order_triggered', 'trade_executed', 'leaderboard_update']);
   const ORDER_BUS_EVENTS = new Set(['trade.executed', 'holdings.changed', 'position.closed', 'snapshot.recorded']);
 
+  /** Every event sent in the game, whole-game or to one player, in the order sent. */
   function socketEvents(gameId: string): WsServerEvent[] {
-    return broadcast.mock.calls
-      .filter(([g, e]) => g === gameId && ORDER_SOCKET_EVENTS.has(e.event))
-      .map(([, e]) => e);
+    const sent = [
+      ...broadcast.mock.calls.map(([g, e], i) => ({ g, e, at: broadcast.mock.invocationCallOrder[i]! })),
+      ...toPlayer.mock.calls.map(([g, , e], i) => ({ g, e, at: toPlayer.mock.invocationCallOrder[i]! })),
+    ];
+    return sent
+      .sort((a, b) => a.at - b.at)
+      .filter(({ g, e }) => g === gameId && ORDER_SOCKET_EVENTS.has(e.event))
+      .map(({ e }) => e);
   }
   function socketNames(gameId: string): string[] {
     return socketEvents(gameId).map((e) => e.event);
@@ -187,7 +198,7 @@ describe('order outcomes — what each transition announces', () => {
     it('a trigger fill does the same, and meters filled', async () => {
       const { gameId, headers } = await seedGame();
       await placeRestingLimit(gameId, headers);
-      broadcast.mockClear();
+      clearSockets();
       provider.setQuote('AAPL', { price: 90 });
       await tick();
       expect(socketNames(gameId)).toEqual(['trade_executed', 'leaderboard_update']);
@@ -211,7 +222,7 @@ describe('order outcomes — what each transition announces', () => {
     it('an admin force-execute does the same', async () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);
-      broadcast.mockClear();
+      clearSockets();
       const res = await app.inject({
         method: 'POST', url: `/admin/trades/${tradeId}/force-execute`, headers: adminHeaders, payload: {},
       });
@@ -232,7 +243,7 @@ describe('order outcomes — what each transition announces', () => {
     it('a player cancelling a working order sends order_cancelled', async () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);
-      broadcast.mockClear();
+      clearSockets();
       const res = await app.inject({ method: 'DELETE', url: `/games/${gameId}/trades/${tradeId}`, headers });
       expect(res.statusCode).toBe(204);
       expect(socketEvents(gameId)).toEqual([
@@ -254,7 +265,7 @@ describe('order outcomes — what each transition announces', () => {
       const { gameId, headers } = await seedGame();
       const workingId = await placeRestingLimit(gameId, headers);
       const pendingId = await placePending(gameId, headers);
-      broadcast.mockClear();
+      clearSockets();
       for (const id of [workingId, pendingId]) {
         const res = await app.inject({ method: 'DELETE', url: `/admin/trades/${id}`, headers: adminHeaders });
         expect(res.statusCode).toBe(204);
@@ -268,7 +279,7 @@ describe('order outcomes — what each transition announces', () => {
       const { gameId, headers } = await seedGame();
       const workingId = await placeRestingLimit(gameId, headers);
       const pendingId = await placePending(gameId, headers);
-      broadcast.mockClear();
+      clearSockets();
       const res = await app.inject({
         method: 'POST', url: `/admin/games/${gameId}/cancel-working-orders`, headers: adminHeaders,
       });
@@ -295,7 +306,7 @@ describe('order outcomes — what each transition announces', () => {
           orderType: 'limit', timeInForce: 'gtc', limitPrice: 99,
         })
         .returning({ id: schema.trades.id });
-      broadcast.mockClear();
+      clearSockets();
       const res = await app.inject({
         method: 'POST', url: `/admin/games/${gameId}/cancel-working-orders`, headers: adminHeaders,
       });
@@ -314,7 +325,7 @@ describe('order outcomes — what each transition announces', () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);
       await db.update(schema.trades).set({ expiresAt: '2020-01-01T00:00:00.000Z' }).where(eq(schema.trades.id, tradeId));
-      broadcast.mockClear();
+      clearSockets();
       await tick();
       expect(socketEvents(gameId)).toEqual([
         { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'TIF_EXPIRED' }) },
@@ -332,7 +343,7 @@ describe('order outcomes — what each transition announces', () => {
       const ids = res.json<{ orders: Array<{ id: string }> }>().orders.map((o) => o.id);
       await db.update(schema.trades).set({ expiresAt: '2020-01-01T00:00:00.000Z' }).where(inArray(schema.trades.id, ids));
       provider.setQuote('AAPL', { price: 150 });
-      broadcast.mockClear();
+      clearSockets();
       await tick();
       const stored = await db
         .select({ tradeId: schema.trades.id, reason: schema.trades.cancelReason })
@@ -349,7 +360,7 @@ describe('order outcomes — what each transition announces', () => {
     it('ending a game announces each order it cancelled as GAME_ENDED', async () => {
       const { gameId, headers } = await seedGame();
       const tradeId = await placeRestingLimit(gameId, headers);
-      broadcast.mockClear();
+      clearSockets();
       const res = await app.inject({
         method: 'POST', url: `/admin/games/${gameId}/status`, headers: adminHeaders, payload: { status: 'ended' },
       });
@@ -366,7 +377,7 @@ describe('order outcomes — what each transition announces', () => {
       const tradeId = await placeRestingLimit(gameId, headers);
       // Ended without its finale, as after a crash between the write and the cancel.
       await db.update(schema.games).set({ status: 'ended' }).where(eq(schema.games.id, gameId));
-      broadcast.mockClear();
+      clearSockets();
       await tick();
       expect(socketEvents(gameId)).toEqual([
         { event: 'order_cancelled', data: expect.objectContaining({ tradeId, reason: 'GAME_ENDED' }) },
@@ -395,7 +406,7 @@ describe('order outcomes — what each transition announces', () => {
       expect(res.statusCode, res.body).toBe(202);
       const orders = res.json<{ orders: Array<{ id: string; bracketRole: string }> }>().orders;
       const entry = orders.find((o) => o.bracketRole === 'entry')!;
-      broadcast.mockClear();
+      clearSockets();
       provider.setQuote('AAPL', { price: 200 });
       await tick();
       const cancelled = socketEvents(gameId).flatMap((e) => (e.event === 'order_cancelled' ? [e.data] : []));
@@ -417,7 +428,7 @@ describe('order outcomes — what each transition announces', () => {
       });
       const orders = res.json<{ orders: Array<{ id: string; bracketRole: string }> }>().orders;
       await tick();
-      broadcast.mockClear();
+      clearSockets();
       provider.setQuote('AAPL', { price: 310 });
       await tick();
       const sl = orders.find((o) => o.bracketRole === 'stop_loss')!;
@@ -437,7 +448,7 @@ describe('order outcomes — what each transition announces', () => {
       await tick();
       const tp = orders.find((o) => o.bracketRole === 'take_profit')!;
       const sl = orders.find((o) => o.bracketRole === 'stop_loss')!;
-      broadcast.mockClear();
+      clearSockets();
       const forced = await app.inject({
         method: 'POST', url: `/admin/trades/${tp.id}/force-execute`, headers: adminHeaders, payload: { price: 310 },
       });
@@ -459,7 +470,7 @@ describe('order outcomes — what each transition announces', () => {
         stopPrice: 160, limitPrice: 150, timeInForce: 'gtc',
       });
       expect(res.statusCode, res.body).toBe(202);
-      broadcast.mockClear();
+      clearSockets();
       provider.setQuote('AAPL', { price: 165 });
       await tick();
       expect(socketNames(gameId)).toEqual(['order_triggered']);

@@ -131,6 +131,8 @@ describe('OrderAnnouncer', () => {
 
     await announcer.settled();
     expect(registry.names()).toEqual(['trade_executed', 'leaderboard_update']);
+    // The trade to its owner only; the board to the whole game.
+    expect(registry.sent.map((s) => s.to)).toEqual([userId, undefined]);
     expect(registry.sent[0]!.event).toEqual({
       event: 'trade_executed',
       data: { playerId: userId, symbol: 'AAPL', direction: 'buy', quantity: 1, price: 100, executedAt: result.trade.executedAt },

@@ -14,7 +14,7 @@ export interface WsPriceUpdateEvent {
   data: StockQuote[];
 }
 
-/** Pushed to all players in the game immediately after a trade is executed. */
+/** Pushed to the trader's own sockets only, immediately after their trade is executed. */
 export interface WsTradeExecutedEvent {
   event: 'trade_executed';
   data: {
@@ -34,15 +34,16 @@ export interface WsLeaderboardUpdateEvent {
   data: LeaderboardEntry[];
 }
 
-/** Pushed when a limit/stop/bracket order is placed and starts resting. */
+/** Pushed to the owner's sockets only when a limit/stop/bracket order is placed and starts resting. */
 export interface WsOrderPlacedEvent {
   event: 'order_placed';
   data: { playerId: string; order: WorkingOrder };
 }
 
 /**
- * Pushed when a working/pending order is cancelled — by user action, TIF
- * expiry, OCO sibling fill, or insufficient resources at fill time.
+ * Pushed to the owner's sockets only when a working/pending order is
+ * cancelled — by user action, TIF expiry, OCO sibling fill, a parent's cancel,
+ * the game's end, an admin, or insufficient resources at fill time.
  */
 export interface WsOrderCancelledEvent {
   event: 'order_cancelled';
@@ -50,8 +51,8 @@ export interface WsOrderCancelledEvent {
 }
 
 /**
- * Pushed when a stop_limit's stop has crossed and the order is now resting
- * as a limit. The order itself remains `working`; a `trade_executed` event
+ * Pushed to the owner's sockets only when a stop_limit's stop has crossed
+ * and the order is now resting as a limit. The order itself remains `working`; a `trade_executed` event
  * follows when the limit fills.
  */
 export interface WsOrderTriggeredEvent {

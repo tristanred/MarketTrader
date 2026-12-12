@@ -53,8 +53,9 @@ interface Board {
 /**
  * Everything that follows a committed order transition, in one place: the
  * socket event, the domain events on the bus, and — after a fill — a snapshot
- * and a `leaderboard_update`, in that order after `trade_executed`. An order
- * event goes only to the sockets of the player who owns the order.
+ * and a `leaderboard_update`, in that order after `trade_executed`. Order
+ * events and `trade_executed` go only to the sockets of the player who owns
+ * the order; `leaderboard_update` goes to the whole game.
  *
  * One instance per app, shared by the trade routes, the admin routes and the
  * pending-orders worker, so they share one leaderboard throttle per game. The
@@ -170,7 +171,9 @@ export class OrderAnnouncer {
       executedAt: trade.executedAt,
       origin,
     });
-    registry?.broadcast(player.gameId, {
+    // A player's trades are as private as their orders (no route shows one to
+    // another player); the others hear the fill only as the leaderboard it moves.
+    registry?.sendToPlayer(player.gameId, player.userId, {
       event: 'trade_executed',
       data: {
         playerId: player.userId,

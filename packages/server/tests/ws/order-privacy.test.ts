@@ -52,10 +52,10 @@ class Listener {
 }
 
 /**
- * Another player's orders are private: across the whole life of one player's
- * orders — placed, triggered, cancelled, expired, a bracket and its legs — no
- * frame that reaches a rival's socket, or an admin's playing in the game, may
- * mention them. Real sockets through the real app, so any route or worker that
+ * Another player's orders and trades are private: across the whole life of
+ * one player's orders — placed, triggered, cancelled, expired, a bracket and
+ * its legs, filled — no frame that reaches a rival's socket, or an admin's
+ * playing in the game, may mention them; only the leaderboard a fill moves. Real sockets through the real app, so any route or worker that
  * reaches a socket by any path is caught.
  */
 describe('order events reach only the owner', () => {
@@ -193,17 +193,36 @@ describe('order events reach only the owner', () => {
     await db.update(schema.trades).set({ expiresAt: '2020-01-01T00:00:00.000Z' }).where(eq(schema.trades.id, day!.id));
     await tick();
 
+    // Fills, which are private too: the owner's market buy, and a resting
+    // limit the tick fills. Everyone hears only the leaderboard they move.
+    const market = await app.inject({
+      method: 'POST', url: `/games/${gameId}/trades`, headers: owner.headers,
+      payload: { symbol: 'ZPRV', direction: 'buy', quantity: 1 },
+    });
+    expect(market.statusCode, market.body).toBe(201);
+    await app.orderAnnouncer.settled();
+    boards += 1;
+    const [fillable] = await place({
+      symbol: 'ZPRV', direction: 'buy', quantity: 1, orderType: 'limit', timeInForce: 'gtc', limitPrice: 155.55,
+    });
+    await tick();
+    boards += 1;
+
     // Frames on one socket arrive in order: once this board is in, every
     // earlier frame meant for the watchers is too.
     await publicFill();
 
-    const orderIds = [limit!.id, stopLimit!.id, ...bracket.map((o) => o.id), day!.id];
-    const secrets = [...orderIds, 'ZPRV', '123.45', '160.55', '158.65', '124.56', '189.01', '99.87', '111.11'];
+    const orderIds = [limit!.id, stopLimit!.id, ...bracket.map((o) => o.id), day!.id, fillable!.id];
+    const secrets = [...orderIds, owner.userId, 'ZPRV', '123.45', '160.55', '158.65', '124.56', '189.01', '99.87', '111.11', '155.55'];
     for (const [i, s] of watchers.entries()) {
       const seen = s.frames.slice(before[i]);
       expect(seen.length).toBeGreaterThan(0);
       for (const frame of seen) {
-        for (const secret of secrets) expect(frame, `a watcher received ${frame}`).not.toContain(secret);
+        // The leaderboard names every player, the owner included; it carries no orders.
+        const checked = (JSON.parse(frame) as { event: string }).event === 'leaderboard_update'
+          ? secrets.filter((x) => x !== owner.userId)
+          : secrets;
+        for (const secret of checked) expect(frame, `a watcher received ${frame}`).not.toContain(secret);
         expect(['order_placed', 'order_cancelled', 'order_triggered']).not.toContain(
           (JSON.parse(frame) as { event: string }).event,
         );
@@ -212,9 +231,12 @@ describe('order events reach only the owner', () => {
 
     // Not vacuous: the owner heard every one of them.
     const ownerEvents = ownerSocket.events();
-    expect(ownerEvents.filter((e) => e === 'order_placed')).toHaveLength(6);
+    expect(ownerEvents.filter((e) => e === 'order_placed')).toHaveLength(7);
     expect(ownerEvents).toContain('order_triggered');
     expect(ownerEvents.filter((e) => e === 'order_cancelled')).toHaveLength(6);
+    expect(ownerEvents.filter((e) => e === 'trade_executed')).toHaveLength(2);
+    // And the watchers did hear the leaderboard each fill moved.
+    for (const w of watchers) expect(w.events().filter((e) => e === 'leaderboard_update')).toHaveLength(boards);
 
     for (const s of [ownerSocket, ...watchers]) s.close();
   });

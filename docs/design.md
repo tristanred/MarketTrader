@@ -253,7 +253,10 @@ module, `services/order-lifecycle.ts`, for both statuses:
   whose entry has not filled — checked before the quote and again inside the
   fill's transaction, which also writes the audit row. The admin cancel writes
   its audit row in the cancel's transaction too, so neither change commits
-  without its record.
+  without its record. A fill the player cannot cover (or an order no longer
+  open) is 409 `execute_failed` with the fill's own message; a failed audit
+  write, on either action, is a server fault: 500, with no internal message in
+  the body (the app's error handler answers every 5xx that way).
 
 ### Pricing a holding
 

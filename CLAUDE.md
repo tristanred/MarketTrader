@@ -388,7 +388,7 @@ Abuse controls live in `packages/server/src/limits/` (ADR-018, `docs/design.md` 
 
   Tests opt in with `createTestAppWithDb(…, { limits: { disabled: false } })`; the fixture disables limits by default.
 - **The per-IP `@fastify/rate-limit` configs are a second layer, not a replacement.** Their `max` goes through `withPrivilegedIp` so the office allowlist lifts them too, and `LIMITS_ENABLED=false` leaves them on. Keep both layers, as with the login controls.
-- **Refusals** use `LimitExceededBody` (`code: 'LIMIT_EXCEEDED'`, plus `maturityDays` when `probation` is true): 429 + `Retry-After` for rates and windowed quotas, 409 for concurrent caps. A `LimitExceededError` thrown anywhere is turned into that body by `registerLimitErrorHandler(app, config, onUnrecorded?)`, which also records denials no enforcer saw.
+- **Refusals** use `LimitExceededBody` (`code: 'LIMIT_EXCEEDED'`, plus `maturityDays` when `probation` is true): 429 + `Retry-After` for rates and windowed quotas, 409 for concurrent caps. A `LimitExceededError` thrown anywhere is turned into that body by `registerLimitErrorHandler(app, config, onUnrecorded?)`, which also records denials no enforcer saw. It is the app's one `setErrorHandler`: any other 5xx is logged and answered with its status text, never `err.message` (Fastify's default would repeat it verbatim); a 4xx goes to Fastify's default handler unchanged. `onError` hooks (error capture) run before it, with the real error.
 - **Personal data:** a change that stores or ships new personal data (an IP, an email, free text about a person) updates `docs/pii-inventory.md` in the same commit.
 
 ---

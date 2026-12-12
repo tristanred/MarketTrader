@@ -133,8 +133,11 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
         });
       } catch (err: unknown) {
         if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
-        const msg = err instanceof Error ? err.message : String(err);
-        return reply.status(409).send({ error: 'execute_failed', message: msg });
+        // Only the fill's own refusals (cash, shares, an order no longer open)
+        // are the admin's to read. Anything else — a failed audit write, a
+        // corrupt holding — is a server fault, answered as one.
+        if (err instanceof TradeError) return reply.status(409).send({ error: 'execute_failed', message: err.message });
+        throw err;
       }
 
       // Never rejects: the fill has committed, and an admin told "failed"

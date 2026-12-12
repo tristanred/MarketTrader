@@ -124,7 +124,12 @@ export class AlpacaProvider implements StockProvider {
       dailyBar?: { c?: number; v?: number };
       prevDailyBar?: { c?: number };
     }
-    const snapshot = (await sres.json()) as SnapshotResponse;
+    let snapshot: SnapshotResponse;
+    try {
+      snapshot = (await sres.json()) as SnapshotResponse;
+    } catch {
+      throw new StockProviderError('PROVIDER_ERROR', `Alpaca sent an unreadable snapshot for ${symbol}`);
+    }
 
     const price = snapshot.latestTrade?.p ?? snapshot.dailyBar?.c;
     const previousClose = snapshot.prevDailyBar?.c;

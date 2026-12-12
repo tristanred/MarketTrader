@@ -53,7 +53,8 @@ fills at or better:
 | Bracket | the entry limit, or the quote for a market entry | the same as a buy | the same |
 
 With no market price, an order whose price column reads "the quote" has nothing to be sized or
-estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, and
+estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, a
+market-entry bracket sell cannot be submitted (its exits have nothing to be judged against), and
 a market or stop sell is still sized from its shares but shows no figure. Every other order is
 sized, totalled and submittable from the price the player typed, exactly as with a quote, since the
 server reserves it there without one; only what needs the market price is withheld — the
@@ -64,9 +65,13 @@ through a reconnect can be replaced. Max is
 the largest quantity the server's own `price × quantity > cash` test accepts, in the same
 floating-point arithmetic. `packages/shared/fixtures/order-reservation-cases.json` is one table
 read by a server route test and the ticket's test, so a change to what the server reserves fails
-one of them until the table and the ticket follow. Field errors name the rule broken; a bracket's
-take profit must be above its stop loss on a buy and below it on a sell, the only ordering
-`validateWorkingOrderShape` checks (it does not compare either with the entry). A market order is
+one of them until the table and the ticket follow. Field errors name the rule broken. A bracket's
+exits are judged against its entry — the entry limit, or for a market entry the quote it is placed
+at: take profit above the entry and stop loss below it on a buy, the reverse on a sell, so neither
+exit fires the moment the entry fills. The server refuses a breach with 400 when the entry limit is
+in the request (the route's Zod schema) and 422 `INVALID_ORDER` against the quote
+(`validateWorkingOrderShape`), and refuses a market-entry bracket it cannot quote; the same file's
+`bracketExits` table holds both sides to that rule. A market order is
 sent without a term. The confirmation is built from the response alone: a fill at the price and
 quantity the server filled, a resting order at the prices it stored, a queued order with the cash
 it held.
@@ -160,11 +165,13 @@ order before v1.5.0 keep the zero realized P&L they were recorded with.
 one writer, `services/cash.ts`, as ADR-020 does for holdings:
 
 - **Relative, guarded writes.** `debitCash` takes an amount only where the
-  balance still covers it (`INSUFFICIENT_FUNDS` otherwise), `creditCash` adds
-  one; both run inside the caller's transaction. The absolute writes are
-  `resetGameCash` (`GameLifecycle.reset`, which deletes the players' trades and
-  holdings in the same transaction) and `setCashBalance` (the admin's chosen
-  balance). A seat's starting balance is part of the insert that creates it.
+  balance still covers it (`INSUFFICIENT_FUNDS` otherwise; a player that does
+  not exist is a plain error, never a shortage), `creditCash` adds one; both run
+  inside the caller's transaction. The absolute writes are `resetGameCash`
+  (`GameLifecycle.reset`, which deletes the players' trades and holdings in the
+  same transaction) and `setCashBalance` (the admin's chosen balance; `null`
+  when the player is gone, including deleted between its read and its write).
+  A seat's starting balance is part of the insert that creates it.
 - **What an open order holds** moves through `services/order-reservation.ts`. A
   resting buy takes its `reservedCash` out of the balance at placement, a resting
   sell raises the holding's `reserved_quantity`; a bracket's take-profit and
@@ -173,11 +180,14 @@ one writer, `services/cash.ts`, as ADR-020 does for holdings:
   cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
   `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
   order reserved, so a fill below the reserved price refunds the difference.
-- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
-  take the cash row, then the holding, then the existing `trades` row being
-  flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,
-  then the holdings, then resets the cash, so on Postgres it can deadlock with a
-  concurrent fill in that game (one transaction is aborted; no money moves).
+  A reserving buy with no `reservedCash` to take or give back throws
+  `CashHoldInvariantError`, as a holding that does not carry a sell's
+  reservation throws `HoldingInvariantError`: reported, never repaired.
+- **Lock order.** Placement, cancel, expiry, fills, the admin trade edits and
+  `GameLifecycle.reset` take the cash row, then the holding, then the existing
+  `trades` row being flipped, edited or deleted. Reset writes the cash first,
+  then deletes the holdings and the trades, so on Postgres a reset racing a fill
+  waits for it instead of deadlocking.
 - **Test invariant.** `expectCashInvariant` replays a player's balance from the
   starting cash, executed trades and open buys after the order and admin tests.
 
@@ -193,7 +203,9 @@ v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
 achievements are not re-derived, nor is the average after a reversal (*Known
 Gaps*). Once committed, these edits — and the admin cash and holdings edits, a
 game reset and a player's removal — send the player concerned `portfolio_changed`
-and the game a fresh `leaderboard_update` (*Real-Time Behavior*).
+and the game a fresh `leaderboard_update` (*Real-Time Behavior*). A removed
+player's sockets for the game are then closed with 1008, as the revalidation
+sweep would close them, before that leaderboard goes out.
 
 ### Open orders
 
@@ -241,7 +253,10 @@ module, `services/order-lifecycle.ts`, for both statuses:
   whose entry has not filled — checked before the quote and again inside the
   fill's transaction, which also writes the audit row. The admin cancel writes
   its audit row in the cancel's transaction too, so neither change commits
-  without its record.
+  without its record. A fill the player cannot cover (or an order no longer
+  open) is 409 `execute_failed` with the fill's own message; a failed audit
+  write, on either action, is a server fault: 500, with no internal message in
+  the body (the app's error handler answers every 5xx that way).
 
 ### Pricing a holding
 
@@ -605,7 +620,7 @@ Every game-socket event about an order, a trade, a player's account or the stand
 
 `GameClientRegistry.broadcast` accepts only `WsGameWideEvent` (`leaderboard_update`, `achievement_unlocked`), so a private event cannot be broadcast by mistake. Placing, triggering or cancelling an order sends no `leaderboard_update`: nothing on the board moves.
 
-**The leaderboard payload.** Each `LeaderboardEntry` carries `rank`, `playerId`, `gamePlayerId`, `username`, `cashBalance` and `totalValue`. `cashBalance` includes the cash the player's open buy orders hold, so it never moves when an order is placed or cancelled — a figure net of reservations would show every rival the order's price × quantity. `totalValue` is that cash plus the market value of every share owned, open sells' shares included.
+**The leaderboard payload.** Each `LeaderboardEntry` carries `rank`, `playerId`, `gamePlayerId`, `username`, `cashBalance` and `totalValue`. `cashBalance` includes the cash the player's open buy orders hold, so it never moves when an order is placed or cancelled — a figure net of reservations would show every rival the order's price × quantity. The standings table shows it as "Cash"; the player's own portfolio panel shows the portfolio's `cashBalance`, net of what open buys hold, as "Available cash", so the two figures never sit under the same word. `totalValue` is that cash plus the market value of every share owned, open sells' shares included.
 
 **The throttle.** Refreshes are throttled per game (`leaderboardThrottleMs`, 1 s) and shared by every caller. A refresh asked for inside the window is deferred to the window's end, never dropped, so the last fill of a burst reaches the board; a deferred refresh is a timer and no caller waits on it. A refresh in an active game records a portfolio snapshot and broadcasts the standings it computed; in a game that is not active (an admin edit after the end) it only broadcasts, so the finale's snapshots and stats are not added to.
 

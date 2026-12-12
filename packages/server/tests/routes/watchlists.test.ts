@@ -395,6 +395,35 @@ describe('Watchlist write failures', () => {
   const rename = (listId: string, name: string) =>
     app.inject({ method: 'PATCH', url: `/watchlists/${listId}`, headers: auth(), payload: { name } });
 
+  it('answers a create that loses the name race to a parallel create with the winner’s list', async () => {
+    const realInsert = db.insert.bind(db);
+    // The parallel create commits between this request's name check and its
+    // insert, so the insert meets the real unique index.
+    vi.spyOn(db, 'insert').mockImplementationOnce(((table: Parameters<typeof db.insert>[0]) => ({
+      values: (values: { userId: string; name: string }) => ({
+        returning: async () => {
+          await realInsert(table).values(values);
+          return realInsert(table).values(values).returning();
+        },
+      }),
+    })) as unknown as typeof db.insert);
+
+    const res = await app.inject({ method: 'POST', url: '/watchlists', headers: auth(), payload: { name: 'CreateRace' } });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json<Watchlist>().name).toBe('CreateRace');
+    const lists = await app.inject({ method: 'GET', url: '/watchlists', headers: auth() });
+    expect(lists.json<Watchlist[]>().filter((l) => l.name === 'CreateRace')).toEqual([res.json<Watchlist>()]);
+  });
+
+  it('answers any other create failure with a 500', async () => {
+    vi.spyOn(db, 'insert').mockImplementationOnce(() => {
+      throw fault();
+    });
+    const res = await app.inject({ method: 'POST', url: '/watchlists', headers: auth(), payload: { name: 'CreateFault' } });
+    expect(res.statusCode).toBe(500);
+  });
+
   it('answers a symbol insert that loses a duplicate race with the list', async () => {
     const list = await createList(app, token, 'DupRace');
     vi.spyOn(db, 'insert').mockImplementationOnce(() => {

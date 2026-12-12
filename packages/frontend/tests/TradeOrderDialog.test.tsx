@@ -223,22 +223,24 @@ describe('TradeOrderDialog', () => {
     expect(submitBtn()).toBeEnabled();
   });
 
-  it('BRACKET buy: take profit must exceed stop loss', async () => {
+  it('BRACKET buy: take profit above and stop loss below the entry', async () => {
     const user = userEvent.setup();
     render(wrap(<TradeOrderDialog {...baseProps} />));
     await selectPriceType(user, 'BRACKET');
 
     const tp = screen.getByLabelText(/take profit/i);
     const sl = screen.getByLabelText(/stop loss/i);
-    fireEvent.change(tp, { target: { value: '90' } });
-    fireEvent.change(sl, { target: { value: '100' } });
+    fireEvent.change(tp, { target: { value: String(PRICE - 2) } });
+    fireEvent.change(sl, { target: { value: String(PRICE - 10) } });
     expect(submitBtn()).toBeDisabled();
-    expect(screen.getByText('Must be above the stop loss on a buy bracket').closest('div')).toHaveTextContent(
-      /^Take profit/,
-    );
+    expect(screen.getByText('Must be above the current price').closest('div')).toHaveTextContent(/^Take profit/);
 
-    fireEvent.change(tp, { target: { value: '110' } });
-    fireEvent.change(sl, { target: { value: '90' } });
+    fireEvent.change(tp, { target: { value: String(PRICE + 10) } });
+    fireEvent.change(sl, { target: { value: String(PRICE + 5) } });
+    expect(submitBtn()).toBeDisabled();
+    expect(screen.getByText('Must be below the current price').closest('div')).toHaveTextContent(/^Stop loss/);
+
+    fireEvent.change(sl, { target: { value: String(PRICE - 10) } });
     expect(submitBtn()).toBeEnabled();
   });
 

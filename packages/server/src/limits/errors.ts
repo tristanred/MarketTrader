@@ -1,3 +1,4 @@
+import { STATUS_CODES } from 'node:http';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { LimitExceededBody, LimitKey, LimitKind } from '@markettrader/shared';
 import type { ConfigReader } from '../config/runtime-config.js';
@@ -57,19 +58,28 @@ export function limitExceededBody(
 }
 
 /**
- * Root error handler for {@link LimitExceededError}. Must be registered before
- * any route plugin, because route contexts inherit the error handler at
- * registration. Any other error is rethrown, which hands it to Fastify's
- * default handler, so existing error bodies are unchanged. `onUnrecorded`
- * counts denials thrown outside the enforcer and the rate-limit plugin.
+ * The app's root error handler: a {@link LimitExceededError} becomes its
+ * {@link LimitExceededBody}; any other 5xx is logged and answered without its
+ * message; a 4xx is rethrown to Fastify's default handler, body unchanged.
+ * Register before any route plugin (route contexts inherit it at registration).
+ * `onUnrecorded` counts denials thrown outside the enforcer and the rate-limit plugin.
  */
 export function registerLimitErrorHandler(
   app: FastifyInstance,
   config: ConfigReader,
   onUnrecorded?: (request: FastifyRequest, err: LimitExceededError) => void,
 ): void {
-  app.setErrorHandler((err: Error, request, reply) => {
-    if (!(err instanceof LimitExceededError)) throw err;
+  app.setErrorHandler((err: Error & { statusCode?: number }, request, reply) => {
+    if (!(err instanceof LimitExceededError)) {
+      const status = typeof err.statusCode === 'number' ? err.statusCode : 500;
+      if (status < 500) throw err;
+      // Fastify's default body repeats err.message verbatim, which for a fault
+      // is internal detail (a failed statement, an audit write). The onError
+      // capture has already run with the real error; the log keeps it too.
+      request.log.error({ err }, err.message);
+      const error = STATUS_CODES[status] ?? 'Internal Server Error';
+      return reply.code(status).send({ statusCode: status, error, message: error });
+    }
     if (!err.recorded) {
       onUnrecorded?.(request, err);
       err.recorded = true;

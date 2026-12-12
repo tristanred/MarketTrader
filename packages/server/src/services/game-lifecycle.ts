@@ -356,9 +356,13 @@ export class GameLifecycle {
       const playerRows = await tx.select({ id: gamePlayers.id }).from(gamePlayers).where(eq(gamePlayers.gameId, gameId));
       const playerIds = playerRows.map((p) => p.id);
       if (playerIds.length > 0) {
-        await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
-        await deleteHoldingsAlongWithOrders(tx, playerIds);
+        // Cash rows, then holdings, then trades: the order every order path
+        // locks them in, so a reset racing a fill on Postgres waits instead of
+        // deadlocking. No foreign key orders these, and the cash write is
+        // absolute, so the result does not depend on it.
         await resetGameCash(tx, gameId, Number(game.startingBalance));
+        await deleteHoldingsAlongWithOrders(tx, playerIds);
+        await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
       }
       await recordAdminAction(tx, {
         adminUserId: adminId,

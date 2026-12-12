@@ -14,7 +14,7 @@ import { isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
 import { reservePendingTrade, listPendingTrades } from '../services/pending-trade.js';
-import { placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
+import { bracketExitIssues, placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
 import { cancelledOrders, cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
 import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
@@ -63,6 +63,14 @@ const placeTradeSchema = z
         message: 'bracket orders require takeProfitPrice and stopLossPrice',
         path: ['orderType'],
       });
+    }
+    // A bracket with an entry limit carries every price it is judged by, so its
+    // exits are checked here; a market entry's are checked against the quote in
+    // validateWorkingOrderShape, where the quote is known.
+    if (v.orderType === 'bracket' && v.limitPrice != null) {
+      for (const issue of bracketExitIssues(v.direction, v.limitPrice, v.takeProfitPrice, v.stopLossPrice)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: issue.message, path: [issue.field] });
+      }
     }
     if (v.orderType === 'market' && (v.limitPrice != null || v.stopPrice != null)) {
       ctx.addIssue({

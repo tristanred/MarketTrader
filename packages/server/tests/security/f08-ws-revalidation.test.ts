@@ -79,7 +79,7 @@ describe('live sockets are re-authorized after upgrade (F8)', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       limits: { disabled: true },
       disableRateLimit: true,
       leaderboardThrottleMs: 0,

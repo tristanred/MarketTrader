@@ -25,10 +25,17 @@ interface ReservationCase {
   unitPrice?: number;
   maxQuantity: number;
 }
+interface BracketExitCase {
+  name: string;
+  order: ReservationCase['order'];
+  refused: 'takeProfitPrice' | 'stopLossPrice' | null;
+  status?: 400 | 422;
+}
 interface ReservationTable {
   quote: number;
   cash: number;
   cases: ReservationCase[];
+  bracketExits: { cases: BracketExitCase[] };
 }
 
 const table = JSON.parse(
@@ -45,7 +52,11 @@ afterAll(async () => {
 
 // Pending mode throughout, so a case can buy its shares while the market is
 // open and then close it before placing the order under test.
-async function appFor(): Promise<{ app: FastifyInstance; marketStatus: MockMarketStatusProvider }> {
+async function appFor(): Promise<{
+  app: FastifyInstance;
+  marketStatus: MockMarketStatusProvider;
+  provider: MockStockProvider;
+}> {
   const provider = new MockStockProvider();
   provider.setQuote('AAPL', { price: table.quote });
   const marketStatus = new MockMarketStatusProvider();
@@ -54,7 +65,7 @@ async function appFor(): Promise<{ app: FastifyInstance; marketStatus: MockMarke
     runtimeConfig: RuntimeConfig.fromEnvironment({ MARKET_HOURS_MODE: 'pending' }),
   });
   apps.push(app);
-  return { app, marketStatus };
+  return { app, marketStatus, provider };
 }
 
 async function playerIn(app: FastifyInstance, username: string, cash: number) {
@@ -94,7 +105,7 @@ async function playerIn(app: FastifyInstance, username: string, cash: number) {
         url: `/games/${gameId}/portfolio`,
         headers: { Authorization: `Bearer ${token}` },
       })
-    ).json<{ cashBalance: number; reservedCash: number }>();
+    ).json<{ cashBalance: number; reservedCash: number; holdings: Array<{ reservedQuantity: number }> }>();
   return { place, portfolio };
 }
 
@@ -157,5 +168,49 @@ describe('an optional bracket entry limit', () => {
 
     expect(res.statusCode).toBe(400);
     expect((await portfolio()).cashBalance).toBe(table.cash);
+  });
+});
+
+describe("a bracket's exits, judged against its entry (shared with the trade ticket)", () => {
+  table.bracketExits.cases.forEach((c, i) => {
+    it(c.name, async () => {
+      const { app } = await appFor();
+      const { place, portfolio } = await playerIn(app, `exits-${i}`, table.cash);
+      if (c.order.direction === 'sell') {
+        expect((await place({ direction: 'buy', quantity: 10 })).statusCode).toBe(201);
+      }
+      const before = await portfolio();
+
+      const res = await place({ ...c.order, quantity: 1 });
+
+      if (c.refused === null) {
+        expect(res.statusCode, res.body).toBe(202);
+        return;
+      }
+      expect(res.statusCode, res.body).toBe(c.status);
+      if (c.status === 422) expect(res.json<{ code: string }>().code).toBe('INVALID_ORDER');
+      expect(res.body).toContain(c.refused);
+      expect(await portfolio()).toEqual(before);
+    });
+  });
+
+  it('refuses a market-entry sell bracket when no quote can be had, as it does a buy', async () => {
+    const { app, provider } = await appFor();
+    const { place, portfolio } = await playerIn(app, 'exits-no-quote', table.cash);
+    expect((await place({ direction: 'buy', quantity: 10 })).statusCode).toBe(201);
+    const holds = async () => {
+      const p = await portfolio();
+      return { cash: p.cashBalance, reservedCash: p.reservedCash, reservedShares: p.holdings[0]?.reservedQuantity };
+    };
+    const before = await holds();
+    provider.setError('AAPL', 'PROVIDER_ERROR');
+
+    for (const direction of ['buy', 'sell'] as const) {
+      const exits = direction === 'buy' ? { takeProfitPrice: 150, stopLossPrice: 50 } : { takeProfitPrice: 50, stopLossPrice: 150 };
+      const res = await place({ direction, quantity: 1, orderType: 'bracket', ...exits });
+      expect(res.statusCode, res.body).toBe(422);
+      expect(res.json<{ code: string }>().code).toBe('INVALID_ORDER');
+    }
+    expect(await holds()).toEqual(before);
   });
 });

@@ -86,7 +86,7 @@ describe('WebSocket frames are bounded and validated (F21)', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       limits: { disabled: true },
       disableRateLimit: true,
       leaderboardThrottleMs: 0,

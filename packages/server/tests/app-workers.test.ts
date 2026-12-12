@@ -5,14 +5,14 @@ import { createTestDb } from './helpers/app.js';
 import { MockStockProvider } from './helpers/mock-provider.js';
 import { MockMarketStatusProvider } from './helpers/mock-market-status.js';
 
-async function appWith(disablePoller: boolean, cfg = RuntimeConfig.fromEnvironment()) {
+async function appWith(disableBackgroundWork: boolean, cfg = RuntimeConfig.fromEnvironment()) {
   return buildApp({
     logger: false,
     db: await createTestDb(),
     provider: new MockStockProvider(),
     marketStatusProvider: new MockMarketStatusProvider(),
     runtimeConfig: cfg,
-    disablePoller,
+    disableBackgroundWork,
     limits: { disabled: true },
     disableRateLimit: true,
     loginThrottle: { disabled: true },
@@ -54,8 +54,8 @@ describe('buildApp background work', () => {
   });
 
   // The sweeps are access controls, and the suites that test revocation build
-  // their apps with disablePoller.
-  it('starts only the two WebSocket revalidation sweeps under disablePoller', async () => {
+  // their apps with disableBackgroundWork.
+  it('starts only the two WebSocket revalidation sweeps under disableBackgroundWork', async () => {
     const app = await appWith(true);
     try {
       expect(app.backgroundWork.running()).toEqual(['ws-revalidation', 'global-ws-revalidation']);

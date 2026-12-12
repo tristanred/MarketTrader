@@ -69,8 +69,9 @@ gh codeql database analyze /tmp/mt-db .github/codeql/markettrader-queries --form
 
 ## Catalogue
 
-Status is as of the commit that introduced the pack; the `ws-auth` rows were re-checked when the
-WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
+Status is from a run of the whole pack over `packages/*/src` (the "Running locally" commands) on
+the `explore/server-finish` branch: 28 results in all, every one listed below. "Holds" means zero
+results. Re-run the whole pack and update this table when a change moves a count.
 
 ### secrets
 
@@ -132,7 +133,7 @@ WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 |---|---|---|
 | `plugin-order` | `registerWebsocket`/`registerOtel` precede every route mount in `buildApp` | Holds |
 | `unpaired-background-start` | Every start in `buildApp` (worker, poller, heartbeat, `obj.start()`, `setInterval`) is stopped from `onClose`, or returned (or released by the returned handle) from a factory handed to a `BackgroundWork`'s `add` — whose own `start()` must then be stopped from `onClose` | Holds |
-| `uncleared-set-interval` | Other server `setInterval`s are unref'd or cleared | Holds |
+| `uncleared-set-interval` | Other server `setInterval`s are unref'd or cleared | Holds. Superseded by `bare-set-interval` everywhere but `workers/interval-worker.ts`, which that query exempts and this one still checks (the runner's own timer) |
 | `bare-set-interval` | No `setInterval` (global, `globalThis`, or from `timers` / `timers/promises`) anywhere in `packages/server/src` outside `workers/interval-worker.ts`: every loop is a `BackgroundWork` job | Holds |
 | `eager-metric-instrument` | Meters and instruments are never created at module load | Holds |
 | `span-not-ended` | Span callbacks end the span in `finally` and record failures in `catch` | Holds |
@@ -147,7 +148,7 @@ WebSocket session module (`ws/session.ts`) landed. "Holds" means zero results.
 | `process-env-outside-env-module` | `process.env` is read only in `env.ts` | 1: `providers/factory.ts` `MOCK_PRICES` |
 | `posthog-js-import-confinement` | `posthog-js` only in frontend `lib/posthog.ts` | Holds |
 | `posthog-node-confinement` | `posthog-node`, `capture`, `captureException` only in their observability modules | Holds |
-| `vite-env-read-confinement` | `VITE_POSTHOG_*`/`VITE_OTEL_*` each read in one module | Holds |
+| `vite-env-read-confinement` | `VITE_POSTHOG_*`/`VITE_OTEL_*` each read in one module | 4: `lib/clientBuildConfig.ts` (the build-config listing reads all four) |
 | `stock-data-library-confinement` | Market-data libraries only under `providers/` | Holds |
 | `server-outbound-http-confinement` | Raw outbound HTTP only in `providers/` and `observability/` | Holds |
 | `llm-sdk-confinement` | LLM SDKs (`@openrouter/sdk`, `openai`, `@anthropic-ai/sdk`) only under `providers/llm/` | Holds |

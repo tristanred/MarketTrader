@@ -83,7 +83,7 @@ describe('server-side analytics through the event bus', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       limits: { disabled: true },
       disableRateLimit: true,
       loginThrottle: { disabled: true },

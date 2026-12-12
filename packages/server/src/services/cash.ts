@@ -30,6 +30,7 @@ function assertAmount(amount: number): void {
  * the row a blocked UPDATE resumes on).
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` (with `message`) when the balance does not cover it.
+ * @throws {Error} when the game player does not exist.
  */
 export async function debitCash(
   tx: CashTx,
@@ -44,7 +45,16 @@ export async function debitCash(
     .set({ cashBalance: sql`${gamePlayers.cashBalance} - ${amount}` })
     .where(and(eq(gamePlayers.id, gamePlayerId), gte(gamePlayers.cashBalance, amount)))
     .returning({ id: gamePlayers.id });
-  if (debited.length === 0) throw new TradeError('INSUFFICIENT_FUNDS', message);
+  if (debited.length > 0) return;
+  // The guard cannot tell a short balance from a missing row; only the failure
+  // path pays for the read that does.
+  const [exists] = await tx
+    .select({ id: gamePlayers.id })
+    .from(gamePlayers)
+    .where(eq(gamePlayers.id, gamePlayerId))
+    .limit(1);
+  if (!exists) throw new Error(`GamePlayer not found: ${gamePlayerId}`);
+  throw new TradeError('INSUFFICIENT_FUNDS', message);
 }
 
 /**
@@ -69,7 +79,7 @@ export async function creditCash(tx: CashTx, gamePlayerId: string, amount: numbe
  * Open buy orders keep the cash they reserved on top of it.
  *
  * @returns the balance before the write, read in the same transaction; null when
- *   the game player does not exist (nothing is written).
+ *   the game player does not exist, or is deleted before the write lands (nothing is written).
  */
 export async function setCashBalance(tx: CashTx, gamePlayerId: string, value: number): Promise<number | null> {
   assertAmount(value);
@@ -80,7 +90,12 @@ export async function setCashBalance(tx: CashTx, gamePlayerId: string, value: nu
     .where(eq(gamePlayers.id, gamePlayerId))
     .limit(1);
   if (!before) return null;
-  await tx.update(gamePlayers).set({ cashBalance: value }).where(eq(gamePlayers.id, gamePlayerId));
+  const written = await tx
+    .update(gamePlayers)
+    .set({ cashBalance: value })
+    .where(eq(gamePlayers.id, gamePlayerId))
+    .returning({ id: gamePlayers.id });
+  if (written.length === 0) return null;
   return Number(before.cashBalance);
 }
 

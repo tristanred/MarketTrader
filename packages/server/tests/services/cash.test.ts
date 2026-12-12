@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { createTestDb } from '../helpers/app.js';
 import { schema } from '../../src/db/index.js';
 import { TradeError } from '../../src/providers/index.js';
-import { creditCash, debitCash, resetGameCash, setCashBalance } from '../../src/services/cash.js';
+import { creditCash, debitCash, resetGameCash, setCashBalance, type CashTx } from '../../src/services/cash.js';
 
 type TestDb = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -62,6 +62,13 @@ describe('debitCash', () => {
     expect(await cashOf(db, ids[0]!)).toBe(1000);
   });
 
+  it('reports a game player that does not exist as missing, not as short of cash', async () => {
+    const { db } = await seedPlayers([]);
+    const err = await db.transaction((tx) => debitCash(tx, 'missing', 1)).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(TradeError);
+    expect(err).toMatchObject({ message: expect.stringMatching(/GamePlayer not found/) });
+  });
+
   it('refuses a negative or non-finite amount (that would be a credit with no guard)', async () => {
     const { db, ids } = await seedPlayers([1000]);
     await expect(db.transaction((tx) => debitCash(tx, ids[0]!, -5))).rejects.toBeInstanceOf(RangeError);
@@ -94,6 +101,12 @@ describe('setCashBalance', () => {
     const { db } = await seedPlayers([]);
     expect(await db.transaction((tx) => setCashBalance(tx, 'missing', 42))).toBeNull();
   });
+
+  it('returns null when the player is deleted between its read and its write', async () => {
+    const { db, ids } = await seedPlayers([1000]);
+    const result = await db.transaction((tx) => setCashBalance(deletedBeforeUpdate(tx, ids[0]!), ids[0]!, 42));
+    expect(result).toBeNull();
+  });
 });
 
 describe('resetGameCash', () => {
@@ -104,3 +117,29 @@ describe('resetGameCash', () => {
     expect(await cashOf(db, ids[1]!)).toBe(10000);
   });
 });
+
+/**
+ * A handle whose `update(...).set(...).where(...).returning(...)` first deletes
+ * the player: a concurrent delete committing between setCashBalance's read and
+ * its write, which SQLite's single writer cannot interleave for real.
+ */
+function deletedBeforeUpdate(tx: CashTx, gamePlayerId: string): CashTx {
+  return new Proxy(tx, {
+    get(target, prop) {
+      if (prop !== 'update') {
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      }
+      return (table: typeof schema.gamePlayers) => ({
+        set: (values: Parameters<ReturnType<CashTx['update']>['set']>[0]) => ({
+          where: (condition: Parameters<ReturnType<ReturnType<CashTx['update']>['set']>['where']>[0]) => ({
+            returning: async (columns: { id: typeof schema.gamePlayers.id }) => {
+              await target.delete(schema.gamePlayers).where(eq(schema.gamePlayers.id, gamePlayerId));
+              return target.update(table).set(values).where(condition).returning(columns);
+            },
+          }),
+        }),
+      });
+    },
+  });
+}

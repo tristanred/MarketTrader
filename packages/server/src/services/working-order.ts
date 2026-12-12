@@ -100,6 +100,41 @@ export function availableShares(db: Db, gamePlayerId: string, symbol: string): P
   return availableSharesOf(db, { gamePlayerId, symbol });
 }
 
+/** One bracket exit on the wrong side of its entry. */
+export interface BracketExitIssue {
+  field: 'takeProfitPrice' | 'stopLossPrice';
+  message: string;
+}
+
+/**
+ * The exits of a bracket that sit on the wrong side of `entry`: a buy needs
+ * take-profit > entry > stop-loss, a sell take-profit < entry < stop-loss.
+ * An exit at or past the entry would fire as soon as the entry fills. Absent
+ * exits are not judged here.
+ */
+export function bracketExitIssues(
+  direction: TradeDirection,
+  entry: number,
+  takeProfitPrice: number | undefined,
+  stopLossPrice: number | undefined,
+): BracketExitIssue[] {
+  const issues: BracketExitIssue[] = [];
+  const long = direction === 'buy';
+  if (takeProfitPrice != null && (long ? takeProfitPrice <= entry : takeProfitPrice >= entry)) {
+    issues.push({
+      field: 'takeProfitPrice',
+      message: `For a ${direction} bracket, takeProfitPrice must be ${long ? 'above' : 'below'} the entry price (${entry})`,
+    });
+  }
+  if (stopLossPrice != null && (long ? stopLossPrice >= entry : stopLossPrice <= entry)) {
+    issues.push({
+      field: 'stopLossPrice',
+      message: `For a ${direction} bracket, stopLossPrice must be ${long ? 'below' : 'above'} the entry price (${entry})`,
+    });
+  }
+  return issues;
+}
+
 /**
  * Validates the shape of a working-order input. Throws `TradeError('INVALID_ORDER')`
  * with a descriptive message on logical inconsistencies. Quantity validity
@@ -137,7 +172,7 @@ function validateWorkingOrderShape(input: PlaceWorkingOrderInput): void {
         );
       }
       break;
-    case 'bracket':
+    case 'bracket': {
       if (takeProfitPrice == null || stopLossPrice == null) {
         throw new TradeError(
           'INVALID_ORDER',
@@ -147,8 +182,6 @@ function validateWorkingOrderShape(input: PlaceWorkingOrderInput): void {
       if (takeProfitPrice <= 0 || stopLossPrice <= 0) {
         throw new TradeError('INVALID_ORDER', 'Bracket prices must be positive');
       }
-      // For a long entry (buy), TP > entry > SL. The "entry" reference is the
-      // limit price if provided, otherwise the reference quote.
       if (direction === 'buy' && takeProfitPrice <= stopLossPrice) {
         throw new TradeError(
           'INVALID_ORDER',
@@ -161,7 +194,20 @@ function validateWorkingOrderShape(input: PlaceWorkingOrderInput): void {
           'For a short bracket, takeProfitPrice must be less than stopLossPrice',
         );
       }
+      // The entry is its limit, or for a market entry the quote it is placed
+      // at. With neither, the exits cannot be judged, so the order is refused
+      // rather than left to fire the moment it fills.
+      const entry = limitPrice ?? input.referencePrice;
+      if (entry == null || entry <= 0) {
+        throw new TradeError(
+          'INVALID_ORDER',
+          'A bracket with a market entry needs a current quote to check its exits against; set an entry limit or try again',
+        );
+      }
+      const [issue] = bracketExitIssues(direction, entry, takeProfitPrice, stopLossPrice);
+      if (issue) throw new TradeError('INVALID_ORDER', issue.message);
       break;
+    }
     case 'market':
       throw new TradeError(
         'INVALID_ORDER',

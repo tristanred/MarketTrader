@@ -117,7 +117,8 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   balance is set by its `INSERT`. What an open order holds — cash for a buy, shares for a sell —
   moves only through `reserveForOrder` / `releaseOrderHold` / `settleFill` / `reverseFill` in
   `services/order-reservation.ts`, which read it from the order's stored row; take locks cash row,
-  then holding, then the existing `trades` row. CodeQL: `cash-write-outside-cash-module`,
+  then holding, then the existing `trades` row. A reserving buy with no `reservedCash` throws
+  `CashHoldInvariantError` — never skip or default it. CodeQL: `cash-write-outside-cash-module`,
   `absolute-balance-write`.
 - `db` is typed as `LibSQLDatabase` everywhere, but on Postgres numeric columns come back as **strings**
   at runtime — wrap monetary reads (`cashBalance`, `price`, `avgCostBasis`) in `Number(...)`.
@@ -260,13 +261,16 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   a connecting socket.) What concerns
   one player — `order_placed` (resting or queued), `order_cancelled`, `order_triggered`,
   `trade_executed`, and `portfolio_changed` (an admin edit, a game reset, a removal) — goes only to
-  that player's sockets, through `GameClientRegistry.sendToPlayer`. The whole game hears only
+  that player's sockets, through `GameClientRegistry.sendToPlayer`; after a removal the announcer
+then closes that player's sockets for the game (`closePlayer`, 1008 as the sweep would), before
+the refresh, so they never hear the next board. The whole game hears only
   `leaderboard_update` (after a fill or an adjustment; throttled per game, deferred and never
   dropped; a snapshot is recorded with it only while the game is active) and `achievement_unlocked`. `broadcast` takes only `WsGameWideEvent`, so handing it a
   private event is a compile error; a new public event widens that union on purpose. The standings'
   `cashBalance` counts what open buy orders hold, so an order's placement, trigger or cancel moves no
   standings field and sends no board — a cash figure net of reservations would publish the order's
-  size. `tests/ws/order-privacy.test.ts` follows one player through real sockets and checks that
+  size. (The player's own `PortfolioPanel` shows the net figure, labelled "Available cash" so it is
+  not read as the standings' "Cash".) `tests/ws/order-privacy.test.ts` follows one player through real sockets and checks that
   nothing about them reaches a rival.
 - **Other players' orders are private on the client too** — an order event naming another player is
   ignored outright: no cache effect, no toast (`isAnotherPlayersOrder`, checked by the socket before
@@ -299,10 +303,11 @@ indices broadcaster loads settings first, the usage rollup flushes on stop). Reg
   awaited, from one `onClose` hook added last — Fastify runs `onClose` last-added first, so every
   loop has finished before the analysis service stops and `EventBus.drain()` waits out the handlers
   the loops' events started.
-- `disablePoller` (tests only; the name predates the registry) starts only the jobs registered with
+- `disableBackgroundWork` (tests only) starts only the jobs registered with
   `{ runsWhenDisabled: true }` (on `add` or `every`). That is for an access control that happens to
   run on a timer, and today only the two WS revalidation sweeps use it: switching off the loops
-  must not switch off a revocation, and the suites that test revocation build with `disablePoller`.
+  must not switch off a revocation, and the suites that test revocation build with
+  `disableBackgroundWork`.
   A bare test app that mounts a socket route gets its registry from `decorateBackgroundWork`
   (`tests/helpers/background-work.ts`).
 - The CodeQL query `unpaired-background-start` reports a start in `buildApp` that is neither
@@ -384,7 +389,7 @@ Abuse controls live in `packages/server/src/limits/` (ADR-018, `docs/design.md` 
 
   Tests opt in with `createTestAppWithDb(…, { limits: { disabled: false } })`; the fixture disables limits by default.
 - **The per-IP `@fastify/rate-limit` configs are a second layer, not a replacement.** Their `max` goes through `withPrivilegedIp` so the office allowlist lifts them too, and `LIMITS_ENABLED=false` leaves them on. Keep both layers, as with the login controls.
-- **Refusals** use `LimitExceededBody` (`code: 'LIMIT_EXCEEDED'`, plus `maturityDays` when `probation` is true): 429 + `Retry-After` for rates and windowed quotas, 409 for concurrent caps. A `LimitExceededError` thrown anywhere is turned into that body by `registerLimitErrorHandler(app, config, onUnrecorded?)`, which also records denials no enforcer saw.
+- **Refusals** use `LimitExceededBody` (`code: 'LIMIT_EXCEEDED'`, plus `maturityDays` when `probation` is true): 429 + `Retry-After` for rates and windowed quotas, 409 for concurrent caps. A `LimitExceededError` thrown anywhere is turned into that body by `registerLimitErrorHandler(app, config, onUnrecorded?)`, which also records denials no enforcer saw. It is the app's one `setErrorHandler`: any other 5xx is logged and answered with its status text, never `err.message` (Fastify's default would repeat it verbatim); a 4xx goes to Fastify's default handler unchanged. `onError` hooks (error capture) run before it, with the real error.
 - **Personal data:** a change that stores or ships new personal data (an IP, an email, free text about a person) updates `docs/pii-inventory.md` in the same commit.
 
 ---
@@ -543,9 +548,12 @@ pnpm --filter server db:studio     # open Drizzle Studio
 many shares an order may ask for, what it costs, which price fields are valid and what is sent;
 `TradeOrderDialog` only renders it, from the position view's price and position. A buy is sized at
 the price the server reserves cash at, so a limit, stop or stop-limit buy is sized even with no
-quote; a sell is estimated where it fills (a limit sell at its limit). `packages/shared/fixtures/order-reservation-cases.json` is
+quote; a sell is estimated where it fills (a limit sell at its limit). A bracket's exits are judged
+against its entry (its limit, or the quote it is placed at): take profit > entry > stop loss on a
+buy, the reverse on a sell. `packages/shared/fixtures/order-reservation-cases.json` is
 one table that a server route test and the ticket's test both read: a change to how the server
-reserves updates that table, and the ticket with it.
+reserves, or to which bracket exits it accepts (`bracketExits`), updates that table, and the ticket
+with it.
 
 **Game lifecycle** (rule 5's `game.status`; `services/game-lifecycle.ts`):
 

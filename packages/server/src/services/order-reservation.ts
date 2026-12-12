@@ -15,6 +15,20 @@ import {
 } from './holdings.js';
 import { orderIsOpen } from './open-order.js';
 
+/**
+ * A buy that should hold cash — not a bracket leg — has no `reservedCash` to
+ * take or give back. Corrupt state, reported and never repaired, like
+ * {@link HoldingInvariantError} for shares.
+ */
+export class CashHoldInvariantError extends Error {
+  constructor(order: { symbol: string; gamePlayerId: string }, operation: 'take' | 'give back') {
+    super(
+      `a resting buy for ${order.symbol} of game player ${order.gamePlayerId} has no cash reservation to ${operation}`,
+    );
+    this.name = 'CashHoldInvariantError';
+  }
+}
+
 /** The two `trades` columns that decide whether an open order took anything at placement. */
 export interface ReservationKeyed {
   parentTradeId: string | null;
@@ -81,6 +95,7 @@ export interface ReserveRefusalMessages {
  * returned, so the debit is the stored figure a cancel will refund.
  *
  * @throws {TradeError} `INSUFFICIENT_FUNDS` / `INSUFFICIENT_SHARES` when the player cannot cover it.
+ * @throws {CashHoldInvariantError} for a buy inserted with no `reservedCash`.
  */
 export async function reserveForOrder(
   tx: HoldingsTx,
@@ -89,9 +104,7 @@ export async function reserveForOrder(
 ): Promise<void> {
   if (!holdsOwnReservation(order)) return;
   if (order.direction === 'buy') {
-    if (order.reservedCash == null) {
-      throw new Error(`a resting buy for ${order.symbol} has no cash reservation to take`);
-    }
+    if (order.reservedCash == null) throw new CashHoldInvariantError(order, 'take');
     await debitCash(tx, order.gamePlayerId, Number(order.reservedCash), messages.funds);
   } else {
     await reserveShares(tx, { gamePlayerId: order.gamePlayerId, symbol: order.symbol }, order.quantity, messages.shares);
@@ -117,12 +130,15 @@ export interface OpenOrderHold extends ReservationKeyed {
  *   order stopped being open (a fill or cancel committed first).
  * @throws {HoldingInvariantError} when the order is still open and its holding
  *   does not reserve its shares: corrupt state, reported, never repaired.
+ * @throws {CashHoldInvariantError} for a buy that records no `reservedCash`.
  */
 export async function releaseOrderHold(tx: HoldingsTx, order: OpenOrderHold, lostRace: () => Error): Promise<void> {
   if (!holdsOwnReservation(order)) return;
   if (order.direction === 'buy') {
-    // A buy with no recorded reservation took nothing, so there is nothing to give back.
-    if (order.reservedCash != null) await creditCash(tx, order.gamePlayerId, Number(order.reservedCash));
+    // Every reserving buy is placed with its reservedCash, and only the fill
+    // that closes it clears the column, so an open one without it is corrupt.
+    if (order.reservedCash == null) throw new CashHoldInvariantError(order, 'give back');
+    await creditCash(tx, order.gamePlayerId, Number(order.reservedCash));
     return;
   }
   try {

@@ -39,7 +39,7 @@ describe('admin order actions — the audit row is part of the change', () => {
       db,
       provider,
       logger: false,
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: true,
       limits: { disabled: true },
       leaderboardThrottleMs: 0,
@@ -102,7 +102,8 @@ describe('admin order actions — the audit row is part of the change', () => {
 
     const res = await app.inject({ method: 'POST', url: `/admin/trades/${tradeId}/force-execute`, headers, payload: {} });
 
-    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(res.statusCode, res.body).toBe(500);
+    expect(res.body).not.toContain('audit write failed');
     expect(await statusOf(tradeId)).toBe('working');
     expect(await cash()).toBe(cashBefore);
     await app.orderAnnouncer.settled();
@@ -116,11 +117,30 @@ describe('admin order actions — the audit row is part of the change', () => {
 
     const res = await app.inject({ method: 'DELETE', url: `/admin/trades/${tradeId}`, headers });
 
-    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(res.statusCode, res.body).toBe(500);
+    expect(res.body).not.toContain('audit write failed');
     expect(await statusOf(tradeId)).toBe('working');
     expect(await cash()).toBe(cashBefore);
     await app.orderAnnouncer.settled();
     expect(toPlayer).not.toHaveBeenCalled();
+  });
+
+  it('a force-execute the player cannot cover is still refused with 409 execute_failed', async () => {
+    const { tradeId, cash } = await restingBuy();
+    const cashBefore = await cash();
+
+    // The order holds 100; a fill at 1,000,000 needs cash the player does not have.
+    const res = await app.inject({
+      method: 'POST',
+      url: `/admin/trades/${tradeId}/force-execute`,
+      headers,
+      payload: { price: 1_000_000 },
+    });
+
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json<{ error: string }>().error).toBe('execute_failed');
+    expect(await statusOf(tradeId)).toBe('working');
+    expect(await cash()).toBe(cashBefore);
   });
 
   it('with the audit written, both still work and are announced', async () => {

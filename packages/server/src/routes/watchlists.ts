@@ -188,10 +188,28 @@ export function watchlistRoutes(db: Db, limits: Limits) {
 
       // Checked only on the branch that inserts, so a user at the cap can still
       // fetch an existing list by name above.
-      const [row] = await capLock.run(userId, async () => {
+      const inserted = await capLock.run(userId, async () => {
         await limits.enforcer.enforceCount(request, 'watchlists', db, { userId });
-        return db.insert(watchlists).values({ userId, name }).returning();
+        try {
+          return await db.insert(watchlists).values({ userId, name }).returning();
+        } catch (err: unknown) {
+          // A parallel create of the same name won the unique index after the
+          // check above. Create is idempotent on name, so the answer is the
+          // winner's list, as it would have been a moment later. Any other
+          // failure is a fault.
+          if (!isUniqueConstraintError(err)) throw err;
+          return null;
+        }
       });
+      if (inserted === null) {
+        const [winner] = await db
+          .select({ id: watchlists.id })
+          .from(watchlists)
+          .where(and(eq(watchlists.userId, userId), eq(watchlists.name, name)));
+        if (!winner) return reply.status(500).send({ error: 'Failed to create watchlist' });
+        return reply.status(200).send(await loadWatchlistForUser(db, winner.id, userId));
+      }
+      const [row] = inserted;
       if (!row) return reply.status(500).send({ error: 'Failed to create watchlist' });
       const loaded = await loadWatchlistForUser(db, row.id, userId);
       return reply.status(201).send(loaded);

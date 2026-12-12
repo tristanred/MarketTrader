@@ -1,5 +1,5 @@
 {
-  "$comment": "What the server holds back when an order is placed, and so the largest quantity the trade ticket may offer. Read by packages/server/tests/routes/trading-reservation-sizing.test.ts (places each case against the real route) and packages/frontend/tests/lib/orderTicket.test.ts (evaluates each case with lib/orderTicket.ts). Nothing else keeps the two sides in step: change a rule on one side and that side's test fails here. Every case uses the quote and cash below unless it names its own cash.",
+  "$comment": "What the server holds back when an order is placed, and so the largest quantity the trade ticket may offer. Read by packages/server/tests/routes/trading-reservation-sizing.test.ts (places each case against the real route) and packages/frontend/tests/lib/orderTicket.test.ts (evaluates each case with lib/orderTicket.ts). Nothing else keeps the two sides in step: change a rule on one side and that side's test fails here. Every case uses the quote and cash below unless it names its own cash. `bracketExits` is the same pair's table for a bracket's exits.",
   "quote": 100,
   "cash": 10000,
   "cases": [
@@ -125,5 +125,84 @@
       },
       "maxQuantity": 20
     }
-  ]
+  ],
+  "bracketExits": {
+    "$comment": "Which bracket exits are accepted, judged against the entry: its limit when it has one, otherwise the quote above. A buy needs take profit > entry > stop loss, a sell the reverse; an exit at the entry is refused. `refused` names the field the ticket flags and the server refuses (null: accepted). `status` is the server's answer: 400 when the entry limit is in the request (the route's Zod schema), 422 INVALID_ORDER when the entry is the quote (validateWorkingOrderShape). Read by the same two tests as `cases`; each places one share, a sell after buying ten.",
+    "cases": [
+      {
+        "name": "a buy bracket with exits either side of its entry limit is accepted",
+        "order": { "direction": "buy", "orderType": "bracket", "limitPrice": 125, "takeProfitPrice": 150, "stopLossPrice": 100 },
+        "refused": null
+      },
+      {
+        "name": "a buy bracket whose take profit is below its entry limit is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "limitPrice": 125, "takeProfitPrice": 120, "stopLossPrice": 100 },
+        "refused": "takeProfitPrice",
+        "status": 400
+      },
+      {
+        "name": "a buy bracket whose stop loss is above its entry limit is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "limitPrice": 125, "takeProfitPrice": 150, "stopLossPrice": 130 },
+        "refused": "stopLossPrice",
+        "status": 400
+      },
+      {
+        "name": "a buy bracket with exits either side of the quote is accepted",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 150, "stopLossPrice": 50 },
+        "refused": null
+      },
+      {
+        "name": "a buy bracket whose take profit is below the quote is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 95, "stopLossPrice": 50 },
+        "refused": "takeProfitPrice",
+        "status": 422
+      },
+      {
+        "name": "a buy bracket whose take profit is at the quote is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 100, "stopLossPrice": 50 },
+        "refused": "takeProfitPrice",
+        "status": 422
+      },
+      {
+        "name": "a buy bracket whose stop loss is above the quote is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 150, "stopLossPrice": 105 },
+        "refused": "stopLossPrice",
+        "status": 422
+      },
+      {
+        "name": "a sell bracket with exits either side of the quote is accepted",
+        "order": { "direction": "sell", "orderType": "bracket", "takeProfitPrice": 50, "stopLossPrice": 150 },
+        "refused": null
+      },
+      {
+        "name": "a sell bracket whose take profit is above the quote is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "takeProfitPrice": 105, "stopLossPrice": 150 },
+        "refused": "takeProfitPrice",
+        "status": 422
+      },
+      {
+        "name": "a sell bracket whose stop loss is below the quote is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "takeProfitPrice": 50, "stopLossPrice": 95 },
+        "refused": "stopLossPrice",
+        "status": 422
+      },
+      {
+        "name": "a sell bracket with exits either side of its entry limit is accepted",
+        "order": { "direction": "sell", "orderType": "bracket", "limitPrice": 80, "takeProfitPrice": 70, "stopLossPrice": 90 },
+        "refused": null
+      },
+      {
+        "name": "a sell bracket whose take profit is above its entry limit is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "limitPrice": 80, "takeProfitPrice": 85, "stopLossPrice": 90 },
+        "refused": "takeProfitPrice",
+        "status": 400
+      },
+      {
+        "name": "a sell bracket whose stop loss is at its entry limit is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "limitPrice": 80, "takeProfitPrice": 70, "stopLossPrice": 80 },
+        "refused": "stopLossPrice",
+        "status": 400
+      }
+    ]
+  }
 }

@@ -106,6 +106,20 @@ export class GameClientRegistry {
   }
 
   /**
+   * Closes the live sockets `userId` holds in one game, and no other. Each
+   * leaves the registry through its session's own `close` listener; until then
+   * it is CLOSING, which every send here skips.
+   */
+  closePlayer(gameId: string, userId: string, code: number, reason: string): void {
+    const clients = this.games.get(gameId);
+    if (!clients) return;
+    for (const [socket, entry] of clients) {
+      if (entry.playerId !== userId || !isLive(socket)) continue;
+      try { socket.close(code, reason); } catch { /* already closing */ }
+    }
+  }
+
+  /**
    * Sends one event to a single socket — used for unicast replay on connect.
    * Silently skips sockets in a non-OPEN state, matching {@link broadcast}'s
    * fail-soft posture.

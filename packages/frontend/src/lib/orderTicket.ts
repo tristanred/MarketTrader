@@ -9,11 +9,13 @@
  * Two server rules are mirrored here, and nothing but the tests keeps them in step:
  * - the price-field rules: the Zod refinements on `POST /games/:id/trades`
  *   (`packages/server/src/routes/trading.ts`) and `validateWorkingOrderShape`
- *   (`services/working-order.ts`);
+ *   (`services/working-order.ts`), a bracket's exits against its entry included;
  * - the price a buy reserves cash at ({@link buyReservationPrice}):
  *   `computeBuyReservation` and the bracket branch of `placeWorkingOrder`
  *   (`services/working-order.ts`), and `reservePendingTrade` (`services/pending-trade.ts`).
- *   `packages/shared/fixtures/order-reservation-cases.json` is the table both sides test against.
+ *
+ * `packages/shared/fixtures/order-reservation-cases.json` is the table both sides test
+ * against: `cases` for the reserved price, `bracketExits` for a bracket's exits.
  */
 import type {
   OrderType,
@@ -145,27 +147,19 @@ export function evaluateOrderTicket(
   const limitRequired = orderType === 'limit' || orderType === 'stop_limit';
   const stopShown = orderType === 'stop' || orderType === 'stop_limit';
 
-  const stopLossPrice = field(isBracket, draft.stopLossPrice);
-  const takeProfit = field(isBracket, draft.takeProfitPrice);
-  const tp = takeProfit.price;
-  const sl = stopLossPrice.price;
-  // validateWorkingOrderShape: the exits are compared with each other, never
-  // with the entry, so this is the only ordering rule the ticket enforces.
-  const exitsCross = tp !== null && sl !== null && (direction === 'buy' ? tp <= sl : tp >= sl);
+  const quote = position.price?.value;
+  const limitPrice = field(limitRequired || isBracket, draft.limitPrice);
+  const exits = isBracket
+    ? bracketExits(direction, draft, limitPrice.price, quote)
+    : { takeProfitPrice: field(false, draft.takeProfitPrice), stopLossPrice: field(false, draft.stopLossPrice), judged: false };
   const fields = {
-    limitPrice: field(limitRequired || isBracket, draft.limitPrice),
+    limitPrice,
     stopPrice: field(stopShown, draft.stopPrice),
-    takeProfitPrice: exitsCross
-      ? {
-          ...takeProfit,
-          error:
-            direction === 'buy'
-              ? 'Must be above the stop loss on a buy bracket'
-              : 'Must be below the stop loss on a sell bracket',
-        }
-      : takeProfit,
-    stopLossPrice,
+    takeProfitPrice: exits.takeProfitPrice,
+    stopLossPrice: exits.stopLossPrice,
   };
+  const tp = fields.takeProfitPrice.price;
+  const sl = fields.stopLossPrice.price;
 
   const pricesValid = (() => {
     switch (orderType) {
@@ -178,12 +172,19 @@ export function evaluateOrderTicket(
       case 'stop_limit':
         return fields.limitPrice.price !== null && fields.stopPrice.price !== null;
       case 'bracket':
-        // The entry limit is optional, but one that is typed must be valid.
-        return tp !== null && sl !== null && !exitsCross && fields.limitPrice.error === null;
+        // The entry limit is optional, but one that is typed must be valid; and
+        // with no entry to judge the exits against, the server refuses the order.
+        return (
+          tp !== null &&
+          sl !== null &&
+          exits.judged &&
+          fields.takeProfitPrice.error === null &&
+          fields.stopLossPrice.error === null &&
+          fields.limitPrice.error === null
+        );
     }
   })();
 
-  const quote = position.price?.value;
   // With no market price `quote` is undefined, so an order estimated at the
   // quote is not sized or priced; one at a typed price is, as the server reserves it.
   const { unitPrice, basis: priceBasis } =
@@ -209,6 +210,39 @@ export function evaluateOrderTicket(
     total,
     fields,
     ready: maxQuantity >= 1 && pricesValid,
+  };
+}
+
+/**
+ * A bracket's exit fields, judged against its entry as `validateWorkingOrderShape`
+ * and the route's Zod schema do: the entry limit when one is typed, otherwise the
+ * quote. A buy needs take profit > entry > stop loss, a sell the reverse.
+ * `judged` is false when there is no entry to judge against (the server refuses those).
+ */
+function bracketExits(
+  direction: TradeDirection,
+  draft: Pick<OrderTicketDraft, 'takeProfitPrice' | 'stopLossPrice'>,
+  entryLimit: number | null,
+  quote: number | undefined,
+): { takeProfitPrice: PriceFieldState; stopLossPrice: PriceFieldState; judged: boolean } {
+  const takeProfit = field(true, draft.takeProfitPrice);
+  const stopLoss = field(true, draft.stopLossPrice);
+  const entry = entryLimit ?? quote;
+  if (entry === undefined) return { takeProfitPrice: takeProfit, stopLossPrice: stopLoss, judged: false };
+  const long = direction === 'buy';
+  const what = entryLimit !== null ? 'entry limit' : 'current price';
+  const tp = takeProfit.price;
+  const sl = stopLoss.price;
+  return {
+    takeProfitPrice:
+      tp !== null && (long ? tp <= entry : tp >= entry)
+        ? { ...takeProfit, error: `Must be ${long ? 'above' : 'below'} the ${what}` }
+        : takeProfit,
+    stopLossPrice:
+      sl !== null && (long ? sl >= entry : sl <= entry)
+        ? { ...stopLoss, error: `Must be ${long ? 'below' : 'above'} the ${what}` }
+        : stopLoss,
+    judged: true,
   };
 }
 

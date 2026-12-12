@@ -12,7 +12,7 @@ async function buildAppWithTrust(trustProxy: boolean | string): Promise<FastifyI
     db: await createTestDb(),
     provider: new MockStockProvider(),
     marketStatusProvider: new MockMarketStatusProvider(),
-    disablePoller: true,
+    disableBackgroundWork: true,
     limits: { disabled: true },
     disableRateLimit: false,
     // Off, so what these assert is the IP-keyed limiter and nothing else.

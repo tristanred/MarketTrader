@@ -89,19 +89,67 @@ describe('price fields', () => {
     expect(shown('bracket')).toEqual(['limitPrice', 'takeProfitPrice', 'stopLossPrice']);
   });
 
-  // validateWorkingOrderShape compares the exits with each other only, never
-  // with the entry, so the ticket refuses nothing more.
+  // The exits are judged against the entry (the server's rule): its limit when
+  // typed, otherwise the quote (100 here). The shared table below covers which
+  // are refused; these pin the wording.
   it.each([
-    ['buy', '90', '100', 'Must be above the stop loss on a buy bracket'],
-    ['buy', '100', '100', 'Must be above the stop loss on a buy bracket'],
-    ['buy', '110', '90', null],
-    ['sell', '110', '90', 'Must be below the stop loss on a sell bracket'],
-    ['sell', '90', '110', null],
-  ] as const)('a %s bracket with take profit %s and stop loss %s: %s', (direction, tp, sl, error) => {
-    const ticket = evaluate({ orderType: 'bracket', direction, takeProfitPrice: tp, stopLossPrice: sl });
-    expect(ticket.fields.takeProfitPrice.error).toBe(error);
-    expect(ticket.fields.stopLossPrice.error).toBeNull();
-    expect(ticket.ready).toBe(error === null);
+    ['buy', '', '95', '90', 'Must be above the current price', null],
+    ['buy', '', '110', '100', null, 'Must be below the current price'],
+    ['buy', '120', '110', '90', 'Must be above the entry limit', null],
+    ['buy', '120', '130', '125', null, 'Must be below the entry limit'],
+    ['sell', '', '105', '110', 'Must be below the current price', null],
+    ['sell', '', '90', '100', null, 'Must be above the current price'],
+    ['sell', '80', '85', '90', 'Must be below the entry limit', null],
+    ['sell', '80', '70', '75', null, 'Must be above the entry limit'],
+  ] as const)('a %s bracket with entry %j, take profit %s and stop loss %s: %s / %s', (direction, limit, tp, sl, tpError, slError) => {
+    const ticket = evaluate({ orderType: 'bracket', direction, limitPrice: limit, takeProfitPrice: tp, stopLossPrice: sl });
+    expect(ticket.fields.takeProfitPrice.error).toBe(tpError);
+    expect(ticket.fields.stopLossPrice.error).toBe(slError);
+    expect(ticket.ready).toBe(false);
+  });
+
+  it('is not ready to send a market-entry bracket with no price to judge its exits by', () => {
+    const exits = { orderType: 'bracket', takeProfitPrice: '50', stopLossPrice: '150' } as const;
+    const sell = evaluate({ ...exits, direction: 'sell' }, { price: null });
+    expect([sell.fields.takeProfitPrice.error, sell.fields.stopLossPrice.error]).toEqual([null, null]);
+    expect(sell.ready).toBe(false);
+    expect(evaluate({ ...exits, direction: 'sell' }).ready).toBe(true);
+  });
+});
+
+// The same table drives the server's route test (trading-reservation-sizing).
+interface BracketExitCase {
+  name: string;
+  order: {
+    direction: TradeDirection;
+    orderType: OrderType;
+    limitPrice?: number;
+    takeProfitPrice: number;
+    stopLossPrice: number;
+  };
+  refused: 'takeProfitPrice' | 'stopLossPrice' | null;
+}
+
+describe("a bracket's exits, judged against its entry (shared with the server)", () => {
+  const { quote, bracketExits } = JSON.parse(reservationTable) as {
+    quote: number;
+    bracketExits: { cases: BracketExitCase[] };
+  };
+  it.each(bracketExits.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    const ticket = evaluateOrderTicket(
+      draft({
+        direction: c.order.direction,
+        orderType: c.order.orderType,
+        limitPrice: c.order.limitPrice === undefined ? '' : String(c.order.limitPrice),
+        takeProfitPrice: String(c.order.takeProfitPrice),
+        stopLossPrice: String(c.order.stopLossPrice),
+      }),
+      { cashBalance: 100_000, availableShares: 10, price: quoted(quote) },
+      0,
+    );
+    const flagged = (['takeProfitPrice', 'stopLossPrice'] as const).filter((f) => ticket.fields[f].error !== null);
+    expect(flagged).toEqual(c.refused === null ? [] : [c.refused]);
+    expect(ticket.ready).toBe(c.refused === null);
   });
 });
 

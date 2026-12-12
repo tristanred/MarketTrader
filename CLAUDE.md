@@ -544,9 +544,12 @@ pnpm --filter server db:studio     # open Drizzle Studio
 many shares an order may ask for, what it costs, which price fields are valid and what is sent;
 `TradeOrderDialog` only renders it, from the position view's price and position. A buy is sized at
 the price the server reserves cash at, so a limit, stop or stop-limit buy is sized even with no
-quote; a sell is estimated where it fills (a limit sell at its limit). `packages/shared/fixtures/order-reservation-cases.json` is
+quote; a sell is estimated where it fills (a limit sell at its limit). A bracket's exits are judged
+against its entry (its limit, or the quote it is placed at): take profit > entry > stop loss on a
+buy, the reverse on a sell. `packages/shared/fixtures/order-reservation-cases.json` is
 one table that a server route test and the ticket's test both read: a change to how the server
-reserves updates that table, and the ticket with it.
+reserves, or to which bracket exits it accepts (`bracketExits`), updates that table, and the ticket
+with it.
 
 **Game lifecycle** (rule 5's `game.status`; `services/game-lifecycle.ts`):
 

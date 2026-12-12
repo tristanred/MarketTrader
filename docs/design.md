@@ -53,7 +53,8 @@ fills at or better:
 | Bracket | the entry limit, or the quote for a market entry | the same as a buy | the same |
 
 With no market price, an order whose price column reads "the quote" has nothing to be sized or
-estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, and
+estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, a
+market-entry bracket sell cannot be submitted (its exits have nothing to be judged against), and
 a market or stop sell is still sized from its shares but shows no figure. Every other order is
 sized, totalled and submittable from the price the player typed, exactly as with a quote, since the
 server reserves it there without one; only what needs the market price is withheld — the
@@ -64,9 +65,13 @@ through a reconnect can be replaced. Max is
 the largest quantity the server's own `price × quantity > cash` test accepts, in the same
 floating-point arithmetic. `packages/shared/fixtures/order-reservation-cases.json` is one table
 read by a server route test and the ticket's test, so a change to what the server reserves fails
-one of them until the table and the ticket follow. Field errors name the rule broken; a bracket's
-take profit must be above its stop loss on a buy and below it on a sell, the only ordering
-`validateWorkingOrderShape` checks (it does not compare either with the entry). A market order is
+one of them until the table and the ticket follow. Field errors name the rule broken. A bracket's
+exits are judged against its entry — the entry limit, or for a market entry the quote it is placed
+at: take profit above the entry and stop loss below it on a buy, the reverse on a sell, so neither
+exit fires the moment the entry fills. The server refuses a breach with 400 when the entry limit is
+in the request (the route's Zod schema) and 422 `INVALID_ORDER` against the quote
+(`validateWorkingOrderShape`), and refuses a market-entry bracket it cannot quote; the same file's
+`bracketExits` table holds both sides to that rule. A market order is
 sent without a term. The confirmation is built from the response alone: a fill at the price and
 quantity the server filled, a resting order at the prices it stored, a queued order with the cash
 it held.

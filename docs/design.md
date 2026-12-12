@@ -183,11 +183,11 @@ one writer, `services/cash.ts`, as ADR-020 does for holdings:
   A reserving buy with no `reservedCash` to take or give back throws
   `CashHoldInvariantError`, as a holding that does not carry a sell's
   reservation throws `HoldingInvariantError`: reported, never repaired.
-- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
-  take the cash row, then the holding, then the existing `trades` row being
-  flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,
-  then the holdings, then resets the cash, so on Postgres it can deadlock with a
-  concurrent fill in that game (one transaction is aborted; no money moves).
+- **Lock order.** Placement, cancel, expiry, fills, the admin trade edits and
+  `GameLifecycle.reset` take the cash row, then the holding, then the existing
+  `trades` row being flipped, edited or deleted. Reset writes the cash first,
+  then deletes the holdings and the trades, so on Postgres a reset racing a fill
+  waits for it instead of deadlocking.
 - **Test invariant.** `expectCashInvariant` replays a player's balance from the
   starting cash, executed trades and open buys after the order and admin tests.
 

@@ -4,8 +4,8 @@ import { BackgroundWork } from '../../src/workers/background-work.js';
 /**
  * Gives a bare Fastify app (one not built by `buildApp`) the `backgroundWork`
  * its socket routes register their revalidation sweeps on. Call before
- * registering those routes. It is disabled, as under `disablePoller`, so only
- * jobs that run when disabled start; it starts on `ready`/`listen` and stops on close.
+ * registering those routes. It is disabled, as under `disableBackgroundWork`, so
+ * only jobs that run when disabled start; it starts on `ready`/`listen` and stops on close.
  */
 export function decorateBackgroundWork(app: FastifyInstance): BackgroundWork {
   const work = new BackgroundWork({ enabled: false, logger: app.log });

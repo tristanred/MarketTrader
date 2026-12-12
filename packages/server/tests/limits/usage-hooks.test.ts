@@ -184,7 +184,7 @@ describe('usage hooks on the per-IP rate-limit layer', () => {
       db: await createTestDb(),
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: false,
       limits: { disabled: false },
       loginThrottle: { disabled: true },

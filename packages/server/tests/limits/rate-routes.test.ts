@@ -139,7 +139,7 @@ describe('privileged multiplier on the per-IP layer', () => {
       db: await createTestDb(),
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: false,
       limits: { disabled: false },
       loginThrottle: { disabled: true },

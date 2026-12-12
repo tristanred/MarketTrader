@@ -82,8 +82,8 @@ export async function buildApp(
     db?: Db;
     provider?: StockProvider;
     marketStatusProvider?: MarketStatusProvider;
-    /** Starts none of the app's background loops (see {@link BackgroundWork}). Tests only. */
-    disablePoller?: boolean;
+    /** Starts no background work except jobs registered with `runsWhenDisabled` (see {@link BackgroundWork}). Tests only. */
+    disableBackgroundWork?: boolean;
     /** When true, registers the rate-limit plugin with no real ceiling. Tests only. */
     disableRateLimit?: boolean;
     /** Pass `{ disabled: true }` in tests; thresholds come from `runtimeConfig`. */
@@ -108,7 +108,7 @@ export async function buildApp(
     db = globalDb,
     provider: injectedProvider,
     marketStatusProvider: injectedMarketStatus,
-    disablePoller = false,
+    disableBackgroundWork = false,
     disableRateLimit = false,
     loginThrottle,
     leaderboardThrottleMs,
@@ -181,7 +181,7 @@ export async function buildApp(
   // after every other one in this function: Fastify runs onClose hooks
   // last-added first, so every loop has finished before the analysis service
   // stops and the bus drains.
-  const background = new BackgroundWork({ enabled: !disablePoller, logger: app.log });
+  const background = new BackgroundWork({ enabled: !disableBackgroundWork, logger: app.log });
   app.decorate('backgroundWork', background);
 
   // After overrides load, so the first resolved limit already reflects them.

@@ -299,10 +299,11 @@ indices broadcaster loads settings first, the usage rollup flushes on stop). Reg
   awaited, from one `onClose` hook added last — Fastify runs `onClose` last-added first, so every
   loop has finished before the analysis service stops and `EventBus.drain()` waits out the handlers
   the loops' events started.
-- `disablePoller` (tests only; the name predates the registry) starts only the jobs registered with
+- `disableBackgroundWork` (tests only) starts only the jobs registered with
   `{ runsWhenDisabled: true }` (on `add` or `every`). That is for an access control that happens to
   run on a timer, and today only the two WS revalidation sweeps use it: switching off the loops
-  must not switch off a revocation, and the suites that test revocation build with `disablePoller`.
+  must not switch off a revocation, and the suites that test revocation build with
+  `disableBackgroundWork`.
   A bare test app that mounts a socket route gets its registry from `decorateBackgroundWork`
   (`tests/helpers/background-work.ts`).
 - The CodeQL query `unpaired-background-start` reports a start in `buildApp` that is neither

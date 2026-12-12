@@ -612,7 +612,7 @@ describe('leaderboard throttle — a burst of fills', () => {
       provider,
       marketStatusProvider: new MockMarketStatusProvider(),
       logger: false,
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: true,
       limits: { disabled: true },
       leaderboardThrottleMs: 60_000,

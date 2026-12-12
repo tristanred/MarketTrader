@@ -101,7 +101,7 @@ describe('WebSocket credentials never travel in the URL (F6, F22)', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       limits: { disabled: true },
       disableRateLimit: true,
       leaderboardThrottleMs: 0,

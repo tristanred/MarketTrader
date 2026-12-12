@@ -82,7 +82,7 @@ export async function createTestAppWithDb(
     db,
     provider: provider ?? new MockStockProvider(),
     marketStatusProvider: marketStatusProvider ?? new MockMarketStatusProvider(),
-    disablePoller: true,
+    disableBackgroundWork: true,
     disableRateLimit: true,
     // Same reasoning as disableRateLimit: shared fixtures make repeated bad-password
     // calls that would otherwise trip the per-account throttle. Tests that exercise

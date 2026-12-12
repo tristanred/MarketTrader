@@ -46,7 +46,7 @@ describe('GET /ws/live (global socket)', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       limits: { disabled: true },
       disableRateLimit: true,
       leaderboardThrottleMs: 0,

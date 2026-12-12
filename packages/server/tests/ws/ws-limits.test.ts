@@ -78,7 +78,7 @@ describe('WebSocket limits', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: true,
       leaderboardThrottleMs: 0,
       limits: { disabled: true },

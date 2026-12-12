@@ -25,7 +25,7 @@ declare class BackgroundWork {
   stop(): Promise<void>;
 }
 
-export async function buildApp(disablePoller: boolean) {
+export async function buildApp(disableBackgroundWork: boolean) {
   const app = Fastify({});
 
   // OK: method start paired with stop on the same object.
@@ -37,11 +37,11 @@ export async function buildApp(disablePoller: boolean) {
 
   // BAD: started, never stopped.
   const broadcaster = new Broadcaster();
-  if (!disablePoller) {
+  if (!disableBackgroundWork) {
     await broadcaster.start();
   }
 
-  if (!disablePoller) {
+  if (!disableBackgroundWork) {
     // OK: nested in an if, handle stopped in an onClose hook.
     const poller = startPricePoller();
     app.addHook('onClose', async () => {
@@ -92,7 +92,7 @@ export async function buildApp(disablePoller: boolean) {
   // OK: not a background start (no receiver variable to own it).
   new Feed().describe();
 
-  const work = new BackgroundWork({ enabled: !disablePoller });
+  const work = new BackgroundWork({ enabled: !disableBackgroundWork });
 
   // OK: the factory returns the start's own handle.
   work.add('poller', () => startPricePoller());

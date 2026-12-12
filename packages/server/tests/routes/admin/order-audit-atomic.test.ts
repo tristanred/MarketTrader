@@ -39,7 +39,7 @@ describe('admin order actions — the audit row is part of the change', () => {
       db,
       provider,
       logger: false,
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: true,
       limits: { disabled: true },
       leaderboardThrottleMs: 0,

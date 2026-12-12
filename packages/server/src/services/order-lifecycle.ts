@@ -4,6 +4,7 @@ import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { TradeError } from '../providers/index.js';
+import type { HoldingsTx } from './holdings.js';
 import { releaseOrderHold } from './order-reservation.js';
 import { orderIsOpen, type OpenOrderStatus } from './open-order.js';
 import { fillOpenOrder, type ExecuteTradeResult, type OpenOrderFillResult } from './trade.js';
@@ -63,14 +64,15 @@ export interface CancelOpenOrderInput {
  * Cancels one open order and gives back what it holds: a buy's reserved cash,
  * a sell's reserved shares (bracket take-profit/stop-loss legs hold neither).
  * Cancelling a bracket entry cancels its legs too (`PARENT_CANCELLED`). One
- * transaction; the flip is guarded on the row still being open.
+ * transaction — a savepoint inside the caller's, given one — and the flip is
+ * guarded on the row still being open.
  *
  * @returns every cancelled id, the order's first.
  * @throws {OpenOrderNotFoundError} when no matching open order exists or a fill or cancel won the race.
  * @throws {HoldingInvariantError} when a sell's shares are not reserved on its holding.
  */
 export async function cancelOpenOrder(
-  db: Db,
+  db: Db | HoldingsTx,
   input: CancelOpenOrderInput,
 ): Promise<{ cancelledIds: string[] }> {
   const { trades } = schema;

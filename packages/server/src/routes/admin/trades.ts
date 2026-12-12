@@ -67,10 +67,21 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
 
       // Through the one cancel, so whatever the order holds (cash for a buy,
       // shares for a sell) is released with it.
+      // The audit row commits with the cancel or not at all.
       const input = { gamePlayerId: trade.gamePlayerId, tradeId: id, reason: 'admin_cancel' };
       let cancelledIds: string[];
       try {
-        ({ cancelledIds } = await cancelOpenOrder(db, input));
+        cancelledIds = await db.transaction(async (tx) => {
+          const cancelled = await cancelOpenOrder(tx, input);
+          await recordAdminAction(tx, {
+            adminUserId: adminId,
+            action: 'trade.cancel',
+            targetType: 'trade',
+            targetId: id,
+            before: { status: trade.status },
+          });
+          return cancelled.cancelledIds;
+        });
       } catch (err) {
         if (err instanceof OpenOrderNotFoundError) {
           return reply.status(409).send({ error: 'race_lost' });
@@ -78,16 +89,6 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
         throw err;
       }
       await announcer.announce({ kind: 'cancelled', orders: cancelledOrders(input, cancelledIds) });
-
-      await db.transaction(async (tx) => {
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'trade.cancel',
-          targetType: 'trade',
-          targetId: id,
-          before: { status: trade.status },
-        });
-      });
 
       return reply.status(204).send();
     });
@@ -117,22 +118,8 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
           // round-trip, and the game may have ended or the entry been reversed.
           const late = await forceExecuteRefusal(tx, trade);
           if (late) throw new AdminRefusal(409, late);
-          return fillOpenOrder(tx, trade, price);
-        });
-      } catch (err: unknown) {
-        if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
-        const msg = err instanceof Error ? err.message : String(err);
-        return reply.status(409).send({ error: 'execute_failed', message: msg });
-      }
-
-      // The fill has committed in its own transaction. Nothing below may answer
-      // as if it had not: an admin told "failed" would force-execute it again.
-      await announcer.announceAll([
-        { kind: 'filled', result, origin: 'admin' },
-        { kind: 'cancelled', orders: siblingsCancelledBy(result, trade.gamePlayerId) },
-      ]);
-      try {
-        await db.transaction(async (tx) => {
+          const filled = await fillOpenOrder(tx, trade, price);
+          // The audit row commits with the fill or not at all.
           await recordAdminAction(tx, {
             adminUserId: adminId,
             action: 'trade.force_execute',
@@ -142,10 +129,20 @@ export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: Or
             after: { status: 'executed', price },
             metadata: { overrideUsed: overridePrice !== undefined },
           });
+          return filled;
         });
-      } catch (err) {
-        request.log.error({ err, tradeId: id }, 'force-execute filled the order but its audit row was not written');
+      } catch (err: unknown) {
+        if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
+        const msg = err instanceof Error ? err.message : String(err);
+        return reply.status(409).send({ error: 'execute_failed', message: msg });
       }
+
+      // Never rejects: the fill has committed, and an admin told "failed"
+      // would force-execute it again.
+      await announcer.announceAll([
+        { kind: 'filled', result, origin: 'admin' },
+        { kind: 'cancelled', orders: siblingsCancelledBy(result, trade.gamePlayerId) },
+      ]);
 
       return reply.status(200).send(result.trade);
     });

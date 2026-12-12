@@ -7,6 +7,7 @@ import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
 import type { GameLifecycle } from '../../services/game-lifecycle.js';
 import { cancelOpenOrdersInGame } from '../../services/order-lifecycle.js';
+import type { OrderAnnouncer } from '../../services/order-announcer.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -50,9 +51,10 @@ const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(fals
  *   DELETE /admin/games/:id                — cascade-delete
  *   POST   /admin/games/:id/players        — enrol a user
  *   DELETE /admin/games/:id/players/:playerId — remove a player
- *   POST   /admin/games/:id/cancel-working-orders
+ *   POST   /admin/games/:id/cancel-working-orders — each cancel is announced through `announcer`;
+ *                                        answers `{ cancelled, failed }`, an order that fails left open
  */
-export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
+export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { games, gamePlayers, trades, users } = schema;
@@ -329,6 +331,8 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
         });
       });
 
+      // The row is gone, so the announcer is told who it belonged to.
+      await announcer.announce({ kind: 'removed', gameId: id, userId: existing.userId });
       return reply.status(204).send();
     });
 
@@ -424,7 +428,11 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
       const { id } = request.params;
       const adminId = request.user.id;
 
-      const { cancelled, considered } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
+      const { cancelled, considered, orders, failures } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
+      await announcer.announce({ kind: 'cancelled', orders });
+      for (const f of failures) {
+        request.log.error({ err: f.error, tradeId: f.tradeId, gameId: id }, 'admin bulk cancel could not cancel an order; left open');
+      }
 
       await db.transaction(async (tx) => {
         await recordAdminAction(tx, {
@@ -432,11 +440,11 @@ export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle) {
           action: 'game.cancel_working_orders',
           targetType: 'game',
           targetId: id,
-          metadata: { cancelled, considered },
+          metadata: { cancelled, considered, failed: failures.length },
         });
       });
 
-      return reply.status(200).send({ cancelled });
+      return reply.status(200).send({ cancelled, failed: failures.length });
     });
   };
 }

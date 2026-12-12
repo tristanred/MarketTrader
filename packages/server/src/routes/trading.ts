@@ -12,16 +12,13 @@ import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { nextSessionClose } from '../services/market-calendar.js';
 import { isTradingOpen } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
-import { emitTradeEvents } from '../services/trade-emit.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
 import { reservePendingTrade, listPendingTrades } from '../services/pending-trade.js';
 import { placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
-import { cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
+import { cancelledOrders, cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
-import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
-import type { GameClientRegistry } from '../ws/registry.js';
-import type { EventBus } from '../events/bus.js';
+import type { OrderAnnouncer } from '../services/order-announcer.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import type { Limits } from '../limits/index.js';
 import { subjectOf } from '../limits/resolver.js';
@@ -29,8 +26,6 @@ import { rateLimitFor } from '../limits/rate.js';
 import { setRetryAfter } from './retry-after.js';
 import { errorResponseSchema, playerPortfolioSchema } from './_common-schemas.js';
 import { meters } from '../observability/telemetry.js';
-
-const LEADERBOARD_THROTTLE_MS = 1_000;
 
 const placeTradeSchema = z
   .object({
@@ -91,9 +86,8 @@ const tradesQuerySchema = z.object({
  * - `GET  /games/:id/trades`     — trade history for the caller in this game, newest first.
  * - `GET  /games/:id/portfolio`  — current holdings enriched with live prices and P&L.
  *
- * When a registry is provided, `trade_executed` and `leaderboard_update` WebSocket
- * events are broadcast to all connected clients in the game. The leaderboard broadcast
- * is throttled to at most once per second per game (map lives in this closure).
+ * Every committed placement, fill and cancel is handed to `announcer`, which
+ * owns the socket events, the domain events and the leaderboard refresh.
  * `config` supplies the live stale-trade and rate-limit-backoff settings.
  * `limits` supplies the caller's open-order cap. `lifecycle` brings the game's status
  * up to date before an order is accepted.
@@ -105,13 +99,8 @@ export function tradingRoutes(
   config: ConfigReader,
   limits: Limits,
   lifecycle: GameLifecycle,
-  registry?: GameClientRegistry,
-  leaderboardThrottleMs = LEADERBOARD_THROTTLE_MS,
-  bus?: EventBus,
+  announcer: OrderAnnouncer,
 ) {
-  // Per-game leaderboard throttle: gameId → timestamp of last broadcast (ms)
-  const lastLeaderboardBroadcast = new Map<string, number>();
-
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
 
@@ -292,14 +281,7 @@ export function tradingRoutes(
               ...(referencePrice != null && { referencePrice }),
               openOrderLimit,
             });
-            if (registry) {
-              for (const order of orders) {
-                registry.broadcast(gameId, {
-                  event: 'order_placed',
-                  data: { playerId: gamePlayer.userId, order },
-                });
-              }
-            }
+            await announcer.announce({ kind: 'placed', gamePlayerId: gamePlayer.id, orders });
             return reply.status(202).send({ orders });
           } catch (err) {
             if (err instanceof TradeError) {
@@ -357,6 +339,7 @@ export function tradingRoutes(
                 reservedPrice: reservedQuote.price,
                 openOrderLimit,
               });
+              await announcer.announce({ kind: 'placed', gamePlayerId: gamePlayer.id, orders: [pending] });
               return reply.status(202).send({ pending });
             } catch (err) {
               if (err instanceof TradeError) {
@@ -432,72 +415,7 @@ export function tradingRoutes(
           .where(eq(gamePlayers.id, gamePlayer.id))
           .limit(1);
 
-        // Emit on the in-process bus for achievement (and future) consumers.
-        // Decoupled from the WS broadcast so the engine still runs in tests
-        // that don't provide a `registry`.
-        if (bus) {
-          void bus.emit({
-            type: 'trade.executed',
-            gameId,
-            gamePlayerId: gamePlayer.id,
-            symbol: trade.symbol,
-            direction: trade.direction as 'buy' | 'sell',
-            quantity: trade.quantity,
-            price: Number(trade.price),
-            tradeId: trade.id,
-            executedAt: trade.executedAt!,
-            origin: 'player',
-          });
-          void emitTradeEvents({
-            bus,
-            db,
-            provider,
-            gameId,
-            gamePlayerId: gamePlayer.id,
-            cashAfter: Number(updatedPlayer?.cashBalance ?? 0),
-            symbol: trade.symbol,
-            direction: trade.direction as 'buy' | 'sell',
-            quantity: trade.quantity,
-            result,
-            executedAt: trade.executedAt!,
-          }).catch((err) => {
-            request.log?.error({ err }, 'failed to emit trade follow-on events');
-          });
-        }
-
-        // ── WebSocket broadcasts ──────────────────────────────────────────────
-        if (registry) {
-          // Immediate: notify all game clients that a trade occurred
-          registry.broadcast(gameId, {
-            event: 'trade_executed',
-            data: {
-              playerId: gamePlayer.userId,
-              symbol: trade.symbol,
-              direction: trade.direction as TradeDirection,
-              quantity: trade.quantity,
-              price: Number(trade.price),
-              executedAt: trade.executedAt!,
-            },
-          });
-
-          // Throttled: leaderboard may recompute at most once per second per game
-          const now = Date.now();
-          const last = lastLeaderboardBroadcast.get(gameId) ?? 0;
-          if (now - last >= leaderboardThrottleMs) {
-            lastLeaderboardBroadcast.set(gameId, now);
-            // Fire-and-forget — do not delay the HTTP response.
-            // recordSnapshot internally calls computeLeaderboard once and uses
-            // the result for both the WS broadcast and the snapshot rows, so
-            // there's no double work here.
-            recordSnapshot(db, gameId, bus)
-              .then((entries) => {
-                registry.broadcast(gameId, { event: 'leaderboard_update', data: entries });
-              })
-              .catch(() => {
-                // Swallow — a failed leaderboard broadcast must not affect the HTTP response
-              });
-          }
-        }
+        await announcer.announce({ kind: 'filled', result, origin: 'player' });
 
         const responseBody: {
           trade: typeof trade;
@@ -594,19 +512,9 @@ export function tradingRoutes(
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
         try {
-          const { cancelledIds } = await cancelOpenOrder(db, {
-            gamePlayerId: gamePlayer.id,
-            tradeId,
-            reason: 'USER_CANCELLED',
-          });
-          if (registry) {
-            for (const id of cancelledIds) {
-              registry.broadcast(gameId, {
-                event: 'order_cancelled',
-                data: { playerId: gamePlayer.userId, tradeId: id, reason: 'USER_CANCELLED' },
-              });
-            }
-          }
+          const input = { gamePlayerId: gamePlayer.id, tradeId, reason: 'USER_CANCELLED' };
+          const { cancelledIds } = await cancelOpenOrder(db, input);
+          await announcer.announce({ kind: 'cancelled', orders: cancelledOrders(input, cancelledIds) });
           return reply.status(204).send();
         } catch (err) {
           if (err instanceof OpenOrderNotFoundError) {
@@ -667,18 +575,17 @@ export function tradingRoutes(
           .limit(1);
         if (!gamePlayer) return reply.status(404).send({ error: 'You are not a member of this game' });
 
+        const input = { gamePlayerId: gamePlayer.id, tradeId: pendingId, reason: 'USER_CANCELLED' };
+        let cancelledIds: string[];
         try {
-          await cancelOpenOrder(db, {
-            gamePlayerId: gamePlayer.id,
-            tradeId: pendingId,
-            reason: 'USER_CANCELLED',
-          });
+          ({ cancelledIds } = await cancelOpenOrder(db, input));
         } catch (err) {
           if (err instanceof OpenOrderNotFoundError) {
             return reply.status(404).send({ error: 'Pending trade not found' });
           }
           throw err;
         }
+        await announcer.announce({ kind: 'cancelled', orders: cancelledOrders(input, cancelledIds) });
         return reply.status(204).send();
       },
     );

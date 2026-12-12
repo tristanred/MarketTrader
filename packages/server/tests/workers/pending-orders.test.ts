@@ -14,6 +14,7 @@ import { placeWorkingOrder } from '../../src/services/working-order.js';
 import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { getMarks, updateMarks } from '../../src/services/position-high-water.js';
 import { runPendingOrdersTick } from '../../src/workers/pending-orders.js';
+import { OrderAnnouncer } from '../../src/services/order-announcer.js';
 import { GameLifecycle } from '../../src/services/game-lifecycle.js';
 
 const START = 10_000;
@@ -74,7 +75,7 @@ describe('runPendingOrdersTick — every sell records the close', () => {
         db,
         provider,
         marketStatusProvider: new MockMarketStatusProvider(),
-        bus,
+        announcer: new OrderAnnouncer({ db, provider, bus, leaderboardThrottleMs: 0 }),
         lifecycle: new GameLifecycle({ db, bus, config: RuntimeConfig.fromEnvironment() }),
         config: RuntimeConfig.fromEnvironment(),
       });

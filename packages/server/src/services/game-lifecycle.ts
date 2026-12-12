@@ -14,6 +14,7 @@ import { recordAdminAction } from './admin-audit.js';
 import { deleteHoldingsAlongWithOrders } from './holdings.js';
 import { resetGameCash } from './cash.js';
 import { cancelOpenOrdersInGame, GAME_ENDED } from './order-lifecycle.js';
+import type { OrderAnnouncer } from './order-announcer.js';
 import { toIsoUtc } from '../limits/account.js';
 
 type GameRow = typeof schema.games.$inferSelect;
@@ -25,12 +26,14 @@ export type GameRecord = { id: string; startDate: string; endDate: string; statu
 /**
  * What a {@link GameLifecycle} needs. The bus is not optional: a transition
  * without it loses its effects. `config` supplies the live `GAME_MAX_PLAYERS`.
+ * Without `announcer`, neither the orders a game's end cancels nor a reset reach any socket.
  */
 export interface GameLifecycleDeps {
   db: Db;
   bus: EventBus;
   config: ConfigReader;
   logger?: FastifyBaseLogger;
+  announcer?: OrderAnnouncer;
 }
 
 /** The settings a new game is created with; bounds are the caller's to check. */
@@ -129,12 +132,14 @@ export class GameLifecycle {
   private readonly bus: EventBus;
   private readonly config: ConfigReader;
   private readonly logger: FastifyBaseLogger | undefined;
+  private readonly announcer: OrderAnnouncer | undefined;
 
   constructor(deps: GameLifecycleDeps) {
     this.db = deps.db;
     this.bus = deps.bus;
     this.config = deps.config;
     this.logger = deps.logger;
+    this.announcer = deps.announcer;
   }
 
   /**
@@ -331,6 +336,7 @@ export class GameLifecycle {
    * starting cash, audited in the same transaction; `has_dependents` when trades
    * exist unless `force`. Status, snapshots, stats and achievements are kept, so
    * an ended game stays ended and its finale is neither undone nor re-run.
+   * Each player is then sent `portfolio_changed` and the game a fresh leaderboard.
    */
   async reset(adminId: string, gameId: string, force: boolean): Promise<ResetResult> {
     const { db } = this;
@@ -346,7 +352,7 @@ export class GameLifecycle {
     const tradeCount = Number(tradesRow[0]?.c ?? 0);
     if (!force && tradeCount > 0) return { kind: 'has_dependents', executedTrades: tradeCount };
 
-    await db.transaction(async (tx) => {
+    const resetPlayers = await db.transaction(async (tx) => {
       const playerRows = await tx.select({ id: gamePlayers.id }).from(gamePlayers).where(eq(gamePlayers.gameId, gameId));
       const playerIds = playerRows.map((p) => p.id);
       if (playerIds.length > 0) {
@@ -361,7 +367,9 @@ export class GameLifecycle {
         targetId: gameId,
         metadata: { wipedTrades: tradeCount, playerCount: playerIds.length, force },
       });
+      return playerIds;
     });
+    await this.announcer?.announce({ kind: 'adjusted', gamePlayerIds: resetPlayers });
     return { kind: 'reset' };
   }
 
@@ -487,7 +495,7 @@ export class GameLifecycle {
   /**
    * The end of a game: the one place that runs when a game has just ended and
    * this call won the guarded write. It runs after that write has committed,
-   * outside any transaction, in this order: cancel open orders, final snapshot,
+   * outside any transaction, in this order: cancel (and announce) open orders, final snapshot,
    * final ranking, day-counter flush, `game.ended`. At most once: a crash before
    * it loses it (the pending-orders tick still cancels the orders).
    */
@@ -497,7 +505,14 @@ export class GameLifecycle {
     // so the ranking is the same either way, and the pending-orders tick
     // cancels whatever is left (cancelOpenOrdersInEndedGames).
     try {
-      await cancelOpenOrdersInGame(db, gameId, GAME_ENDED);
+      const { orders, failures } = await cancelOpenOrdersInGame(db, gameId, GAME_ENDED);
+      await this.announcer?.announce({ kind: 'cancelled', orders });
+      for (const f of failures) {
+        this.logger?.error(
+          { err: f.error, gameId, tradeId: f.tradeId },
+          'cancelling open orders at game end failed for one order; the next pending-orders tick retries',
+        );
+      }
     } catch (err) {
       this.logger?.error({ err, gameId }, 'cancelling open orders at game end failed; the next pending-orders tick retries');
     }

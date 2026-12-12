@@ -28,10 +28,8 @@ export interface EmitTradeEventsParams {
  * holding at cost when its quote fails with a provider error — so emits cannot
  * block on a flaky price provider. Those ratios then weigh that holding at cost.
  *
- * Existing `trade.executed` emits at the call site are unchanged — this helper
- * only handles the two new events introduced by the additional-achievements
- * work. Wrap with `void` + `.catch` at the call site to keep emits off the
- * critical path.
+ * Called only by `OrderAnnouncer` (`order-announcer.ts`) after a fill, which emits
+ * `trade.executed` itself and runs this off the critical path.
  */
 export async function emitTradeEvents(p: EmitTradeEventsParams): Promise<void> {
   let topConcentrationRatio = 0;

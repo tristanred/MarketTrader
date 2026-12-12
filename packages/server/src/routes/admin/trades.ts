@@ -5,19 +5,22 @@ import { and, eq } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import { cancelOpenOrder, OpenOrderNotFoundError } from '../../services/order-lifecycle.js';
+import {
+  cancelledOrders,
+  cancelOpenOrder,
+  OpenOrderNotFoundError,
+  siblingsCancelledBy,
+} from '../../services/order-lifecycle.js';
 import { isOpenOrderStatus } from '../../services/open-order.js';
 import { fillOpenOrder } from '../../services/trade.js';
-import { emitTradeEvents } from '../../services/trade-emit.js';
 import type { StockProvider } from '../../providers/index.js';
 import { TradeError } from '../../providers/index.js';
 import { creditCash, debitCash } from '../../services/cash.js';
 import { holdsOwnReservation, reverseFill } from '../../services/order-reservation.js';
 import { statusAt } from '../../services/game-lifecycle.js';
-import { HoldingHistoryMismatchError, repriceBuyInHolding } from '../../services/holdings.js';
+import { HoldingHistoryMismatchError, repriceBuyInHolding, type HoldingsTx } from '../../services/holdings.js';
 import { AdminRefusal } from './refusal.js';
-import type { EventBus } from '../../events/bus.js';
-import type { GameClientRegistry } from '../../ws/registry.js';
+import type { OrderAnnouncer } from '../../services/order-announcer.js';
 import type { TradeDirection } from '@markettrader/shared';
 
 const RACE_LOST = {
@@ -41,13 +44,10 @@ const priceBody = z.object({ price: z.number().positive() });
  *   PATCH  /admin/trades/:id/price     — adjust the recorded fill price; cash
  *                                        delta is applied, holdings unchanged.
  *                                        Refuses if it would push cash < 0.
+ *
+ * Cancels and force-executes are announced through `announcer` like the player's own.
  */
-export function adminTradesRoutes(
-  db: Db,
-  provider: StockProvider,
-  bus?: EventBus,
-  registry?: GameClientRegistry,
-) {
+export function adminTradesRoutes(db: Db, provider: StockProvider, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { trades, gamePlayers, portfolios } = schema;
@@ -67,24 +67,28 @@ export function adminTradesRoutes(
 
       // Through the one cancel, so whatever the order holds (cash for a buy,
       // shares for a sell) is released with it.
+      // The audit row commits with the cancel or not at all.
+      const input = { gamePlayerId: trade.gamePlayerId, tradeId: id, reason: 'admin_cancel' };
+      let cancelledIds: string[];
       try {
-        await cancelOpenOrder(db, { gamePlayerId: trade.gamePlayerId, tradeId: id, reason: 'admin_cancel' });
+        cancelledIds = await db.transaction(async (tx) => {
+          const cancelled = await cancelOpenOrder(tx, input);
+          await recordAdminAction(tx, {
+            adminUserId: adminId,
+            action: 'trade.cancel',
+            targetType: 'trade',
+            targetId: id,
+            before: { status: trade.status },
+          });
+          return cancelled.cancelledIds;
+        });
       } catch (err) {
         if (err instanceof OpenOrderNotFoundError) {
           return reply.status(409).send({ error: 'race_lost' });
         }
         throw err;
       }
-
-      await db.transaction(async (tx) => {
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'trade.cancel',
-          targetType: 'trade',
-          targetId: id,
-          before: { status: trade.status },
-        });
-      });
+      await announcer.announce({ kind: 'cancelled', orders: cancelledOrders(input, cancelledIds) });
 
       return reply.status(204).send();
     });
@@ -102,16 +106,20 @@ export function adminTradesRoutes(
       if (!isOpenOrderStatus(trade.status)) {
         return reply.status(409).send({ error: 'invalid_status', message: `Trade is ${trade.status}` });
       }
-      const refusal = await forceExecuteRefusal(trade);
+      const refusal = await forceExecuteRefusal(db, trade);
       if (refusal) return reply.status(409).send(refusal);
 
       const price = overridePrice ?? (await provider.getQuote(trade.symbol)).price;
 
+      let result;
       try {
-        const result = await fillOpenOrder(db, trade, price);
-        const executed = result.trade;
-
-        await db.transaction(async (tx) => {
+        result = await db.transaction(async (tx) => {
+          // Again inside the fill's transaction: the quote above was a network
+          // round-trip, and the game may have ended or the entry been reversed.
+          const late = await forceExecuteRefusal(tx, trade);
+          if (late) throw new AdminRefusal(409, late);
+          const filled = await fillOpenOrder(tx, trade, price);
+          // The audit row commits with the fill or not at all.
           await recordAdminAction(tx, {
             adminUserId: adminId,
             action: 'trade.force_execute',
@@ -121,78 +129,22 @@ export function adminTradesRoutes(
             after: { status: 'executed', price },
             metadata: { overrideUsed: overridePrice !== undefined },
           });
+          return filled;
         });
-
-        // Emit on the in-process bus so the achievement engine (and any
-        // other domain-event consumer) treats an admin-driven force-execute
-        // the same as a normal fill. Also broadcast `trade_executed` over
-        // the per-game WebSocket so connected clients refresh their
-        // portfolio / activity panels without waiting for a manual refresh.
-        // Mirrors the emit + broadcast pair in routes/trading.ts.
-        if (bus || registry) {
-          // The trades table has no gameId/userId columns; resolve both
-          // via gamePlayers in one lookup so we don't issue two queries.
-          const [player] = await db
-            .select({ gameId: gamePlayers.gameId, userId: gamePlayers.userId })
-            .from(gamePlayers)
-            .where(eq(gamePlayers.id, trade.gamePlayerId))
-            .limit(1);
-          if (player) {
-            if (bus) {
-              void bus.emit({
-                type: 'trade.executed',
-                gameId: player.gameId,
-                gamePlayerId: trade.gamePlayerId,
-                symbol: trade.symbol,
-                direction: trade.direction as TradeDirection,
-                quantity: trade.quantity,
-                price: Number(executed.price),
-                tradeId: id,
-                executedAt: executed.executedAt!,
-                origin: 'admin',
-              });
-              const [updated] = await db
-                .select({ cashBalance: gamePlayers.cashBalance })
-                .from(gamePlayers)
-                .where(eq(gamePlayers.id, trade.gamePlayerId))
-                .limit(1);
-              void emitTradeEvents({
-                bus,
-                db,
-                provider,
-                gameId: player.gameId,
-                gamePlayerId: trade.gamePlayerId,
-                cashAfter: Number(updated?.cashBalance ?? 0),
-                symbol: trade.symbol,
-                direction: trade.direction as 'buy' | 'sell',
-                quantity: trade.quantity,
-                result,
-                executedAt: executed.executedAt!,
-              }).catch((err) => {
-                request.log?.error({ err }, 'failed to emit trade follow-on events');
-              });
-            }
-            if (registry) {
-              registry.broadcast(player.gameId, {
-                event: 'trade_executed',
-                data: {
-                  playerId: player.userId,
-                  symbol: trade.symbol,
-                  direction: trade.direction as TradeDirection,
-                  quantity: trade.quantity,
-                  price: Number(executed.price),
-                  executedAt: executed.executedAt!,
-                },
-              });
-            }
-          }
-        }
-
-        return reply.status(200).send(executed);
       } catch (err: unknown) {
+        if (err instanceof AdminRefusal) return reply.status(err.status).send(err.body);
         const msg = err instanceof Error ? err.message : String(err);
         return reply.status(409).send({ error: 'execute_failed', message: msg });
       }
+
+      // Never rejects: the fill has committed, and an admin told "failed"
+      // would force-execute it again.
+      await announcer.announceAll([
+        { kind: 'filled', result, origin: 'admin' },
+        { kind: 'cancelled', orders: siblingsCancelledBy(result, trade.gamePlayerId) },
+      ]);
+
+      return reply.status(200).send(result.trade);
     });
 
     /**
@@ -201,9 +153,12 @@ export function adminTradesRoutes(
      * of an unfilled bracket would sell shares the bracket never bought and
      * cancel its sibling, leaving the entry with no exits.
      */
-    async function forceExecuteRefusal(trade: typeof trades.$inferSelect): Promise<{ error: string; message: string } | null> {
+    async function forceExecuteRefusal(
+      reader: Db | HoldingsTx,
+      trade: typeof trades.$inferSelect,
+    ): Promise<{ error: string; message: string } | null> {
       const { games } = schema;
-      const [game] = await db
+      const [game] = await reader
         .select({ id: games.id, startDate: games.startDate, endDate: games.endDate, status: games.status })
         .from(gamePlayers)
         .innerJoin(games, eq(gamePlayers.gameId, games.id))
@@ -214,7 +169,7 @@ export function adminTradesRoutes(
         return { error: 'game_not_active', message: `Orders can only be filled in an active game; this game is ${status ?? 'gone'}.` };
       }
       if (!holdsOwnReservation(trade) && trade.parentTradeId != null) {
-        const [entry] = await db
+        const [entry] = await reader
           .select({ status: trades.status })
           .from(trades)
           .where(eq(trades.id, trade.parentTradeId))
@@ -324,6 +279,7 @@ export function adminTradesRoutes(
         throw err;
       }
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [trade.gamePlayerId] });
       return reply.status(204).send();
     });
 
@@ -408,6 +364,7 @@ export function adminTradesRoutes(
         throw err;
       }
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [trade.gamePlayerId] });
       return reply.status(204).send();
     });
   };

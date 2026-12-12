@@ -58,6 +58,7 @@ import { attachErrorCapture } from './observability/error-capture.js';
 import { registerOtel } from './plugins/otel.js';
 import { EventBus } from './events/bus.js';
 import { GameLifecycle } from './services/game-lifecycle.js';
+import { OrderAnnouncer } from './services/order-announcer.js';
 import { AchievementEngine } from './achievements/engine.js';
 import { registerAnalytics } from './observability/analytics.js';
 import { getPostHog, type AnalyticsClient } from './observability/posthog.js';
@@ -71,6 +72,8 @@ declare module 'fastify' {
   interface FastifyInstance {
     /** The app's background loops; {@link BackgroundWork.running} says which are live. */
     backgroundWork: BackgroundWork;
+    /** The app's one {@link OrderAnnouncer}; a test awaits its `settled()` rather than sleeping. */
+    orderAnnouncer: OrderAnnouncer;
   }
 }
 
@@ -210,7 +213,16 @@ export async function buildApp(
     achievementEngine.stop();
   });
 
-  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log });
+  const announcer = new OrderAnnouncer({
+    db,
+    provider,
+    registry,
+    bus,
+    logger: app.log,
+    ...(leaderboardThrottleMs !== undefined && { leaderboardThrottleMs }),
+  });
+  app.decorate('orderAnnouncer', announcer);
+  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log, announcer });
 
   const stopAnalytics = registerAnalytics(bus, db, analytics);
   app.addHook('onClose', async () => {
@@ -253,7 +265,7 @@ export async function buildApp(
   });
   await app.register(stockAnalysisRoutes(stockAnalysis, runtimeConfig));
   await app.register(
-    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, lifecycle, registry, leaderboardThrottleMs, bus),
+    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, lifecycle, announcer),
   );
   await app.register(marketStatusRoutes(marketStatusProvider, runtimeConfig));
   await app.register(watchlistRoutes(db, limits));
@@ -265,7 +277,7 @@ export async function buildApp(
     registry.countForUser(userId) + globalRegistry.countForUser(userId);
   await registerAdminGuard(app, db);
   await app.register(
-    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, lifecycle, bus, registry),
+    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, lifecycle, announcer),
   );
   await app.register(adminAchievementsRoutes(db, achievementEngine, systemSettings));
   const wsLimits = { limits, config: runtimeConfig, countUserSockets };
@@ -302,8 +314,7 @@ export async function buildApp(
       db,
       provider,
       marketStatusProvider,
-      registry,
-      bus,
+      announcer,
       lifecycle,
       config: runtimeConfig,
       logger: app.log,
@@ -333,6 +344,12 @@ export async function buildApp(
   );
 
   await background.start();
+  // Before background.stop's hook, so after it at close: a route's or the
+  // last tick's leaderboard refresh finishes before the bus drains and the
+  // database closes, and nothing is announced into a closed announcer.
+  app.addHook('onClose', async () => {
+    await announcer.close();
+  });
   app.addHook('onClose', async () => {
     await background.stop();
   });

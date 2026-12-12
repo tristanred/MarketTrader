@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '../../../src/db/index.js';
@@ -90,7 +90,7 @@ describe('order lifecycle — rules that live in one path only', () => {
     return row;
   }
 
-  const forceExecute = (tradeId: string, price: number) =>
+  const forceExecute = (tradeId: string, price?: number) =>
     app.inject({
       method: 'POST',
       url: `/admin/trades/${tradeId}/force-execute`,
@@ -172,6 +172,51 @@ describe('order lifecycle — rules that live in one path only', () => {
     expect(await cashOf(gamePlayerId)).toBe(cashBefore);
   });
 
+  // The quote is a network round-trip: a game that ends during it must not
+  // get a fill, so the check is repeated inside the fill's transaction.
+  it('force-execute is refused when the game ends between the check and the fill', async () => {
+    const { gameId, gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    const [order] = await placeWorkingOrder(db, {
+      gamePlayerId, symbol, direction: 'buy', quantity: 2,
+      orderType: 'limit', timeInForce: 'gtc', limitPrice: 50,
+    });
+    const cashBefore = await cashOf(gamePlayerId);
+    const quote = vi.spyOn(provider, 'getQuote').mockImplementationOnce(async (s) => {
+      await endGame(gameId);
+      return { symbol: s, price: 50, change: 0, changePercent: 0, fetchedAt: new Date().toISOString() };
+    });
+    try {
+      const res = await forceExecute(order!.id);
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ error: 'game_not_active' });
+    } finally {
+      quote.mockRestore();
+    }
+    expect((await tradeOf(order!.id)).status).toBe('working');
+    expect(await cashOf(gamePlayerId)).toBe(cashBefore);
+  });
+
+  it('force-execute of a leg is refused when its entry is reversed between the check and the fill', async () => {
+    const { gamePlayerId } = await newGame();
+    const symbol = nextSymbol();
+    const { entry, tp } = await placeBracket(gamePlayerId, symbol);
+    await fillOpenOrder(db, await tradeOf(entry.id), 100);
+    const quote = vi.spyOn(provider, 'getQuote').mockImplementationOnce(async (s) => {
+      const reversed = await app.inject({ method: 'POST', url: `/admin/trades/${entry.id}/reverse`, headers: auth() });
+      expect(reversed.statusCode, reversed.body).toBe(204);
+      return { symbol: s, price: 120, change: 0, changePercent: 0, fetchedAt: new Date().toISOString() };
+    });
+    try {
+      const res = await forceExecute(tp.id);
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ error: 'bracket_entry_not_filled' });
+    } finally {
+      quote.mockRestore();
+    }
+    expect((await tradeOf(tp.id)).status).toBe('working');
+  });
+
   // Stored status lags the clock until the tick sweeps it; the dates decide.
   it('force-execute is refused in a game past its end date that is still marked active', async () => {
     const { gameId, gamePlayerId } = await newGame();
@@ -250,7 +295,8 @@ describe('order lifecycle — rules that live in one path only', () => {
       .set({ expiresAt: '2000-01-01T00:00:00.000Z' })
       .where(eq(schema.trades.id, pending.id));
 
-    const { cancelledIds, failures } = await expireDayOrders(db);
+    const { cancelled, failures } = await expireDayOrders(db);
+    const cancelledIds = cancelled.map((c) => c.tradeId);
 
     expect(failures).toEqual([]);
     expect(cancelledIds).toContain(pending.id);

@@ -1,12 +1,13 @@
-import { and, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import type { OrderType, Trade, TradeDirection } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { TradeError } from '../providers/index.js';
+import type { HoldingsTx } from './holdings.js';
 import { releaseOrderHold } from './order-reservation.js';
 import { orderIsOpen, type OpenOrderStatus } from './open-order.js';
-import { fillOpenOrder, type ExecuteTradeResult } from './trade.js';
+import { fillOpenOrder, type ExecuteTradeResult, type OpenOrderFillResult } from './trade.js';
 
 /** Most single-symbol quote requests in flight when the provider has no batch path. */
 const MAX_CONCURRENT_QUOTES = 8;
@@ -63,14 +64,15 @@ export interface CancelOpenOrderInput {
  * Cancels one open order and gives back what it holds: a buy's reserved cash,
  * a sell's reserved shares (bracket take-profit/stop-loss legs hold neither).
  * Cancelling a bracket entry cancels its legs too (`PARENT_CANCELLED`). One
- * transaction; the flip is guarded on the row still being open.
+ * transaction — a savepoint inside the caller's, given one — and the flip is
+ * guarded on the row still being open.
  *
  * @returns every cancelled id, the order's first.
  * @throws {OpenOrderNotFoundError} when no matching open order exists or a fill or cancel won the race.
  * @throws {HoldingInvariantError} when a sell's shares are not reserved on its holding.
  */
 export async function cancelOpenOrder(
-  db: Db,
+  db: Db | HoldingsTx,
   input: CancelOpenOrderInput,
 ): Promise<{ cancelledIds: string[] }> {
   const { trades } = schema;
@@ -108,17 +110,48 @@ export async function cancelOpenOrder(
   });
 }
 
+/** One order a cancel took out of the book, with the reason stored on its row. */
+export interface CancelledOrder {
+  tradeId: string;
+  gamePlayerId: string;
+  reason: string;
+}
+
+/**
+ * What {@link cancelOpenOrder} cancelled, as one record per order: the order
+ * itself with `input.reason`, any bracket legs with `PARENT_CANCELLED`.
+ */
+export function cancelledOrders(input: CancelOpenOrderInput, cancelledIds: readonly string[]): CancelledOrder[] {
+  return cancelledIds.map((tradeId) => ({
+    tradeId,
+    gamePlayerId: input.gamePlayerId,
+    reason: tradeId === input.tradeId ? input.reason : 'PARENT_CANCELLED',
+  }));
+}
+
+/** The bracket legs a fill cancelled ({@link OpenOrderFillResult.cancelledSiblingIds}), one record each. */
+export function siblingsCancelledBy(fill: OpenOrderFillResult, gamePlayerId: string): CancelledOrder[] {
+  return fill.cancelledSiblingIds.map((tradeId) => ({ tradeId, gamePlayerId, reason: 'OCO_SIBLING_FILLED' }));
+}
+
 /**
  * Cancels every open order in a game with `reason`. An order filled or
- * cancelled since the list was read is skipped; any other failure is thrown.
+ * cancelled since the list was read is skipped; one that cannot be cancelled
+ * is returned in `failures` and does not stop the others.
  *
- * @returns how many cancels succeeded (`cancelled`) out of the open orders read (`considered`).
+ * @returns how many cancels succeeded (`cancelled`) out of the open orders read
+ *   (`considered`), and every order cancelled, bracket legs included (`orders`).
  */
 export async function cancelOpenOrdersInGame(
   db: Db,
   gameId: string,
   reason: string,
-): Promise<{ cancelled: number; considered: number }> {
+): Promise<{
+  cancelled: number;
+  considered: number;
+  orders: CancelledOrder[];
+  failures: Array<{ tradeId: string; error: unknown }>;
+}> {
   const { gamePlayers, trades } = schema;
   const open = await db
     .select({ id: trades.id, gamePlayerId: trades.gamePlayerId })
@@ -127,15 +160,20 @@ export async function cancelOpenOrdersInGame(
     .where(and(eq(gamePlayers.gameId, gameId), orderIsOpen()));
 
   let cancelled = 0;
+  const orders: CancelledOrder[] = [];
+  const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of open) {
+    const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason };
     try {
-      await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason });
+      const result = await cancelOpenOrder(db, input);
       cancelled++;
+      orders.push(...cancelledOrders(input, result.cancelledIds));
     } catch (err) {
-      if (!(err instanceof OpenOrderNotFoundError)) throw err;
+      if (err instanceof OpenOrderNotFoundError) continue;
+      failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelled, considered: open.length };
+  return { cancelled, considered: open.length, orders, failures };
 }
 
 /** `trades.cancel_reason` of an order that was still open when its game ended. */
@@ -145,48 +183,73 @@ export const GAME_ENDED = 'GAME_ENDED';
 const ENDED_GAME_CANCELS_PER_CALL = 200;
 
 /**
+ * Where {@link cancelOpenOrdersInEndedGames} stopped: the last trade id it read.
+ * The worker keeps one across ticks, so orders that fail every time cannot
+ * hold the first page forever; a short page wraps it back to the start.
+ */
+export class EndedGameCursor {
+  after: string | null = null;
+}
+
+/**
  * Enforces that an ended game holds no open orders: cancels, with
  * {@link GAME_ENDED}, open orders whose game's status is `ended`, at most
- * `limit` per call (the rest on the next). An order that cannot be cancelled is
- * returned in `failures` and does not stop the others.
+ * `limit` per call in trade-id order, starting after `cursor` and moving it on
+ * (the rest on the next call). An order that cannot be cancelled is returned in
+ * `failures` and does not stop the others.
+ *
+ * @returns every order cancelled, bracket legs included, each with the reason stored on its row.
  */
 export async function cancelOpenOrdersInEndedGames(
   db: Db,
   limit = ENDED_GAME_CANCELS_PER_CALL,
-): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
+  cursor = new EndedGameCursor(),
+): Promise<{ cancelled: CancelledOrder[]; failures: Array<{ tradeId: string; error: unknown }> }> {
   const { games, gamePlayers, trades } = schema;
   const open = await db
     .select({ id: trades.id, gamePlayerId: trades.gamePlayerId })
     .from(trades)
     .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
     .innerJoin(games, eq(gamePlayers.gameId, games.id))
-    .where(and(eq(games.status, 'ended'), orderIsOpen()))
+    .where(
+      and(
+        eq(games.status, 'ended'),
+        orderIsOpen(),
+        cursor.after === null ? undefined : gt(trades.id, cursor.after),
+      ),
+    )
+    .orderBy(asc(trades.id))
     .limit(limit);
+  cursor.after = open.length < limit ? null : (open[open.length - 1]?.id ?? null);
 
-  const cancelledIds: string[] = [];
+  const cancelled: CancelledOrder[] = [];
   const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of open) {
+    const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: GAME_ENDED };
     try {
-      const result = await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: GAME_ENDED });
-      cancelledIds.push(...result.cancelledIds);
+      const result = await cancelOpenOrder(db, input);
+      cancelled.push(...cancelledOrders(input, result.cancelledIds));
     } catch (err) {
       // Gone already: cancelled with its bracket entry earlier in this loop, or by another path.
       if (err instanceof OpenOrderNotFoundError) continue;
       failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelledIds, failures };
+  return { cancelled, failures };
 }
 
 /**
  * Cancels every open order whose `expiresAt` is in the past (`TIF_EXPIRED`),
  * releasing what it holds. An order that cannot be cancelled is returned in
  * `failures` and does not stop the others from expiring.
+ *
+ * @returns every order cancelled, each with the reason stored on its row: an
+ *   expired bracket entry's legs go as `PARENT_CANCELLED`.
  */
 export async function expireDayOrders(
   db: Db,
   now = new Date().toISOString(),
-): Promise<{ cancelledIds: string[]; failures: Array<{ tradeId: string; error: unknown }> }> {
+): Promise<{ cancelled: CancelledOrder[]; failures: Array<{ tradeId: string; error: unknown }> }> {
   const { trades } = schema;
   const expired = await db
     .select()
@@ -199,22 +262,19 @@ export async function expireDayOrders(
       ),
     );
 
-  const cancelledIds: string[] = [];
+  const cancelled: CancelledOrder[] = [];
   const failures: Array<{ tradeId: string; error: unknown }> = [];
   for (const row of expired) {
+    const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason: 'TIF_EXPIRED' };
     try {
-      const result = await cancelOpenOrder(db, {
-        gamePlayerId: row.gamePlayerId,
-        tradeId: row.id,
-        reason: 'TIF_EXPIRED',
-      });
-      cancelledIds.push(...result.cancelledIds);
+      const result = await cancelOpenOrder(db, input);
+      cancelled.push(...cancelledOrders(input, result.cancelledIds));
     } catch (err) {
       if (err instanceof OpenOrderNotFoundError) continue;
       failures.push({ tradeId: row.id, error: err });
     }
   }
-  return { cancelledIds, failures };
+  return { cancelled, failures };
 }
 
 /**
@@ -245,7 +305,8 @@ export type SweepOutcome =
  * quote; working orders fill when {@link isTriggered} holds and, for a bracket
  * leg, once its entry has filled. Every fill goes through {@link fillOpenOrder},
  * so a bracket leg's fill cancels its sibling. An order whose fill can no
- * longer be funded is cancelled through {@link cancelOpenOrder}.
+ * longer be funded is cancelled through {@link cancelOpenOrder}, and a bracket
+ * entry's legs with it, each reported as an outcome of its own.
  *
  * One quote per symbol, through the provider's batch path. With `fanOut`, at
  * most `maxSymbols` symbols per sweep and the rest on the following ones (their
@@ -316,8 +377,8 @@ export async function sweepOpenOrders(
       // still being open and rolls everything back when it is not.
       const result = await fillOpenOrder(db, row, quote);
       outcomes.push({ kind: 'filled', ...ids, row, trade: result.trade, result });
-      for (const tradeId of result.cancelledSiblingIds) {
-        outcomes.push({ kind: 'cancelled', ...ids, tradeId, reason: 'OCO_SIBLING_FILLED' });
+      for (const sibling of siblingsCancelledBy(result, row.gamePlayerId)) {
+        outcomes.push({ kind: 'cancelled', stage, ...sibling });
       }
     } catch (err) {
       if (err instanceof TradeError && err.code === 'ORDER_NOT_WORKING') continue;
@@ -327,8 +388,12 @@ export async function sweepOpenOrders(
         continue;
       }
       try {
-        await cancelOpenOrder(db, { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason });
-        outcomes.push({ kind: 'cancelled', ...ids, reason });
+        const input = { gamePlayerId: row.gamePlayerId, tradeId: row.id, reason };
+        const { cancelledIds } = await cancelOpenOrder(db, input);
+        // A bracket entry takes its unfilled legs with it; each is an outcome of its own.
+        for (const cancelled of cancelledOrders(input, cancelledIds)) {
+          outcomes.push({ kind: 'cancelled', stage, ...cancelled });
+        }
       } catch (cancelErr) {
         // Gone already: a cancel or another fill got there first.
         if (!(cancelErr instanceof OpenOrderNotFoundError)) {

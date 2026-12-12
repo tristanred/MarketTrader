@@ -8,7 +8,7 @@ import { meters, tracer } from '../observability/telemetry.js';
 import { applyTradeStats, applyPositionCloseStats } from './game-player-stats.js';
 import { heldCash, holdsOwnReservation, holdsShares, settleFill, type OpenOrderHold } from './order-reservation.js';
 import { cancelOcoSiblings, orderIsOpen } from './open-order.js';
-import { availableShares } from './holdings.js';
+import { availableShares, type HoldingsTx } from './holdings.js';
 
 /**
  * Validates that a buy order can be filled given the player's current cash.
@@ -144,7 +144,7 @@ export function executeTrade(db: Db, params: ExecuteTradeParams): Promise<Execut
 }
 
 /** {@link executeTrade} with the fill's side effects on other orders kept in the result. */
-async function executeTraced(db: Db, params: ExecuteTradeParams): Promise<OpenOrderFillResult> {
+async function executeTraced(db: Db | HoldingsTx, params: ExecuteTradeParams): Promise<OpenOrderFillResult> {
   const startedAt = Date.now();
   // `resting` fills come from the trigger/settlement workers, `immediate` ones
   // straight off the trade endpoint. Worth separating: they have very different
@@ -183,13 +183,15 @@ async function executeTraced(db: Db, params: ExecuteTradeParams): Promise<OpenOr
  * the order — its reserved cash, whether it holds its own shares, its OCO
  * sibling — is read from `row`, so no caller can describe an order differently
  * from how it was placed. Filling a bracket leg cancels the other leg in the
- * same transaction, whoever fills it (trigger worker or admin).
+ * same transaction, whoever fills it (trigger worker or admin). Given a
+ * caller's transaction, the fill runs inside it (as a savepoint), so the
+ * caller's checks and writes there commit or roll back with it.
  *
  * @throws {TradeError} as {@link executeTrade}; `ORDER_NOT_WORKING` when the
  *   order was cancelled or filled before this call could claim it.
  */
 export function fillOpenOrder(
-  db: Db,
+  db: Db | HoldingsTx,
   row: typeof schema.trades.$inferSelect,
   price: number,
 ): Promise<OpenOrderFillResult> {
@@ -204,7 +206,7 @@ export function fillOpenOrder(
 }
 
 /** The transaction itself. Split out so {@link executeTrade} stays a thin telemetry wrapper. */
-async function runTrade(db: Db, params: ExecuteTradeParams): Promise<OpenOrderFillResult> {
+async function runTrade(db: Db | HoldingsTx, params: ExecuteTradeParams): Promise<OpenOrderFillResult> {
   const { gamePlayerId, symbol, direction, quantity, price, openOrder } = params;
   const { gamePlayers, portfolios, trades } = schema;
   const position = { gamePlayerId, symbol };

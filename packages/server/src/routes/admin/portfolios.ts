@@ -11,6 +11,7 @@ import { loadPlayerPortfolio } from '../../services/portfolio.js';
 import { addShares, removeAvailableShares, SharesReservedError, wipeHoldings } from '../../services/holdings.js';
 import { setCashBalance } from '../../services/cash.js';
 import { TradeError } from '../../providers/index.js';
+import type { OrderAnnouncer } from '../../services/order-announcer.js';
 import { AdminRefusal } from './refusal.js';
 import { errorResponseSchema, playerPortfolioSchema } from '../_common-schemas.js';
 
@@ -37,9 +38,10 @@ const holdingsBody = z.object({
  *
  * Share edits go through `services/holdings.ts` and never cut into shares an
  * open sell order holds: such an edit is refused with 409 `shares_reserved`
- * until the orders are cancelled.
+ * until the orders are cancelled. Each change, once committed, sends the player
+ * `portfolio_changed` and the game a fresh leaderboard.
  */
-export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
+export function adminPortfoliosRoutes(db: Db, provider: StockProvider, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { gamePlayers, portfolios } = schema;
@@ -96,6 +98,7 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
       });
       if (before == null) return reply.status(404).send({ error: 'Player not found' });
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [playerId] });
       return reply.status(204).send();
     });
 
@@ -181,6 +184,7 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
         throw err;
       }
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [playerId] });
       return reply.status(204).send();
     });
 
@@ -218,6 +222,7 @@ export function adminPortfoliosRoutes(db: Db, provider: StockProvider) {
         throw err;
       }
 
+      await announcer.announce({ kind: 'adjusted', gamePlayerIds: [playerId] });
       return reply.status(200).send({ holdingsWiped: result });
     });
   };

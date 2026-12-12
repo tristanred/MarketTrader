@@ -191,7 +191,9 @@ loser answers 409 `race_lost`. A buy edit on a holding that is not what its
 trades replay to (an admin share grant or removal, or a cost basis from before
 v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
 achievements are not re-derived, nor is the average after a reversal (*Known
-Gaps*).
+Gaps*). Once committed, these edits — and the admin cash and holdings edits, a
+game reset and a player's removal — send the player concerned `portfolio_changed`
+and the game a fresh `leaderboard_update` (*Real-Time Behavior*).
 
 ### Open orders
 
@@ -236,7 +238,10 @@ module, `services/order-lifecycle.ts`, for both statuses:
   order now, at the quote or an override price, through `fillOpenOrder`. It is
   refused with 409 `game_not_active` when the game's dates say it is not running,
   and with 409 `bracket_entry_not_filled` for a take-profit or stop-loss leg
-  whose entry has not filled.
+  whose entry has not filled — checked before the quote and again inside the
+  fill's transaction, which also writes the audit row. The admin cancel writes
+  its audit row in the cancel's transaction too, so neither change commits
+  without its record.
 
 ### Pricing a holding
 
@@ -586,7 +591,23 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 The server maintains a set of "watched symbols" per active game (union of all symbols any player holds). A price polling loop (configurable interval, default 5s) fetches prices for all watched symbols and broadcasts `price_update` events to all connected clients in that game's WebSocket channel.
 
-After a trade, the server broadcasts a `leaderboard_update` event recalculated with the latest prices — from the trade route at most once per second per game, and from the settler once per game it touched in a tick. An admin force-execute broadcasts the fill but no `leaderboard_update`.
+Every game-socket event about an order, a trade, a player's account or the standings is sent by the one `OrderAnnouncer` (`services/order-announcer.ts`), after the transaction commits — for the trade routes, the admin routes, the pending-orders worker and `GameLifecycle` alike. Achievement unlocks are the exception: the achievement engine broadcasts them, and the live route replays them to a socket as it connects.
+
+| Event | Sent to | When |
+|---|---|---|
+| `order_placed` | the owner's sockets | an order starts resting (`WorkingOrder`) or is queued for the open (`PendingTrade`) |
+| `order_cancelled` | the owner's sockets | any cancel — the player, an admin (one order or the bulk cancel), expiry, a parent's cancel, an OCO sibling's fill, the game's end, a fill that cannot be covered — with the reason stored on the row |
+| `order_triggered` | the owner's sockets | a stop-limit's stop crosses |
+| `trade_executed` | the trader's sockets | any fill — market order, settle, trigger, admin force-execute |
+| `portfolio_changed` `{ playerId }` | that player's sockets | an admin reverses a trade, edits a fill price, sets cash, adjusts or wipes holdings, or removes the player; a reset sends it to every player |
+| `leaderboard_update` | the whole game | after a fill or one of the admin changes above |
+| `achievement_unlocked` | the whole game | an unlock |
+
+`GameClientRegistry.broadcast` accepts only `WsGameWideEvent` (`leaderboard_update`, `achievement_unlocked`), so a private event cannot be broadcast by mistake. Placing, triggering or cancelling an order sends no `leaderboard_update`: nothing on the board moves.
+
+**The leaderboard payload.** Each `LeaderboardEntry` carries `rank`, `playerId`, `gamePlayerId`, `username`, `cashBalance` and `totalValue`. `cashBalance` includes the cash the player's open buy orders hold, so it never moves when an order is placed or cancelled — a figure net of reservations would show every rival the order's price × quantity. `totalValue` is that cash plus the market value of every share owned, open sells' shares included.
+
+**The throttle.** Refreshes are throttled per game (`leaderboardThrottleMs`, 1 s) and shared by every caller. A refresh asked for inside the window is deferred to the window's end, never dropped, so the last fill of a burst reaches the board; a deferred refresh is a timer and no caller waits on it. A refresh in an active game records a portfolio snapshot and broadcasts the standings it computed; in a game that is not active (an admin edit after the end) it only broadcasts, so the finale's snapshots and stats are not added to.
 
 ### Live updates in the browser
 
@@ -598,11 +619,12 @@ What a game event does to the browser's caches is decided in one function, `appl
 | `trade_executed` | open orders (working, pending), trade history, portfolio, game detail | nothing |
 | `order_placed`, `order_cancelled` | open orders (working, pending), portfolio, game detail | ignored |
 | `order_triggered` | working orders, plus a "Stop triggered" toast | ignored |
+| `portfolio_changed` | open orders (working, pending), trade history, portfolio, game detail | ignored |
 | `achievement_unlocked` | every achievement view of this game | same |
 
-The standings live in the game-detail query cache that `LeaderboardPanel` reads; `liveStore` holds prices only. The leaderboard moves on fills, through the `leaderboard_update` that follows them, not on every price tick. The standalone leaderboard page (`/games/:id/leaderboard`) does not open the game socket and refreshes only when it refetches.
+The standings live in the game-detail query cache that `LeaderboardPanel` reads; `liveStore` holds prices only. The leaderboard moves on fills and admin changes, through the `leaderboard_update` that follows them, not on every price tick. The standalone leaderboard page (`/games/:id/leaderboard`) does not open the game socket and refreshes only when it refetches.
 
-Order events are private to the order's owner. The server still broadcasts them to the whole game with the owner's `playerId`; the client ignores one that names another player — no cache effect, no toast — and nothing in the UI shows another player's resting orders. A server change will send them to the owner's sockets only (fills stay game-wide). Each socket's frames apply only to the game it was opened for, and each trade mutation applies its outcome to the game it was sent for, even when the player has switched games before the answer arrives.
+Order events, fills and `portfolio_changed` are private to the player they concern, and the server sends them to that player's sockets only; the client still ignores one that names another player — no cache effect, no toast — and nothing in the UI shows another player's resting orders or trades. Each socket's frames apply only to the game it was opened for, and each trade mutation applies its outcome to the game it was sent for, even when the player has switched games before the answer arrives.
 
 ### Connection lifecycle
 

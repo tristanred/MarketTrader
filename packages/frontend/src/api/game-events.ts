@@ -18,6 +18,7 @@ export type GameEvent =
   | { event: 'order_placed'; data: { playerId: string } }
   | { event: 'order_cancelled'; data: { playerId: string } }
   | { event: 'order_triggered'; data: { playerId: string } }
+  | { event: 'portfolio_changed'; data: { playerId: string } }
   | { event: 'achievement_unlocked' };
 
 /** The game being viewed and who is viewing it; `viewerUserId` is null before sign-in. */
@@ -34,9 +35,9 @@ function isOrderEvent(e: GameEvent): e is OrderEvent {
 
 /**
  * True for an event about someone else's resting or queued order. Those are
- * private: the server is to send them only to the owner, and until it does
- * the client ignores them outright — no cache effect, no toast. Before
- * sign-in no order is the viewer's.
+ * private: the server sends them only to the owner, and the client ignores any
+ * that reach it anyway — no cache effect, no toast. Before sign-in no order is
+ * the viewer's.
  */
 export function isAnotherPlayersOrder(scope: GameEventScope, e: GameEvent): boolean {
   return isOrderEvent(e) && (scope.viewerUserId === null || e.data.playerId !== scope.viewerUserId);
@@ -86,9 +87,9 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
     case 'order_placed':
       stale(tradeKeys.working(gameId));
       stale(tradeKeys.pending(gameId));
-      // The order holds cash or shares: buying power, the "N in orders"
-      // marks and the viewer's leaderboard cash all move, and the server
-      // broadcasts no leaderboard for a placement.
+      // The order holds cash or shares: buying power and the "N in orders"
+      // marks move. The standings should not — their cash counts what open
+      // orders hold — so the detail refetch only guards a server that differs.
       stale(tradeKeys.portfolio(gameId));
       stale(gameKeys.detail(gameId));
       return;
@@ -100,6 +101,16 @@ export function applyGameEvent(qc: QueryClient, scope: GameEventScope, e: GameEv
       return;
     case 'order_triggered':
       stale(tradeKeys.working(gameId));
+      return;
+    case 'portfolio_changed':
+      // An admin edit, a reset or a removal: any of the viewer's own data may
+      // have moved, trades included, and the payload says nothing of which.
+      if (!own(e.data.playerId)) return;
+      stale(tradeKeys.working(gameId));
+      stale(tradeKeys.pending(gameId));
+      stale(tradeKeys.history(gameId));
+      stale(tradeKeys.portfolio(gameId));
+      stale(gameKeys.detail(gameId));
       return;
     case 'achievement_unlocked':
       staleFamily(achievementKeys.inGame(gameId));

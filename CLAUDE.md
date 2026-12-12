@@ -249,14 +249,28 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   `error`, and the trade mutations hand it their own confirmed outcome as the event it amounts to, at
   once — never waiting on the socket's echo, which then costs a refetch and never a wrong value. Two
   tables that disagreed are how another player's trade stopped reaching the leaderboard. An event
-  touches only what it can have changed: another player's fill nothing (their standings arrive in
-  the `leaderboard_update` after it), the viewer's own events their own data and the leaderboard.
+  touches only what it can have changed: the standings arrive in `leaderboard_update`, and the
+  viewer's own events (`portfolio_changed` included) touch their own data and the leaderboard.
   A new game event, or a new query key that shows game data, means updating that mapping and
   `tests/api/gameEvents.test.ts`.
-- **Other players' orders are private** — an order event naming another player is ignored outright:
-  no cache effect, no toast (`isAnotherPlayersOrder`, checked by the socket before anything else).
-  The server is to send order events only to the owner; fills stay game-wide because they move the
-  leaderboard. Never build a view of another player's resting orders.
+- **Who hears what** — every game-socket event about an order, a trade, an account or the standings
+  goes out through the one `OrderAnnouncer` (`services/order-announcer.ts`, `app.orderAnnouncer`),
+  called after the transaction commits; no route, worker or service sends those to the game registry
+  itself. (Achievement unlocks come from the achievement engine, and the live route replays them to
+  a connecting socket.) What concerns
+  one player — `order_placed` (resting or queued), `order_cancelled`, `order_triggered`,
+  `trade_executed`, and `portfolio_changed` (an admin edit, a game reset, a removal) — goes only to
+  that player's sockets, through `GameClientRegistry.sendToPlayer`. The whole game hears only
+  `leaderboard_update` (after a fill or an adjustment; throttled per game, deferred and never
+  dropped; a snapshot is recorded with it only while the game is active) and `achievement_unlocked`. `broadcast` takes only `WsGameWideEvent`, so handing it a
+  private event is a compile error; a new public event widens that union on purpose. The standings'
+  `cashBalance` counts what open buy orders hold, so an order's placement, trigger or cancel moves no
+  standings field and sends no board — a cash figure net of reservations would publish the order's
+  size. `tests/ws/order-privacy.test.ts` follows one player through real sockets and checks that
+  nothing about them reaches a rival.
+- **Other players' orders are private on the client too** — an order event naming another player is
+  ignored outright: no cache effect, no toast (`isAnotherPlayersOrder`, checked by the socket before
+  anything else). Never build a view of another player's resting orders or trades.
 - **A frame belongs to its socket's game** — `useLiveSocket` passes `onMessage` the path of the socket
   that delivered the frame, because handlers close over the latest render: until the commit that
   replaces the socket, the previous game's socket is still open. `useGameSocket` drops a frame whose

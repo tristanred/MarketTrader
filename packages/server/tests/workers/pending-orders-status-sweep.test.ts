@@ -41,7 +41,6 @@ describe('runPendingOrdersTick — status sweep', () => {
       db,
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      bus,
       lifecycle: new GameLifecycle({ db, bus, config }),
       config,
     });

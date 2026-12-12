@@ -591,7 +591,7 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 The server maintains a set of "watched symbols" per active game (union of all symbols any player holds). A price polling loop (configurable interval, default 5s) fetches prices for all watched symbols and broadcasts `price_update` events to all connected clients in that game's WebSocket channel.
 
-Every game-socket event about a committed change is sent by the one `OrderAnnouncer` (`services/order-announcer.ts`), after the transaction commits — for the trade routes, the admin routes, the pending-orders worker and `GameLifecycle` alike.
+Every game-socket event about an order, a trade, a player's account or the standings is sent by the one `OrderAnnouncer` (`services/order-announcer.ts`), after the transaction commits — for the trade routes, the admin routes, the pending-orders worker and `GameLifecycle` alike. Achievement unlocks are the exception: the achievement engine broadcasts them, and the live route replays them to a socket as it connects.
 
 | Event | Sent to | When |
 |---|---|---|
@@ -607,7 +607,7 @@ Every game-socket event about a committed change is sent by the one `OrderAnnoun
 
 **The leaderboard payload.** Each `LeaderboardEntry` carries `rank`, `playerId`, `gamePlayerId`, `username`, `cashBalance` and `totalValue`. `cashBalance` includes the cash the player's open buy orders hold, so it never moves when an order is placed or cancelled — a figure net of reservations would show every rival the order's price × quantity. `totalValue` is that cash plus the market value of every share owned, open sells' shares included.
 
-**The throttle.** Refreshes are throttled per game (`leaderboardThrottleMs`, 1 s) and shared by every caller. A refresh asked for inside the window is deferred to the window's end, never dropped, so the last fill of a burst reaches the board; a deferred refresh is a timer and no caller waits on it. A refresh records a portfolio snapshot and broadcasts the standings it computed.
+**The throttle.** Refreshes are throttled per game (`leaderboardThrottleMs`, 1 s) and shared by every caller. A refresh asked for inside the window is deferred to the window's end, never dropped, so the last fill of a burst reaches the board; a deferred refresh is a timer and no caller waits on it. A refresh in an active game records a portfolio snapshot and broadcasts the standings it computed; in a game that is not active (an admin edit after the end) it only broadcasts, so the finale's snapshots and stats are not added to.
 
 ### Live updates in the browser
 

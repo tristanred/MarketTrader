@@ -1,5 +1,5 @@
 import type { WebSocket } from 'ws';
-import type { WsServerEvent, StockQuote, WsPriceUpdateEvent } from '@markettrader/shared';
+import type { WsGameWideEvent, WsServerEvent, StockQuote, WsPriceUpdateEvent } from '@markettrader/shared';
 import { meters } from '../observability/telemetry.js';
 
 /**
@@ -74,8 +74,12 @@ export class GameClientRegistry {
     for (const clients of this.games.values()) yield* clients.keys();
   }
 
-  /** Broadcast a server event to every OPEN socket in a game. */
-  broadcast(gameId: string, event: WsServerEvent): void {
+  /**
+   * Broadcast an event to every OPEN socket in a game. Typed to
+   * {@link WsGameWideEvent} so a private event cannot reach a rival by mistake:
+   * those go through {@link sendToPlayer}.
+   */
+  broadcast(gameId: string, event: WsGameWideEvent): void {
     const clients = this.games.get(gameId);
     if (!clients) return;
     const payload = JSON.stringify(event);

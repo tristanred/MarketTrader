@@ -75,6 +75,20 @@ describe('GameClientRegistry', () => {
     expect(Object.keys(got).sort()).toEqual(['owner-tab-1', 'owner-tab-2']);
   });
 
+  it('broadcast accepts only whole-game events', () => {
+    const messages: string[] = [];
+    registry.add('game-1', 'user-1', { readyState: 1, send: (m: string) => messages.push(m) } as unknown as WebSocket);
+    const privateEvent = {
+      event: 'trade_executed',
+      data: { playerId: 'user-1', symbol: 'AAPL', direction: 'buy', quantity: 1, price: 1, executedAt: '' },
+    } as const;
+    // The pin is the directive: it fails typecheck the day broadcast accepts a private event.
+    // @ts-expect-error trade_executed is not a WsGameWideEvent; it goes through sendToPlayer
+    registry.broadcast('game-1', privateEvent);
+    registry.sendToPlayer('game-1', 'user-1', privateEvent);
+    expect(messages).toHaveLength(2);
+  });
+
   it('broadcastFiltered sends only to clients subscribed to the symbols', () => {
     const messages1: string[] = [];
     const messages2: string[] = [];

@@ -92,6 +92,13 @@ export type WsServerEvent =
   | WsAchievementUnlockedEvent
   | WsErrorEvent;
 
+/**
+ * The events every player in a game may receive — the only ones a whole-game
+ * broadcast accepts. Everything about one player's orders and trades goes to
+ * that player's sockets alone.
+ */
+export type WsGameWideEvent = WsLeaderboardUpdateEvent | WsAchievementUnlockedEvent;
+
 /** Union of all event shapes a client can send to the server. */
 export type WsClientEvent = WsSubscribeEvent;
 

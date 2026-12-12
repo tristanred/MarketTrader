@@ -12,7 +12,10 @@ export interface PortfolioPanelProps {
   className?: string;
 }
 
-/** Left-column compact 2×2 stat grid: portfolio value / P&L / cash / day P&L. */
+/**
+ * Left-column compact 2×2 stat grid: portfolio value / P&L / available cash / day P&L.
+ * "Available": the standings' Cash column also counts what open buy orders hold.
+ */
 export function PortfolioPanel({ value, pnlPct, cash, dayPnl, carriesAtCost = false, className }: PortfolioPanelProps) {
   return (
     <Panel className={className}>
@@ -21,7 +24,7 @@ export function PortfolioPanel({ value, pnlPct, cash, dayPnl, carriesAtCost = fa
         <div className="grid grid-cols-2 gap-x-3 gap-y-2">
           <Stat label="Value" value={formatUsd(value)} />
           <Stat label="P&L" value={formatPct(pnlPct)} tone={pnlPct >= 0 ? 'gain' : 'loss'} />
-          <Stat label="Cash" value={formatUsd(cash)} dim />
+          <Stat label="Available cash" value={formatUsd(cash)} dim />
           <Stat label="Day" value={formatDayPnl(dayPnl)} tone={dayPnl >= 0 ? 'gain' : 'loss'} />
         </div>
         {carriesAtCost ? <p className="mt-2 text-[10px] text-muted">{AT_COST_TOTAL_NOTE}</p> : null}

@@ -18,6 +18,13 @@ describe('PortfolioPanel', () => {
     expect(screen.getByText('+$1,204.18')).toBeInTheDocument();
   });
 
+  // The standings' Cash column counts what open buy orders hold; this one does not.
+  it('labels its cash as available cash, apart from the standings’ Cash', () => {
+    render(<PortfolioPanel value={100} pnlPct={0} cash={12402} dayPnl={0} />);
+    expect(screen.getByText('Available cash').nextElementSibling).toHaveTextContent('$12,402.00');
+    expect(screen.queryByText('Cash')).toBeNull();
+  });
+
   it('uses gain color when P&L is positive', () => {
     render(<PortfolioPanel value={100} pnlPct={5} cash={0} dayPnl={1} />);
     expect(screen.getByText('+5.00%').className).toMatch(/text-gain/);

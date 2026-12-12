@@ -269,7 +269,8 @@ the refresh, so they never hear the next board. The whole game hears only
   private event is a compile error; a new public event widens that union on purpose. The standings'
   `cashBalance` counts what open buy orders hold, so an order's placement, trigger or cancel moves no
   standings field and sends no board — a cash figure net of reservations would publish the order's
-  size. `tests/ws/order-privacy.test.ts` follows one player through real sockets and checks that
+  size. (The player's own `PortfolioPanel` shows the net figure, labelled "Available cash" so it is
+  not read as the standings' "Cash".) `tests/ws/order-privacy.test.ts` follows one player through real sockets and checks that
   nothing about them reaches a rival.
 - **Other players' orders are private on the client too** — an order event naming another player is
   ignored outright: no cache effect, no toast (`isAnotherPlayersOrder`, checked by the socket before

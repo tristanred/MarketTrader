@@ -172,7 +172,7 @@ describe('releaseOrderHold', () => {
 
   it('reports an open buy that should hold cash but records none as corrupt, and gives nothing', async () => {
     const { db, gamePlayerId } = await seedPlayer();
-    for (const shape of [{}, { bracketRole: 'entry' }]) {
+    for (const shape of [{}, { bracketRole: 'entry' as const }]) {
       const order = await openOrder(db, { gamePlayerId, direction: 'buy', reservedCash: null, ...shape });
       await expect(db.transaction((tx) => releaseOrderHold(tx, order, lostRace))).rejects.toBeInstanceOf(
         CashHoldInvariantError,

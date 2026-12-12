@@ -261,7 +261,9 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   a connecting socket.) What concerns
   one player — `order_placed` (resting or queued), `order_cancelled`, `order_triggered`,
   `trade_executed`, and `portfolio_changed` (an admin edit, a game reset, a removal) — goes only to
-  that player's sockets, through `GameClientRegistry.sendToPlayer`. The whole game hears only
+  that player's sockets, through `GameClientRegistry.sendToPlayer`; after a removal the announcer
+then closes that player's sockets for the game (`closePlayer`, 1008 as the sweep would), before
+the refresh, so they never hear the next board. The whole game hears only
   `leaderboard_update` (after a fill or an adjustment; throttled per game, deferred and never
   dropped; a snapshot is recorded with it only while the game is active) and `achievement_unlocked`. `broadcast` takes only `WsGameWideEvent`, so handing it a
   private event is a compile error; a new public event widens that union on purpose. The standings'

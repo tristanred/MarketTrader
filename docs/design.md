@@ -203,7 +203,9 @@ v1.5.0) is refused with 409 `holding_history_mismatch`. Statistics and
 achievements are not re-derived, nor is the average after a reversal (*Known
 Gaps*). Once committed, these edits — and the admin cash and holdings edits, a
 game reset and a player's removal — send the player concerned `portfolio_changed`
-and the game a fresh `leaderboard_update` (*Real-Time Behavior*).
+and the game a fresh `leaderboard_update` (*Real-Time Behavior*). A removed
+player's sockets for the game are then closed with 1008, as the revalidation
+sweep would close them, before that leaderboard goes out.
 
 ### Open orders
 

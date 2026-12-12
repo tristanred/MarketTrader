@@ -7,6 +7,7 @@ import type { StockProvider } from '../providers/index.js';
 import type { EventBus } from '../events/bus.js';
 import type { TradeOrigin } from '../events/types.js';
 import type { GameClientRegistry } from '../ws/registry.js';
+import { WS_POLICY_CLOSE_CODE } from '../ws/close-codes.js';
 import type { ExecuteTradeResult } from './trade.js';
 import type { CancelledOrder } from './order-lifecycle.js';
 import { emitTradeEvents } from './trade-emit.js';
@@ -133,6 +134,10 @@ export class OrderAnnouncer {
     }
     if (outcome.kind === 'removed') {
       this.announceAdjusted(outcome, touched);
+      // Their membership is gone, so their sockets for the game are closed as
+      // the revalidation sweep would close them — here, before the refresh
+      // below, so they never hear the game's next leaderboard.
+      registry?.closePlayer(outcome.gameId, outcome.userId, WS_POLICY_CLOSE_CODE, 'Authorization revoked');
       return;
     }
     if (outcome.kind === 'adjusted') {

@@ -165,11 +165,13 @@ order before v1.5.0 keep the zero realized P&L they were recorded with.
 one writer, `services/cash.ts`, as ADR-020 does for holdings:
 
 - **Relative, guarded writes.** `debitCash` takes an amount only where the
-  balance still covers it (`INSUFFICIENT_FUNDS` otherwise), `creditCash` adds
-  one; both run inside the caller's transaction. The absolute writes are
-  `resetGameCash` (`GameLifecycle.reset`, which deletes the players' trades and
-  holdings in the same transaction) and `setCashBalance` (the admin's chosen
-  balance). A seat's starting balance is part of the insert that creates it.
+  balance still covers it (`INSUFFICIENT_FUNDS` otherwise; a player that does
+  not exist is a plain error, never a shortage), `creditCash` adds one; both run
+  inside the caller's transaction. The absolute writes are `resetGameCash`
+  (`GameLifecycle.reset`, which deletes the players' trades and holdings in the
+  same transaction) and `setCashBalance` (the admin's chosen balance; `null`
+  when the player is gone, including deleted between its read and its write).
+  A seat's starting balance is part of the insert that creates it.
 - **What an open order holds** moves through `services/order-reservation.ts`. A
   resting buy takes its `reservedCash` out of the balance at placement, a resting
   sell raises the holding's `reserved_quantity`; a bracket's take-profit and
@@ -178,6 +180,9 @@ one writer, `services/cash.ts`, as ADR-020 does for holdings:
   cent on Postgres) that `releaseOrderHold` refunds on cancel or expiry and
   `settleFill` consumes on a fill: a buy pays `quantity × price` less what its
   order reserved, so a fill below the reserved price refunds the difference.
+  A reserving buy with no `reservedCash` to take or give back throws
+  `CashHoldInvariantError`, as a holding that does not carry a sell's
+  reservation throws `HoldingInvariantError`: reported, never repaired.
 - **Lock order.** Placement, cancel, expiry, fills and the admin trade edits
   take the cash row, then the holding, then the existing `trades` row being
   flipped or edited. `GameLifecycle.reset` does not: it deletes the trades,

@@ -117,7 +117,8 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   balance is set by its `INSERT`. What an open order holds — cash for a buy, shares for a sell —
   moves only through `reserveForOrder` / `releaseOrderHold` / `settleFill` / `reverseFill` in
   `services/order-reservation.ts`, which read it from the order's stored row; take locks cash row,
-  then holding, then the existing `trades` row. CodeQL: `cash-write-outside-cash-module`,
+  then holding, then the existing `trades` row. A reserving buy with no `reservedCash` throws
+  `CashHoldInvariantError` — never skip or default it. CodeQL: `cash-write-outside-cash-module`,
   `absolute-balance-write`.
 - `db` is typed as `LibSQLDatabase` everywhere, but on Postgres numeric columns come back as **strings**
   at runtime — wrap monetary reads (`cashBalance`, `price`, `avgCostBasis`) in `Number(...)`.

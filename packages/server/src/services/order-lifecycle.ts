@@ -70,6 +70,7 @@ export interface CancelOpenOrderInput {
  * @returns every cancelled id, the order's first.
  * @throws {OpenOrderNotFoundError} when no matching open order exists or a fill or cancel won the race.
  * @throws {HoldingInvariantError} when a sell's shares are not reserved on its holding.
+ * @throws {CashHoldInvariantError} when a reserving buy records no reserved cash.
  */
 export async function cancelOpenOrder(
   db: Db | HoldingsTx,

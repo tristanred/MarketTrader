@@ -4,6 +4,7 @@ import { createTestDb } from '../helpers/app.js';
 import { schema } from '../../src/db/index.js';
 import { HoldingInvariantError } from '../../src/services/holdings.js';
 import {
+  CashHoldInvariantError,
   holdsOwnReservation,
   releaseOrderHold,
   reserveForOrder,
@@ -167,6 +168,17 @@ describe('releaseOrderHold', () => {
     const order = await openOrder(db, { gamePlayerId, direction: 'buy', reservedCash: 200 });
     await db.transaction((tx) => releaseOrderHold(tx, order, lostRace));
     expect(await cashOf(db, gamePlayerId)).toBe(START + 200);
+  });
+
+  it('reports an open buy that should hold cash but records none as corrupt, and gives nothing', async () => {
+    const { db, gamePlayerId } = await seedPlayer();
+    for (const shape of [{}, { bracketRole: 'entry' }]) {
+      const order = await openOrder(db, { gamePlayerId, direction: 'buy', reservedCash: null, ...shape });
+      await expect(db.transaction((tx) => releaseOrderHold(tx, order, lostRace))).rejects.toBeInstanceOf(
+        CashHoldInvariantError,
+      );
+    }
+    expect(await cashOf(db, gamePlayerId)).toBe(START);
   });
 
   it('releases a sell’s reserved shares', async () => {

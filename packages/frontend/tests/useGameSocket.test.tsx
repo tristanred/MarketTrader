@@ -8,6 +8,7 @@ import { useLiveStore } from '../src/stores/liveStore';
 import { useConnectionStore } from '../src/stores/connectionStore';
 import { WS_AUTH_SUBPROTOCOL } from '../src/lib/wsAuth';
 import { tryRefresh } from '../src/lib/api';
+import { gameKeys } from '../src/api/games';
 
 vi.mock('../src/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/api')>();
@@ -282,19 +283,57 @@ describe('useGameSocket', () => {
     expect(useLiveStore.getState().pricesBySymbol['AAPL']?.price).toBe(200);
   });
 
-  it('dispatches leaderboard_update and trade_executed events', async () => {
+  it('puts a leaderboard_update into the game query the pages render from', async () => {
+    // Nothing observes the query here, and running every timer would otherwise fire its GC.
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+    const stale = { playerId: 'u1', username: 'alice', totalValue: 1000, rank: 1 };
+    qc.setQueryData(gameKeys.detail('game-1'), { id: 'game-1', name: 'Friends', leaderboard: [stale] });
+    render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    const pushed = [
+      { playerId: 'u2', username: 'bob', totalValue: 1200, rank: 1 },
+      { ...stale, rank: 2 },
+    ];
+    act(() => {
+      MockWebSocket.instances[0]!.receive({ event: 'leaderboard_update', data: pushed });
+    });
+
+    expect(qc.getQueryData(gameKeys.detail('game-1'))).toEqual({
+      id: 'game-1',
+      name: 'Friends',
+      leaderboard: pushed,
+    });
+  });
+
+  it('ignores a leaderboard_update for a game that has not loaded yet', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(withQueryClient(<Harness symbols={['AAPL']} />, qc));
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    act(() => {
+      MockWebSocket.instances[0]!.receive({
+        event: 'leaderboard_update',
+        data: [{ playerId: 'u1', username: 'alice', totalValue: 1000, rank: 1 }],
+      });
+    });
+
+    // A cache entry holding only a leaderboard would render as a game with no name or dates.
+    expect(qc.getQueryData(gameKeys.detail('game-1'))).toBeUndefined();
+  });
+
+  it('keeps trade_executed events for the session', async () => {
     render(withQueryClient(<Harness symbols={['AAPL']} />));
     await act(async () => {
       await vi.runAllTimersAsync();
     });
-    const ws = MockWebSocket.instances[0]!;
 
     act(() => {
-      ws.receive({
-        event: 'leaderboard_update',
-        data: [{ playerId: 'u1', username: 'alice', totalValue: 1000, rank: 1 }],
-      });
-      ws.receive({
+      MockWebSocket.instances[0]!.receive({
         event: 'trade_executed',
         data: {
           playerId: 'u1',
@@ -307,7 +346,6 @@ describe('useGameSocket', () => {
       });
     });
 
-    expect(useLiveStore.getState().leaderboard?.[0]?.rank).toBe(1);
     expect(useLiveStore.getState().recentTrades[0]?.symbol).toBe('AAPL');
   });
 

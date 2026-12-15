@@ -106,7 +106,6 @@ beforeEach(() => {
   useLiveStore.setState({
     pricesBySymbol: { [SYMBOL]: liveQuote },
     historyBySymbol: {},
-    leaderboard: null,
     recentTrades: [],
   });
 });

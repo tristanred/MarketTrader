@@ -15,7 +15,7 @@ test.describe('Admin trades', () => {
       headers: { Authorization: `Bearer ${player.accessToken}` },
       data: { symbol: 'AAPL', direction: 'buy', quantity: 2 },
     });
-    if (!exec.ok()) test.skip(true, `place market order failed: ${exec.status()} ${await exec.text()}`);
+    expect(exec.ok(), `place market order: ${exec.status()} ${await exec.text()}`).toBeTruthy();
     const placed = await exec.json();
     // Market orders return { trade, cashBalance }; pending market-hours
     // orders return { pending }; limit/stop orders return { orders }.
@@ -59,7 +59,7 @@ test.describe('Admin trades', () => {
         limitPrice: 50,
       },
     });
-    if (!limit.ok()) test.skip(true, `limit order not accepted: ${limit.status()} ${await limit.text()}`);
+    expect(limit.ok(), `place limit order: ${limit.status()} ${await limit.text()}`).toBeTruthy();
     const placed = await limit.json();
     const tradeId = placed.orders?.[0]?.id ?? placed.trade?.id ?? placed.id;
     expect(tradeId, `could not extract tradeId from ${JSON.stringify(placed)}`).toBeTruthy();

@@ -2,7 +2,7 @@ import { test, expect } from '../fixtures/base';
 import { priceOf } from '../fixtures/mock-prices';
 
 test.describe('Player trading', () => {
-  test('UI: buy AAPL → appears in portfolio', async ({
+  test('UI: a position bought earlier is in the holdings rail when the page loads', async ({
     playerPage,
     makeGame,
     apiClient,
@@ -15,9 +15,8 @@ test.describe('Player trading', () => {
     await apiClient.post(`/games/${game.id}/join`, {
       headers: { Authorization: `Bearer ${playerUser.accessToken}` },
     });
-    // Buy via API — the arena UI no longer exposes Trade/Portfolio tabs;
-    // the test still exercises the live UI by asserting the holdings rail
-    // picks up the new position after navigation.
+    // Buying through the dialog is covered in trade-dialog.spec.ts; this is
+    // the page reading a position that already exists.
     const buy = await apiClient.post(`/games/${game.id}/trades`, {
       headers: { Authorization: `Bearer ${playerUser.accessToken}` },
       data: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
@@ -178,13 +177,6 @@ test.describe('Player trading', () => {
         limitPrice: priceOf('AAPL') - 50,
       },
     });
-    if (place.status() === 409 || place.status() === 400) {
-      const body = await place.json();
-      test.skip(
-        /LIMIT_ORDERS_DISABLED/.test(JSON.stringify(body)),
-        'limit orders disabled',
-      );
-    }
     expect(place.ok(), `place: ${await place.text()}`).toBeTruthy();
     const placed = await place.json();
     // POST returns 202 { orders: [WorkingOrder, ...] }

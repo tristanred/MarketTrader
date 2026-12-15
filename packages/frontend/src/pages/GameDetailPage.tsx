@@ -15,7 +15,7 @@ import {
 } from '@/contexts/SelectedSymbolContext';
 import {
   LeaderboardPanel,
-  PortfolioPanel,
+  LivePortfolioPanel,
   QuoteHeader,
   ChartPanel,
   OhlcStrip,
@@ -287,15 +287,6 @@ function ArenaBody({
       .slice(0, 25);
   }, [tradeHistory, achievementUnlocks, usernamesByGamePlayer, user?.username]);
 
-  const myPortfolioValue = portfolioData?.totalValue ?? gameData.startingBalance;
-  const myCash = portfolioData?.cashBalance ?? 0;
-  const myPnlPct =
-    gameData.startingBalance > 0
-      ? ((myPortfolioValue - gameData.startingBalance) / gameData.startingBalance) * 100
-      : 0;
-  // Day P&L not available from server yet.
-  const myDayPnl = 0;
-
   return (
     // `min-w-0` on each column is load-bearing: grid items default to
     // `min-width: auto`, so any panel with a wide intrinsic minimum would
@@ -306,7 +297,7 @@ function ArenaBody({
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
-        <PortfolioPanel value={myPortfolioValue} pnlPct={myPnlPct} cash={myCash} dayPnl={myDayPnl} />
+        <LivePortfolioPanel portfolio={portfolioData} startingBalance={gameData.startingBalance} />
         {/* Totals first, then the positions they're made of. The pair stays in
             this order when the grid collapses to one column, so holdings is
             always directly beneath the portfolio. */}

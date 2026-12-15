@@ -1,5 +1,6 @@
 export { LeaderboardPanel, type LeaderboardEntry, type LeaderboardPanelProps } from './LeaderboardPanel';
 export { PortfolioPanel, type PortfolioPanelProps } from './PortfolioPanel';
+export { LivePortfolioPanel, type LivePortfolioPanelProps } from './LivePortfolioPanel';
 export { QuoteHeader, type QuoteHeaderProps } from './QuoteHeader';
 export { OhlcStrip, type OhlcStripProps } from './OhlcStrip';
 export { ChartPanel, type ChartPanelProps } from './ChartPanel';

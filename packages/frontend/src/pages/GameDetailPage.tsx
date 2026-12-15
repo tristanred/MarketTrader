@@ -25,6 +25,7 @@ import {
   ActivityPanel,
   SymbolSearchPanel,
   GameStartBanner,
+  GameEndBanner,
 } from '@/components/game/arena';
 import { JoinGameCard } from '@/components/game/arena/JoinGameCard';
 import { OpenOrdersList } from '@/components/OpenOrdersList';
@@ -296,6 +297,9 @@ function ArenaBody({
       {gameData.status === 'pending' ? (
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
+      {gameData.status === 'ended' ? (
+        <GameEndBanner gameId={gameId} endDate={gameData.endDate} className="min-w-0 lg:col-span-3" />
+      ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
         <LivePortfolioPanel portfolio={portfolioData} startingBalance={gameData.startingBalance} />
         {/* Totals first, then the positions they're made of. The pair stays in
@@ -321,7 +325,7 @@ function ArenaBody({
           symbol={selectedSymbol}
           {...quoteData}
           {...(selectedSymbol ? { onOpenQuote: () => openQuote(selectedSymbol) } : {})}
-          {...(selectedSymbol && gameData.status !== 'pending'
+          {...(selectedSymbol && gameData.status === 'active'
             ? {
                 onTrade: (direction: TradeDirection) => openTradeOrder(selectedSymbol, direction),
               }

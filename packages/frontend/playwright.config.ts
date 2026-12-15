@@ -36,16 +36,26 @@ export default defineConfig({
         CORS_ORIGIN: 'http://127.0.0.1:5173',
         PORT: '3000',
         NODE_ENV: 'test',
+        // Every outside dependency is a mock a spec can steer through the
+        // server's /__e2e routes (`world` in fixtures/base.ts): prices, the
+        // market session, and the LLM behind stock analysis (ADR-021).
         STOCK_PROVIDER: 'mock',
-        MARKET_STATUS_PROVIDER: 'static',
+        MARKET_STATUS_PROVIDER: 'mock',
+        LLM_PROVIDER: 'mock',
         MARKET_HOURS_MODE: 'instant',
+        // A price or session a spec sets must be what the very next request
+        // sees, so neither cache may hold the old value.
+        STOCK_CACHE_TTL_MS: '1',
+        MARKET_STATUS_CACHE_TTL_MS: '1',
+        // Resting orders fill, and market-closed orders settle, on this tick.
+        PENDING_ORDERS_TICK_MS: '500',
         // Fast Discover worker so a freshly created game gets its list within a test.
         DISCOVER_REFRESH_INTERVAL_MS: '1000',
         // E2E specs register many accounts from one IP and create games freely;
         // limits get their own coverage in the server suite.
         LIMITS_ENABLED: 'false',
-        // Stock analysis stays off: a developer's shell key must never make e2e
-        // spend OpenRouter budget. The enabled path is covered by the unit suites.
+        // A developer's shell key must never make e2e spend OpenRouter budget.
+        // LLM_PROVIDER=mock already ignores it; this keeps it out of the process.
         OPENROUTER_API_KEY: '',
       },
     },

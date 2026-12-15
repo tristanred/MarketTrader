@@ -78,6 +78,53 @@ type GameOpts = {
   allowStopOrders?: boolean;
   allowBracketOrders?: boolean;
   allowGTC?: boolean;
+  achievementsEnabled?: boolean;
+  visibility?: 'public' | 'private';
+};
+
+/** Body of `POST /games/:id/trades`. */
+export type OrderInput = {
+  symbol: string;
+  direction: 'buy' | 'sell';
+  quantity: number;
+  orderType?: 'market' | 'limit' | 'stop' | 'stop_limit' | 'bracket';
+  timeInForce?: 'day' | 'gtc';
+  limitPrice?: number;
+  stopPrice?: number;
+  takeProfitPrice?: number;
+  stopLossPrice?: number;
+};
+
+/** Trading sessions the mock market clock accepts. */
+export type MarketSession = 'PRE' | 'REGULAR' | 'POST' | 'CLOSED';
+
+/** One scripted outcome of the next stock-analysis LLM call. */
+export type AnalysisStep = {
+  /** Parsed model output; omit for a failure. */
+  answer?: Record<string, unknown>;
+  /** An `LlmErrorCode` to fail with instead. */
+  error?: string;
+  /** Keeps the call open this long first, to observe the loading state. */
+  delayMs?: number;
+};
+
+/**
+ * Steers the server's mock backends through its `/__e2e` routes (ADR-021).
+ * Everything set through it is undone when the test ends.
+ */
+export type World = {
+  /** Every later quote for `symbol` reports `price`; live pages learn it on the next 5 s poll. */
+  setPrice: (symbol: string, price: number) => Promise<void>;
+  setMarketState: (state: MarketSession) => Promise<void>;
+  queueAnalysis: (...steps: AnalysisStep[]) => Promise<void>;
+};
+
+/**
+ * Overrides live server options through `/admin/config`, as an admin would.
+ * Every key touched is reset to its boot value when the test ends.
+ */
+export type ServerConfig = {
+  set: (key: string, value: string | number | boolean) => Promise<void>;
 };
 
 /** Subset of the POST /games response that fixtures rely on. */
@@ -93,11 +140,22 @@ export type Fixtures = {
   playerUser: UserSession;
   makeGame: (opts?: GameOpts) => Promise<Game>;
   joinedPlayer: (gameId: string) => Promise<UserSession>;
+  /** Joins `user` to a game through the API. */
+  joinAs: (user: UserSession, gameId: string) => Promise<void>;
   pageAs: (user: UserSession) => Promise<Page>;
   secondPage: (user: UserSession) => Promise<Page>;
   adminPage: Page;
   playerPage: Page;
+  world: World;
+  serverConfig: ServerConfig;
+  /** Places an order through the API as `user`, and fails the test if it is refused. */
+  placeOrder: (user: UserSession, gameId: string, order: OrderInput) => Promise<{ id: string }>;
 };
+
+/** `Authorization` header for API calls made on a user's behalf. */
+export function bearer(user: UserSession): { Authorization: string } {
+  return { Authorization: `Bearer ${user.accessToken}` };
+}
 
 export type WorkerFixtures = {
   adminUser: UserSession;
@@ -294,6 +352,10 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
             allowBracketOrders: opts.allowBracketOrders,
           }),
           ...(opts?.allowGTC !== undefined && { allowGTC: opts.allowGTC }),
+          ...(opts?.achievementsEnabled !== undefined && {
+            achievementsEnabled: opts.achievementsEnabled,
+          }),
+          ...(opts?.visibility !== undefined && { visibility: opts.visibility }),
         },
       });
       expect(
@@ -316,6 +378,13 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
         `join failed: ${res.status()} ${await res.text()}`,
       ).toBeTruthy();
       return user;
+    });
+  },
+
+  joinAs: async ({ apiClient }, use) => {
+    await use(async (user, gameId) => {
+      const res = await apiClient.post(`/games/${gameId}/join`, { headers: bearer(user) });
+      expect(res.ok(), `join failed: ${res.status()} ${await res.text()}`).toBeTruthy();
     });
   },
 
@@ -357,6 +426,61 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
   playerPage: async ({ pageAs, playerUser }, use) => {
     const p = await pageAs(playerUser);
     await use(p);
+  },
+
+  world: async ({ apiClient, adminUser }, use) => {
+    const control = async (path: string, data?: unknown) => {
+      const res = await apiClient.post(`/__e2e/${path}`, {
+        headers: bearer(adminUser),
+        ...(data === undefined ? {} : { data }),
+      });
+      expect(res.status(), `/__e2e/${path} failed: ${await res.text()}`).toBe(204);
+    };
+    await use({
+      setPrice: (symbol, price) => control('prices', { symbol, price }),
+      setMarketState: (state) => control('market-state', { state }),
+      queueAnalysis: (...steps) => control('llm', { steps }),
+    });
+    // The mocks are global to the server, so a state left behind would leak
+    // into every later spec.
+    await control('reset');
+  },
+
+  serverConfig: async ({ apiClient, adminUser }, use) => {
+    const touched = new Set<string>();
+    await use({
+      set: async (key, value) => {
+        touched.add(key);
+        const res = await apiClient.put(`/admin/config/${key}`, {
+          headers: bearer(adminUser),
+          data: { value },
+        });
+        expect(res.ok(), `config ${key}=${String(value)} failed: ${await res.text()}`).toBeTruthy();
+      },
+    });
+    for (const key of touched) {
+      const res = await apiClient.delete(`/admin/config/${key}`, { headers: bearer(adminUser) });
+      expect(res.ok(), `config reset ${key} failed: ${await res.text()}`).toBeTruthy();
+    }
+  },
+
+  placeOrder: async ({ apiClient }, use) => {
+    await use(async (user, gameId, order) => {
+      const res = await apiClient.post(`/games/${gameId}/trades`, {
+        headers: bearer(user),
+        data: order,
+      });
+      expect(res.ok(), `order refused: ${res.status()} ${await res.text()}`).toBeTruthy();
+      // 201 fills at once (`trade`); 202 rests (`orders`) or waits for the open (`pending`).
+      const body = (await res.json()) as {
+        trade?: { id: string };
+        orders?: Array<{ id: string }>;
+        pending?: { id: string };
+      };
+      const id = body.trade?.id ?? body.orders?.[0]?.id ?? body.pending?.id;
+      expect(id, `no order id in ${JSON.stringify(body)}`).toBeTruthy();
+      return { id: id as string };
+    });
   },
 });
 

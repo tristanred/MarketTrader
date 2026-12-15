@@ -80,6 +80,8 @@ type GameOpts = {
   allowGTC?: boolean;
   achievementsEnabled?: boolean;
   visibility?: 'public' | 'private';
+  /** Who creates (and so hosts) the game. Defaults to the admin. */
+  owner?: UserSession;
 };
 
 /** Body of `POST /games/:id/trades`. */
@@ -142,6 +144,8 @@ export type Fixtures = {
   joinedPlayer: (gameId: string) => Promise<UserSession>;
   /** Joins `user` to a game through the API. */
   joinAs: (user: UserSession, gameId: string) => Promise<void>;
+  /** The invite code of a game, as one of its members sees it. */
+  inviteCodeOf: (member: UserSession, gameId: string) => Promise<string>;
   pageAs: (user: UserSession) => Promise<Page>;
   secondPage: (user: UserSession) => Promise<Page>;
   adminPage: Page;
@@ -332,7 +336,7 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
       const endDate =
         opts?.endDate ?? new Date(now + 60 * 60 * 1000).toISOString();
       const res = await apiClient.post('/games', {
-        headers: { Authorization: `Bearer ${adminUser.accessToken}` },
+        headers: bearer(opts?.owner ?? adminUser),
         data: {
           name: opts?.name ?? uniqueName('game'),
           startDate,
@@ -385,6 +389,14 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
     await use(async (user, gameId) => {
       const res = await apiClient.post(`/games/${gameId}/join`, { headers: bearer(user) });
       expect(res.ok(), `join failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+    });
+  },
+
+  inviteCodeOf: async ({ apiClient }, use) => {
+    await use(async (member, gameId) => {
+      const res = await apiClient.post(`/games/${gameId}/invite-code`, { headers: bearer(member) });
+      expect(res.ok(), `invite code failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+      return ((await res.json()) as { inviteCode: string }).inviteCode;
     });
   },
 

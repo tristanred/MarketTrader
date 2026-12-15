@@ -50,6 +50,7 @@ import { startDiscoverWorker } from './workers/discover.js';
 import { startUsageRollupWorker } from './workers/usage-rollup.js';
 import { startAnalysisPruneWorker } from './workers/stock-analysis-prune.js';
 import { stockAnalysisRoutes } from './routes/stock-analysis.js';
+import { findMockBackends, mockControlRoutes } from './routes/mock-control.js';
 import { StockAnalysisService } from './services/stock-analysis/service.js';
 import { createLlmClient } from './providers/llm/factory.js';
 import type { LlmClient } from './providers/llm/interface.js';
@@ -107,13 +108,12 @@ export async function buildApp(
     llmClient = createLlmClient(),
     ...fastifyOpts
   } = opts;
-  const provider = injectedProvider ?? new CachedProvider(db, createProvider(runtimeConfig), runtimeConfig);
+  const upstreamProvider = injectedProvider ?? createProvider(runtimeConfig);
+  const provider = injectedProvider ?? new CachedProvider(db, upstreamProvider, runtimeConfig);
+  const upstreamMarketStatus = injectedMarketStatus ?? createMarketStatusProvider(provider);
   const marketStatusProvider =
     injectedMarketStatus ??
-    new CachedMarketStatus(
-      createMarketStatusProvider(provider),
-      () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'),
-    );
+    new CachedMarketStatus(upstreamMarketStatus, () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'));
   const app = Fastify(fastifyOpts);
 
   // @fastify/websocket MUST be registered before any routes
@@ -248,6 +248,8 @@ export async function buildApp(
     adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, bus, registry),
   );
   await app.register(adminAchievementsRoutes(db, achievementEngine, systemSettings));
+  const mockBackends = findMockBackends(upstreamProvider, upstreamMarketStatus, llmClient);
+  if (mockBackends) await app.register(mockControlRoutes(mockBackends));
   const wsLimits = { limits, config: runtimeConfig, countUserSockets };
   await app.register(
     liveRoute(db, registry, achievementEngine, env.WS_REVALIDATE_INTERVAL_MS, wsLimits),

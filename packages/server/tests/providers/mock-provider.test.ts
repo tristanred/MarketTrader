@@ -142,3 +142,28 @@ describe('MockProvider.getFundamentals', () => {
     expect(Date.parse(f.nextEarningsDate!)).toBeGreaterThan(Date.now());
   });
 });
+
+describe('MockProvider.setPrice', () => {
+  it('moves the quote and the details for that symbol only', async () => {
+    const p = new MockProvider();
+    p.setPrice('aapl', 212.5);
+    expect((await p.getQuote('AAPL')).price).toBe(212.5);
+    expect((await p.getDetails('AAPL')).price).toBe(212.5);
+    expect((await p.getQuote('MSFT')).price).toBe(MOCK_PRICE_MAP.MSFT);
+  });
+
+  it('resetPrices restores the prices it was constructed with, overrides included', async () => {
+    const p = new MockProvider({ AAPL: 50 });
+    p.setPrice('AAPL', 999);
+    p.setPrice('ZZZZ', 7);
+    p.resetPrices();
+    expect((await p.getQuote('AAPL')).price).toBe(50);
+    expect((await p.getQuote('ZZZZ')).price).toBe(100);
+  });
+
+  it('leaves the shared price table untouched', () => {
+    const before = { ...MOCK_PRICE_MAP };
+    new MockProvider().setPrice('AAPL', 1);
+    expect(MOCK_PRICE_MAP).toEqual(before);
+  });
+});

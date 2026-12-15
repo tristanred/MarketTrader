@@ -68,13 +68,26 @@ function daysFromToday(days: number): string {
 /**
  * In-process {@link StockProvider} with hardcoded prices, used exclusively by
  * the e2e integration test suite. Avoids external network calls and keeps
- * portfolio math deterministic.
+ * portfolio math deterministic. A test moves a price with {@link setPrice}
+ * (reached through `routes/mock-control.ts`).
  */
 export class MockProvider implements StockProvider {
-  private readonly prices: Record<string, number>;
+  private readonly initialPrices: Readonly<Record<string, number>>;
+  private prices: Record<string, number>;
 
   constructor(overrides: Record<string, number> = {}) {
-    this.prices = { ...MOCK_PRICE_MAP, ...overrides };
+    this.initialPrices = { ...MOCK_PRICE_MAP, ...overrides };
+    this.prices = { ...this.initialPrices };
+  }
+
+  /** Makes every later quote for `symbol` report `price`. */
+  setPrice(symbol: string, price: number): void {
+    this.prices[symbol.toUpperCase()] = price;
+  }
+
+  /** Restores the prices this provider was constructed with. */
+  resetPrices(): void {
+    this.prices = { ...this.initialPrices };
   }
 
   async getQuote(symbol: string): Promise<StockQuote> {

@@ -138,8 +138,12 @@ function validatedProvider(): StockProvider {
   return value as StockProvider;
 }
 
-export const VALID_MARKET_STATUS_PROVIDERS = ['yahoo', 'alpaca', 'static'] as const;
+export const VALID_MARKET_STATUS_PROVIDERS = ['yahoo', 'alpaca', 'static', 'mock'] as const;
 type MarketStatusProviderName = (typeof VALID_MARKET_STATUS_PROVIDERS)[number];
+
+/** `mock` is the scripted client the e2e suite drives; see {@link validateProductionEnv}. */
+export const VALID_LLM_PROVIDERS = ['openrouter', 'mock'] as const;
+type LlmProviderName = (typeof VALID_LLM_PROVIDERS)[number];
 
 export const VALID_MARKET_HOURS_MODES = ['disabled', 'pending', 'instant'] as const;
 type MarketHoursMode = (typeof VALID_MARKET_HOURS_MODES)[number];
@@ -174,8 +178,9 @@ function validatedMarketHoursMode(): MarketHoursMode {
  * Pick the market-status provider. Defaults to matching `STOCK_PROVIDER` when
  * unset, so swapping the price provider doesn't silently break the chart's
  * market-hours gating. When `STOCK_PROVIDER=mock`, defaults to `'static'`
- * (the market-status union has no `'mock'`). Operators can override to
- * `'static'` for an offline, key-less fallback at any time.
+ * rather than `'mock'`, which only a test harness that can set the session
+ * wants. Operators can override to `'static'` for an offline, key-less fallback
+ * at any time.
  */
 function validatedMarketStatusProvider(stockProvider: StockProvider): MarketStatusProviderName {
   const raw = read('MARKET_STATUS_PROVIDER');
@@ -186,6 +191,14 @@ function validatedMarketStatusProvider(stockProvider: StockProvider): MarketStat
     );
   }
   return raw as MarketStatusProviderName;
+}
+
+function validatedLlmProvider(): LlmProviderName {
+  const raw = optional('LLM_PROVIDER', 'openrouter');
+  if (!(VALID_LLM_PROVIDERS as readonly string[]).includes(raw)) {
+    throw new Error(`Invalid LLM_PROVIDER: "${raw}". Must be one of: ${VALID_LLM_PROVIDERS.join(', ')}`);
+  }
+  return raw as LlmProviderName;
 }
 
 const stockProvider = validatedProvider();
@@ -224,6 +237,11 @@ export const env = {
    * endpoints answer 503 and the Analyze button is hidden. Never a boot failure.
    */
   OPENROUTER_API_KEY: optional('OPENROUTER_API_KEY', ''),
+  /**
+   * Which LLM transport stock analysis uses. `mock` swaps in a scripted
+   * in-process client and turns the feature on without a key — e2e only.
+   */
+  LLM_PROVIDER: validatedLlmProvider(),
   NODE_ENV: validatedNodeEnv(),
 
   /**
@@ -596,6 +614,7 @@ export interface ProductionEnvCheck {
   TRUST_PROXY: boolean | string;
   STOCK_PROVIDER: string;
   MARKET_STATUS_PROVIDER: string;
+  LLM_PROVIDER: string;
   ALPACA_API_KEY_ID: string;
   ALPACA_API_SECRET_KEY: string;
   OTEL_EXPORTER_OTLP_ENDPOINT: string;
@@ -686,6 +705,18 @@ export function validateProductionEnv(cfg: ProductionEnvCheck = env): void {
   if (usesAlpaca && (!cfg.ALPACA_API_KEY_ID || !cfg.ALPACA_API_SECRET_KEY)) {
     errors.push(
       'Alpaca (STOCK_PROVIDER or MARKET_STATUS_PROVIDER) requires both ALPACA_API_KEY_ID and ALPACA_API_SECRET_KEY.',
+    );
+  }
+
+  // A mock backend serves invented data and brings the `/__e2e` control routes
+  // with it (routes/mock-control.ts), which rewrite prices and the market clock.
+  const mocked = (['STOCK_PROVIDER', 'MARKET_STATUS_PROVIDER', 'LLM_PROVIDER'] as const).filter(
+    (key) => cfg[key] === 'mock',
+  );
+  if (mocked.length > 0) {
+    errors.push(
+      `${mocked.join(', ')} must not be "mock" in production: mock backends serve invented ` +
+        'data and expose the /__e2e test-control routes.',
     );
   }
 

@@ -1,6 +1,7 @@
 import type { StockProvider } from '../interface.js';
 import { env } from '../../env.js';
 import { AlpacaMarketStatus } from './alpaca.js';
+import { MockMarketStatus } from './mock.js';
 import { StaticMarketStatus } from './static.js';
 import { YahooMarketStatus } from './yahoo.js';
 import type { MarketStatusProvider } from './interface.js';
@@ -24,6 +25,8 @@ export function createMarketStatusProvider(stockProvider: StockProvider): Market
       return new AlpacaMarketStatus(env.ALPACA_API_KEY_ID, env.ALPACA_API_SECRET_KEY);
     case 'yahoo':
       return new YahooMarketStatus(stockProvider);
+    case 'mock':
+      return new MockMarketStatus();
     case 'static':
     default:
       return new StaticMarketStatus();

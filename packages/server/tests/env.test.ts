@@ -8,6 +8,7 @@ const valid: ProductionEnvCheck = {
   TRUST_PROXY: 'loopback',
   STOCK_PROVIDER: 'yahoo',
   MARKET_STATUS_PROVIDER: 'yahoo',
+  LLM_PROVIDER: 'openrouter',
   ALPACA_API_KEY_ID: '',
   ALPACA_API_SECRET_KEY: '',
   OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318',
@@ -121,11 +122,29 @@ describe('validateProductionEnv', () => {
         TRUST_PROXY: 'loopback',
         STOCK_PROVIDER: 'alpaca',
         MARKET_STATUS_PROVIDER: 'yahoo',
+        LLM_PROVIDER: 'openrouter',
         ALPACA_API_KEY_ID: '',
         ALPACA_API_SECRET_KEY: '',
         OTEL_EXPORTER_OTLP_ENDPOINT: '',
       }),
     ).toThrow(/JWT_SECRET[\s\S]*CORS_ORIGIN[\s\S]*DATABASE_URL[\s\S]*ALPACA/);
+  });
+
+  // A mock backend brings the /__e2e control routes with it, which let an admin
+  // token rewrite prices and the market clock.
+  it.each(['STOCK_PROVIDER', 'MARKET_STATUS_PROVIDER', 'LLM_PROVIDER'] as const)(
+    'refuses %s=mock',
+    (key) => {
+      expect(() => validateProductionEnv({ ...valid, [key]: 'mock' })).toThrow(
+        new RegExp(`${key} must not be "mock" in production`),
+      );
+    },
+  );
+
+  it('names every mocked backend in one error', () => {
+    expect(() =>
+      validateProductionEnv({ ...valid, STOCK_PROVIDER: 'mock', LLM_PROVIDER: 'mock' }),
+    ).toThrow(/STOCK_PROVIDER, LLM_PROVIDER must not be "mock"/);
   });
 });
 

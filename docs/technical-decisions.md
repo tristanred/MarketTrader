@@ -536,3 +536,36 @@ Keeping the shares in the holding removes the add-back, keeps cost basis and ope
 **Revisit when:** partial fills are introduced (a fill then takes part of an order's reservation, and the invariant needs a "remaining quantity" on the order), or short selling is allowed (reserved shares of a position the player does not own).
 
 **See also:** `docs/design.md` → Holdings and open sell orders; `docs/deployment.md` → Releases that convert data.
+
+---
+
+## ADR-021: Mock Backends and `/__e2e` Control Routes for the End-to-End Suite
+
+**Date:** 2026-12-14
+**Status:** Accepted
+
+**Decision:** Each of the three things the server gets from outside has a `mock` value on its selector: `STOCK_PROVIDER=mock` (already existed), `MARKET_STATUS_PROVIDER=mock` and `LLM_PROVIDER=mock`. An app built on any of them registers `routes/mock-control.ts`, a small admin-only group under `/__e2e` that sets a price, sets the trading session, queues LLM outcomes, and resets all three. `validateProductionEnv` refuses every `mock` value, so a production process has neither the mocks nor the routes.
+
+**Reason:** The Playwright suite runs the real server, but it could only reach one state of the world: prices fixed for the whole run, the session decided by the wall clock, and stock analysis off. That left whole families of behaviour untestable in a browser — a limit order filling when the price crosses it, an order placed while closed settling at the open, a price or leaderboard changing over the WebSocket, the Analyze button and its result. Everything else a spec needs to vary (market-hours mode, limits) is already a live option an admin can set through `/admin/config`.
+
+**How it is held together:**
+- **The routes follow the instances, not a flag.** `findMockBackends` looks at the providers the app was actually built on; a control exists only for a backend that is a mock. There is no "test mode" switch that could be on while real backends are in use.
+- **Production cannot have one.** The refusal is on the provider values themselves, and it names every offending variable in one boot error.
+- **Admin-only anyway.** The routes take `requireAdmin`, so on a developer machine running `STOCK_PROVIDER=mock` they are not open to an anonymous caller. They are hidden from the OpenAPI document.
+- **One scripted LLM.** The server suite's `FakeLlmClient` and the e2e client are the same class (`providers/llm/scripted.ts`), so the two cannot drift.
+- **Caches are not bypassed.** The mocks sit under the same `CachedProvider` and `CachedMarketStatus` as real backends; the e2e server runs with near-zero `STOCK_CACHE_TTL_MS` and `MARKET_STATUS_CACHE_TTL_MS` so a change is visible at once.
+
+**Alternatives considered:**
+- **Env-only switches and one server per mode** — rejected. Prices still could not move mid-test, and each mode costs a second server boot per run.
+- **Stubbing the network in the browser (`page.route`)** — rejected for these cases. It tests the UI against invented responses, so the trigger worker, the settler, the poller and the WebSocket fan-out — the parts most likely to break — would not run.
+- **Writing prices and orders into the SQLite file from the test** — rejected. It bypasses the provider and the workers in the same way, and couples specs to the schema.
+- **A general "test mode" flag** — rejected. One flag that changes several behaviours is exactly what must never be on in production; per-backend mocks are refused individually and cannot be half-on.
+
+**Consequences:**
+- `LLM_PROVIDER=mock` turns stock analysis **on** without a key. The e2e server therefore always has the feature on; the off state is covered by the server and component suites.
+- `MockMarketStatus` starts in `REGULAR`, so the e2e run no longer depends on the time of day it is started.
+- A new external dependency needs a mock and a control here before its behaviour can be covered end to end.
+
+**Revisit when:** specs need to run in parallel (the mocks are process-global, so the suite is serial), or a backend needs richer scripting than "the next value is X".
+
+**See also:** `docs/design.md` → End-to-end tests.

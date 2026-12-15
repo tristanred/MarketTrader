@@ -14,14 +14,11 @@ const API_BASE = 'http://127.0.0.1:3000';
 const ADMIN_GROUP_ID = '00000000-0000-0000-0000-000000000001';
 
 /**
- * Adds a user to the `admin` group by writing to the server's SQLite file.
- *
- * The API exposes no way to create the first admin — that is the point of the
- * fix this replaces — so the fixture reaches around it. `node:sqlite` keeps
- * this dependency-free; the server package's Drizzle client is not available
- * to the frontend workspace. Idempotent, so a worker restart is harmless.
+ * Runs `fn` against the server's SQLite file, for the few setups the API has
+ * no route for. `node:sqlite` keeps this dependency-free; the server package's
+ * Drizzle client is not available to the frontend workspace.
  */
-function promoteToAdmin(userId: string): void {
+function withDatabase<T>(fn: (db: DatabaseSync) => T): T {
   const file = process.env['E2E_DATABASE_FILE'];
   if (!file) throw new Error('E2E_DATABASE_FILE is unset — see playwright.config.ts');
   // The server holds this same file in WAL mode and writes to it from its
@@ -29,12 +26,34 @@ function promoteToAdmin(userId: string): void {
   // throws "database is locked" and fails every test in the worker.
   const db = new DatabaseSync(file, { timeout: 5000 });
   try {
-    db.prepare(
-      'INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)',
-    ).run(userId, ADMIN_GROUP_ID);
+    return fn(db);
   } finally {
     db.close();
   }
+}
+
+/**
+ * Adds a user to the `admin` group. The API exposes no way to create the
+ * first admin, on purpose, so the fixture reaches around it. Idempotent, so a
+ * worker restart is harmless.
+ */
+function promoteToAdmin(userId: string): void {
+  withDatabase((db) => {
+    db.prepare('INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)').run(
+      userId,
+      ADMIN_GROUP_ID,
+    );
+  });
+}
+
+/**
+ * Turns a game into one created before invite codes existed. Every game now
+ * gets a code at creation, so those rows cannot be made through the API.
+ */
+export function forgetInviteCode(gameId: string): void {
+  withDatabase((db) => {
+    db.prepare('UPDATE games SET invite_code = NULL WHERE id = ?').run(gameId);
+  });
 }
 
 // Cookie path emitted by the API server. The Vite dev proxy rewrites this to

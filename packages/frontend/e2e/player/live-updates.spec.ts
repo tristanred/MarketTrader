@@ -1,127 +1,167 @@
-import { test, expect } from '../fixtures/base';
+import type { Page, WebSocketRoute } from '@playwright/test';
+import { test, expect, bearer } from '../fixtures/base';
+import { holdingRow, panel, portfolioStat } from '../fixtures/arena';
 
-test.describe('WebSocket live updates', () => {
-  // The current arena UI's LeaderboardPanel reads from gameData.leaderboard
-  // (REST snapshot from useGame). useGameSocket's `trade_executed` /
-  // `leaderboard_update` handlers write to liveStore and invalidate
-  // tradeKeys.working|pending, but do NOT invalidate gameKeys.detail, and
-  // useGame has no refetchInterval. So another player's trade has no path
-  // to refresh the displayed leaderboard rows in this player's tab.
-  // Test left as fixme until either the panel reads from liveStore or the
-  // socket invalidates gameKeys.detail on trade_executed.
-  test.fixme(
-    'leaderboard reacts when another player trades',
-    async ({
-      playerPage,
-      apiClient,
-      makeGame,
-      joinedPlayer,
-      playerUser,
-      adminUser,
-    }) => {
-      void adminUser;
-      const game = await makeGame();
-      await apiClient.post(`/games/${game.id}/join`, {
-        headers: { Authorization: `Bearer ${playerUser.accessToken}` },
-      });
-      const other = await joinedPlayer(game.id);
+/** Both live sockets: the per-game one and the app-wide indices one. */
+const LIVE_SOCKETS = /\/api\/(games\/[^/]+|ws)\/live$/;
 
-      await playerPage.goto(`/games/${game.id}`);
-      const row = playerPage.getByText(other.username).first();
-      await expect(row).toBeVisible({ timeout: 10_000 });
+const pill = (page: Page, label: 'LIVE' | 'RECONNECTING' | 'OFFLINE · RECONNECT') =>
+  page.getByText(label, { exact: true });
 
-      const beforeRow = await row
-        .locator('xpath=..')
-        .textContent()
-        .catch(() => '');
-
-      const trade = await apiClient.post(`/games/${game.id}/trades`, {
-        headers: { Authorization: `Bearer ${other.accessToken}` },
-        data: { symbol: 'AAPL', direction: 'buy', quantity: 10 },
-      });
-      expect(trade.ok(), `trade: ${await trade.text()}`).toBeTruthy();
-
-      await expect
-        .poll(
-          async () =>
-            row
-              .locator('xpath=..')
-              .textContent()
-              .catch(() => beforeRow),
-          { timeout: 10_000 },
-        )
-        .not.toBe(beforeRow);
+/**
+ * Puts the test between the page and the server's sockets. While `down`, a
+ * new socket is closed as soon as it opens, as a dead proxy would; `drop`
+ * closes the ones already open.
+ */
+async function controlSockets(page: Page) {
+  const open = new Set<WebSocketRoute>();
+  const link = { down: false };
+  await page.routeWebSocket(LIVE_SOCKETS, (ws) => {
+    if (link.down) {
+      void ws.close({ code: 1011, reason: 'e2e: link down' });
+      return;
+    }
+    ws.connectToServer();
+    open.add(ws);
+    ws.onClose(() => {
+      open.delete(ws);
+    });
+  });
+  return {
+    link,
+    drop: async () => {
+      await Promise.all([...open].map((ws) => ws.close({ code: 1011, reason: 'e2e: dropped' })));
+      open.clear();
     },
-  );
+  };
+}
 
-  // OpenOrdersList is now mounted in the arena (center column, below
-  // HoldingsPanel), but its empty state still renders null — see the unit
-  // test in tests/OpenOrdersList.test.tsx. The assertion below polls for
-  // "no open orders" text that the component does not produce. Either
-  // give the component an arena-style empty-state line and update the
-  // unit test, or rewrite this assertion to detect the row disappearing,
-  // before un-fixming.
-  test.fixme(
-    'open-orders updates when admin force-executes a working order',
-    async ({ playerPage, apiClient, adminUser, makeGame, playerUser }) => {
-      const game = await makeGame({ allowLimitOrders: true });
-      await apiClient.post(`/games/${game.id}/join`, {
-        headers: { Authorization: `Bearer ${playerUser.accessToken}` },
-      });
-
-      const place = await apiClient.post(`/games/${game.id}/trades`, {
-        headers: { Authorization: `Bearer ${playerUser.accessToken}` },
-        data: {
-          symbol: 'AAPL',
-          direction: 'buy',
-          quantity: 1,
-          orderType: 'limit',
-          limitPrice: 50,
-        },
-      });
-      if (!place.ok()) {
-        test.skip(true, `limit order not accepted: ${await place.text()}`);
-      }
-      const placedBody = await place.json();
-      const tradeId =
-        placedBody.orders?.[0]?.id ?? placedBody.id ?? placedBody.tradeId;
-      expect(tradeId).toBeTruthy();
-
-      await playerPage.goto(`/games/${game.id}`);
-      await expect(playerPage.getByText('AAPL').first()).toBeVisible({
-        timeout: 10_000,
-      });
-
-      const force = await apiClient.post(
-        `/admin/trades/${tradeId}/force-execute`,
-        { headers: { Authorization: `Bearer ${adminUser.accessToken}` } },
-      );
-      expect(force.ok(), `force-execute: ${await force.text()}`).toBeTruthy();
-
-      await expect
-        .poll(
-          async () =>
-            playerPage
-              .getByText(/no open orders|no working orders|empty/i)
-              .isVisible()
-              .catch(() => false),
-          { timeout: 10_000 },
-        )
-        .toBeTruthy();
-    },
-  );
-
-  test('global indices ticker connects without WS errors', async ({
+test.describe('Live updates', () => {
+  test('a price move reaches the open page without a reload', async ({
     playerPage,
+    playerUser,
+    makeGame,
+    joinAs,
+    placeOrder,
+    world,
   }) => {
-    const wsErrors: string[] = [];
-    playerPage.on('console', (m) => {
-      if (m.type() === 'error' && /websocket|ws/i.test(m.text())) {
-        wsErrors.push(m.text());
+    const game = await makeGame();
+    await joinAs(playerUser, game.id);
+    await placeOrder(playerUser, game.id, { symbol: 'AAPL', direction: 'buy', quantity: 10 });
+
+    await playerPage.goto(`/games/${game.id}`);
+    await expect(holdingRow(playerPage, 'AAPL')).toContainText('$1,800.00');
+    await expect(pill(playerPage, 'LIVE')).toBeVisible();
+
+    await world.setPrice('AAPL', 189);
+
+    // The server pushes prices every 5 s.
+    await expect(holdingRow(playerPage, 'AAPL')).toContainText('$1,890.00', { timeout: 12_000 });
+    await expect(holdingRow(playerPage, 'AAPL')).toContainText('5.00%');
+    await expect(portfolioStat(playerPage, 'Value')).toHaveText('$100,090.00');
+  });
+
+  test('an order the admin fills leaves the open-orders list and becomes a holding', async ({
+    playerPage,
+    playerUser,
+    adminUser,
+    apiClient,
+    makeGame,
+    joinAs,
+    placeOrder,
+  }) => {
+    const game = await makeGame({ allowLimitOrders: true });
+    await joinAs(playerUser, game.id);
+    const order = await placeOrder(playerUser, game.id, {
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 1,
+      orderType: 'limit',
+      limitPrice: 50,
+    });
+
+    await playerPage.goto(`/games/${game.id}`);
+    await expect(panel(playerPage, 'Open Orders · 1')).toBeVisible();
+    await expect(holdingRow(playerPage, 'AAPL')).toHaveCount(0);
+
+    const forced = await apiClient.post(`/admin/trades/${order.id}/force-execute`, {
+      headers: bearer(adminUser),
+      data: {},
+    });
+    expect(forced.ok(), `force-execute: ${forced.status()} ${await forced.text()}`).toBeTruthy();
+
+    await expect(panel(playerPage, /^Open Orders/)).toHaveCount(0);
+    await expect(holdingRow(playerPage, 'AAPL')).toBeVisible();
+  });
+
+  test('a dropped socket reconnects by itself and prices keep arriving', async ({
+    playerPage,
+    playerUser,
+    makeGame,
+    joinAs,
+    placeOrder,
+    world,
+  }) => {
+    const game = await makeGame();
+    await joinAs(playerUser, game.id);
+    await placeOrder(playerUser, game.id, { symbol: 'AAPL', direction: 'buy', quantity: 10 });
+    const sockets = await controlSockets(playerPage);
+
+    await playerPage.goto(`/games/${game.id}`);
+    await expect(pill(playerPage, 'LIVE')).toBeVisible();
+
+    await sockets.drop();
+
+    await expect(pill(playerPage, 'RECONNECTING')).toBeVisible();
+    await expect(pill(playerPage, 'LIVE')).toBeVisible({ timeout: 10_000 });
+    // The new socket has to subscribe again, or it is live in name only.
+    await world.setPrice('AAPL', 189);
+    await expect(holdingRow(playerPage, 'AAPL')).toContainText('$1,890.00', { timeout: 12_000 });
+  });
+
+  test('after ten failed attempts the pill becomes a retry button, and retrying reconnects', async ({
+    playerPage,
+    playerUser,
+    makeGame,
+    joinAs,
+  }) => {
+    const game = await makeGame();
+    await joinAs(playerUser, game.id);
+    const sockets = await controlSockets(playerPage);
+    await playerPage.clock.install();
+
+    await playerPage.goto(`/games/${game.id}`);
+    await expect(pill(playerPage, 'LIVE')).toBeVisible();
+
+    sockets.link.down = true;
+    await sockets.drop();
+    await expect(pill(playerPage, 'RECONNECTING')).toBeVisible();
+
+    // Ten attempts with a backoff that tops out at 30 s: minutes of waiting,
+    // walked through on the page's clock.
+    const retry = playerPage.getByRole('button', { name: 'OFFLINE · RECONNECT' });
+    await expect(async () => {
+      await playerPage.clock.runFor(31_000);
+      await expect(retry).toBeVisible({ timeout: 500 });
+    }).toPass({ timeout: 30_000 });
+
+    sockets.link.down = false;
+    await retry.click();
+
+    await expect(pill(playerPage, 'LIVE')).toBeVisible({ timeout: 10_000 });
+  });
+
+  test('the games list keeps its indices socket open without errors', async ({ playerPage }) => {
+    const socketErrors: string[] = [];
+    playerPage.on('console', (message) => {
+      if (message.type() === 'error' && /websocket/i.test(message.text())) {
+        socketErrors.push(message.text());
       }
     });
-    await playerPage.goto('/games');
-    await playerPage.waitForTimeout(2_000);
-    expect(wsErrors).toEqual([]);
+
+    await playerPage.goto('/');
+
+    await expect(pill(playerPage, 'LIVE')).toBeVisible();
+    expect(socketErrors).toEqual([]);
   });
 });

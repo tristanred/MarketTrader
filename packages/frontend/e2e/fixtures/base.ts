@@ -65,6 +65,14 @@ const BROWSER_REFRESH_COOKIE_PATH = '/api/auth/refresh';
 
 type Creds = { username: string; password: string };
 
+/**
+ * An access token lasts 15 minutes and the admin session is made once per
+ * worker, so a run longer than that would end with every admin call refused.
+ * Past this age the admin logs in again before the next test.
+ */
+const ADMIN_TOKEN_MAX_AGE_MS = 10 * 60 * 1000;
+let adminTokenMintedAt = 0;
+
 type AuthCookie = {
   name: string;
   value: string;
@@ -156,6 +164,8 @@ export type Game = {
 
 export type Fixtures = {
   apiClient: APIRequestContext;
+  /** Runs before every test; see {@link ADMIN_TOKEN_MAX_AGE_MS}. */
+  adminSessionKeptFresh: void;
   registerUser: (opts?: Partial<Creds>) => Promise<UserSession>;
   loginAs: (creds: Creds) => Promise<UserSession>;
   playerUser: UserSession;
@@ -249,6 +259,25 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
     });
   },
 
+  adminSessionKeptFresh: [
+    async ({ adminUser, apiClient }, use) => {
+      if (Date.now() - adminTokenMintedAt > ADMIN_TOKEN_MAX_AGE_MS) {
+        const res = await apiClient.post('/auth/login', {
+          data: { username: adminUser.username, password: adminUser.password },
+        });
+        expect(res.ok(), `admin re-login failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+        const refreshToken = extractRefreshToken(res.headers());
+        // In place: every fixture and spec holds this same worker-scoped object.
+        adminUser.accessToken = ((await res.json()) as AuthBody).token;
+        adminUser.refreshToken = refreshToken;
+        adminUser.cookies = authCookies(refreshToken);
+        adminTokenMintedAt = Date.now();
+      }
+      await use();
+    },
+    { auto: true },
+  ],
+
   loginAs: async ({ apiClient }, use) => {
     await use(async ({ username, password }) => {
       const res = await apiClient.post('/auth/login', {
@@ -316,6 +345,7 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
           `admin re-login failed: ${loginRes.status()} ${await loginRes.text()}`,
         ).toBeTruthy();
         const body = (await loginRes.json()) as AuthBody;
+        adminTokenMintedAt = Date.now();
         const session: UserSession = {
           username,
           password,

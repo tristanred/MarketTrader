@@ -17,7 +17,10 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   retries: 1,
-  reporter: [['line'], ['html', { open: 'never' }]],
+  // A stray `test.only` would turn a green CI run into one that ran a single test.
+  forbidOnly: !!process.env['CI'],
+  // `github` puts failures on the pull request's diff; the HTML report is what CI uploads.
+  reporter: [[process.env['CI'] ? 'github' : 'line'], ['html', { open: 'never' }]],
   use: {
     baseURL: 'http://127.0.0.1:5173',
     headless: true,

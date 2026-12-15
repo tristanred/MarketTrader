@@ -41,3 +41,45 @@ jobs:
           DATABASE_URL: ':memory:'
           JWT_SECRET: 'ci-test-secret-not-used-in-production'
           NODE_ENV: test
+
+  e2e:
+    name: End-to-end (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The suite starts the server with tsx, which imports the built package.
+      - name: Build shared types
+        run: pnpm --filter shared build
+
+      - name: Install Chromium
+        run: pnpm --filter frontend exec playwright install --with-deps chromium
+
+      # Starts its own API server (mock providers, a fresh SQLite file) and
+      # Vite dev server; see packages/frontend/playwright.config.ts.
+      - name: Run end-to-end tests
+        run: pnpm --filter frontend e2e
+
+      - name: Upload report and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            packages/frontend/playwright-report/
+            packages/frontend/test-results/
+          retention-days: 7

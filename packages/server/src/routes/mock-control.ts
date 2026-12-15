@@ -106,20 +106,23 @@ function toScriptedStep(step: z.infer<typeof llmStep>): ScriptedStep {
 export function mockControlRoutes(mocks: MockBackends) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
-    const route = { onRequest: rawApp.requireAdmin } as const;
     const { prices, marketStatus, llm } = mocks;
 
     if (prices) {
-      app.post('/__e2e/prices', { ...route, schema: { hide: true, body: priceBody } }, async (request, reply) => {
-        prices.setPrice(request.body.symbol, request.body.price);
-        return reply.status(204).send();
-      });
+      app.post(
+        '/__e2e/prices',
+        { onRequest: rawApp.requireAdmin, schema: { hide: true, body: priceBody } },
+        async (request, reply) => {
+          prices.setPrice(request.body.symbol, request.body.price);
+          return reply.status(204).send();
+        },
+      );
     }
 
     if (marketStatus) {
       app.post(
         '/__e2e/market-state',
-        { ...route, schema: { hide: true, body: marketStateBody } },
+        { onRequest: rawApp.requireAdmin, schema: { hide: true, body: marketStateBody } },
         async (request, reply) => {
           marketStatus.setState(request.body.state);
           return reply.status(204).send();
@@ -128,17 +131,25 @@ export function mockControlRoutes(mocks: MockBackends) {
     }
 
     if (llm) {
-      app.post('/__e2e/llm', { ...route, schema: { hide: true, body: llmBody } }, async (request, reply) => {
-        llm.queue(...request.body.steps.map(toScriptedStep));
-        return reply.status(204).send();
-      });
+      app.post(
+        '/__e2e/llm',
+        { onRequest: rawApp.requireAdmin, schema: { hide: true, body: llmBody } },
+        async (request, reply) => {
+          llm.queue(...request.body.steps.map(toScriptedStep));
+          return reply.status(204).send();
+        },
+      );
     }
 
-    app.post('/__e2e/reset', { ...route, schema: { hide: true } }, async (_request, reply) => {
-      prices?.resetPrices();
-      marketStatus?.reset();
-      llm?.reset();
-      return reply.status(204).send();
-    });
+    app.post(
+      '/__e2e/reset',
+      { onRequest: rawApp.requireAdmin, schema: { hide: true } },
+      async (_request, reply) => {
+        prices?.resetPrices();
+        marketStatus?.reset();
+        llm?.reset();
+        return reply.status(204).send();
+      },
+    );
   };
 }

@@ -39,6 +39,12 @@ const schema = z
   .refine((d) => new Date(d.endDate) > new Date(d.startDate), {
     message: 'End must be after start',
     path: ['endDate'],
+  })
+  // The server refuses a game that would already be over (`endDate must be in
+  // the future`); catching it here answers in the form's own words.
+  .refine((d) => new Date(d.endDate).getTime() > Date.now(), {
+    message: 'End must be in the future',
+    path: ['endDate'],
   });
 
 type FormValues = z.input<typeof schema>;

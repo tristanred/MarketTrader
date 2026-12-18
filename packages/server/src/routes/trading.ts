@@ -30,6 +30,7 @@ import type { OrderType, TimeInForce } from '@markettrader/shared';
 import { recordSnapshot } from '../services/portfolio-snapshot.js';
 import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
 import type { GameClientRegistry } from '../ws/registry.js';
+import { BroadcastThrottle } from '../ws/broadcast-throttle.js';
 import type { EventBus } from '../events/bus.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import type { Limits } from '../limits/index.js';
@@ -115,11 +116,23 @@ export function tradingRoutes(
   leaderboardThrottleMs = LEADERBOARD_THROTTLE_MS,
   bus?: EventBus,
 ) {
-  // Per-game leaderboard throttle: gameId → timestamp of last broadcast (ms)
-  const lastLeaderboardBroadcast = new Map<string, number>();
+  // recordSnapshot computes the leaderboard once and uses it for both the
+  // snapshot rows and the broadcast, so a refresh costs one query per game.
+  const leaderboardRefresh = new BroadcastThrottle(leaderboardThrottleMs, (gameId) => {
+    if (!registry) return;
+    recordSnapshot(db, gameId, bus)
+      .then((entries) => {
+        registry.broadcast(gameId, { event: 'leaderboard_update', data: entries });
+      })
+      .catch(() => {
+        // Nothing to tell: the trade that asked for this was answered already,
+        // and the next refresh carries the same standings.
+      });
+  });
 
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
+    rawApp.addHook('onClose', async () => leaderboardRefresh.close());
 
     // One handler for both cancel routes. A route's `config.rateLimit` gets its
     // own store from the plugin, so attaching the config to each would give a
@@ -487,23 +500,8 @@ export function tradingRoutes(
             },
           });
 
-          // Throttled: leaderboard may recompute at most once per second per game
-          const now = Date.now();
-          const last = lastLeaderboardBroadcast.get(gameId) ?? 0;
-          if (now - last >= leaderboardThrottleMs) {
-            lastLeaderboardBroadcast.set(gameId, now);
-            // Fire-and-forget — do not delay the HTTP response.
-            // recordSnapshot internally calls computeLeaderboard once and uses
-            // the result for both the WS broadcast and the snapshot rows, so
-            // there's no double work here.
-            recordSnapshot(db, gameId, bus)
-              .then((entries) => {
-                registry.broadcast(gameId, { event: 'leaderboard_update', data: entries });
-              })
-              .catch(() => {
-                // Swallow — a failed leaderboard broadcast must not affect the HTTP response
-              });
-          }
+          // Fire-and-forget, so the refresh never delays the HTTP response.
+          leaderboardRefresh.request(gameId);
         }
 
         const responseBody: {

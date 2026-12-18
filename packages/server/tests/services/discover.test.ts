@@ -104,6 +104,20 @@ describe('refreshMarketMovers', () => {
     expect(await db.select().from(schema.discoverMarketMovers)).toHaveLength(0);
   });
 
+  it('follows the session it is told about instead of the calendar', async () => {
+    const provider = new FakeProvider();
+    await refreshMarketMovers(db, provider, TUE_AFTER_CLOSE, undefined, () => true);
+    expect(provider.moverCalls).toEqual([]);
+
+    // Mid-session by the clock, closed by the caller: the lists are filed under
+    // the last session the calendar counts as complete, which is where the
+    // Discover page looks for them.
+    await refreshMarketMovers(db, provider, TUE_MID_SESSION, undefined, () => false);
+    const rows = await db.select().from(schema.discoverMarketMovers);
+    expect(rows).toHaveLength(4);
+    expect(new Set(rows.map((r) => r.sessionDate))).toEqual(new Set(['2026-05-18']));
+  });
+
   it('stores all four lists keyed on the session that just closed', async () => {
     const provider = new FakeProvider();
     await refreshMarketMovers(db, provider, TUE_AFTER_CLOSE);

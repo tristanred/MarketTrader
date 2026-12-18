@@ -31,15 +31,17 @@ export const DISCOVER_RETENTION_DAYS = 14;
  * completed session. A no-op while a regular session is open: the provider's
  * lists describe the day in progress, which would be mislabelled as the
  * previous close. Each list is fetched independently, so one failure leaves
- * only that list missing for a later tick to retry.
+ * only that list missing for a later tick to retry. `sessionOpen` is the NYSE
+ * calendar unless the caller runs a mock market (see `DiscoverWorkerDeps`).
  */
 export async function refreshMarketMovers(
   db: Db,
   provider: StockProvider,
   now: Date = new Date(),
   onError?: (err: unknown, context: string) => void,
+  sessionOpen: (now: Date) => boolean = isRegularSessionOpen,
 ): Promise<void> {
-  if (!provider.getMarketMovers || isRegularSessionOpen(now)) return;
+  if (!provider.getMarketMovers || sessionOpen(now)) return;
   const sessionDate = lastCompletedTradingSession(now).isoDate;
 
   const existing = await db

@@ -134,6 +134,13 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   pair) are user limits, so admins and `LIMITS_ENABLED=false` have none — `PRICE_POLLER_MAX_SYMBOLS`
   is what still bounds the fan-out then, so never remove it on the grounds that the limits exist.
 - **Clean up disconnected clients** — always remove sockets from broadcast lists on `close` and `error`
+- **Throttle a broadcast with `BroadcastThrottle`** (`ws/broadcast-throttle.ts`), never with a bare
+  "skip if the last one was recent" check. `leaderboard_update` is limited to one per game per
+  second, and the throttle's trailing run is what carries the last trade of a burst; dropping
+  requests inside the window leaves every client on standings that miss it.
+- **A pushed leaderboard goes into the game query** — `useGameSocket` writes `leaderboard_update`
+  into `gameKeys.detail(gameId)`, the copy every page renders from `useGame`. Do not park it in a
+  store beside that query: nothing read the one that used to exist, and standings never moved.
 - **Auth on upgrade** — validate the JWT offered in `Sec-WebSocket-Protocol` at connection time, not
   per-message. Never accept a credential in the query string: Fastify logs the request line and so
   does the reverse proxy. The offer is `[WS_AUTH_SUBPROTOCOL, <access_token>]`
@@ -293,6 +300,8 @@ Core vars (see `.env.example` for the full, commented set):
 DATABASE_URL=          # postgres://... or path/to/file.db or :memory:
 JWT_SECRET=            # any string ≥ 32 chars (prod-enforced)
 STOCK_PROVIDER=yahoo   # yahoo | alpaca | mock  (polygon is TODO, not yet wired in env.ts)
+                       # `mock` is for the e2e suite and is refused in production, as are
+                       # MARKET_STATUS_PROVIDER=mock and LLM_PROVIDER=mock (ADR-021)
 ALPACA_API_KEY_ID=     # required if STOCK_PROVIDER=alpaca (legacy ALPACA_API_KEY read as fallback)
 ALPACA_API_SECRET_KEY= # required alongside the key ID
 PORT=3000
@@ -372,7 +381,7 @@ pnpm test
 pnpm typecheck
 pnpm lint
 
-# Frontend Playwright e2e
+# Frontend Playwright e2e (starts its own API + Vite servers; see End-to-End Tests)
 pnpm --filter frontend e2e
 
 # Drizzle
@@ -380,6 +389,40 @@ pnpm --filter server db:generate   # generate migration from schema changes
 pnpm --filter server db:migrate    # apply migrations
 pnpm --filter server db:studio     # open Drizzle Studio
 ```
+
+---
+
+## End-to-End Tests
+
+`packages/frontend/e2e` drives the real SPA against the real server (ADR-021, `docs/design.md` →
+End-to-end tests). CI runs it on every pull request. A change to anything a player can see or do
+needs a spec there, in the same PR.
+
+- **Act through the browser.** A spec performs the player's action in the UI and asserts what the
+  page shows. API calls are for setup only (`makeGame`, `joinAs`, `placeOrder`). A test that buys
+  through the API and checks the response belongs in the server suite.
+- **Steer the world, don't wait for it.** Prices, the market session and the LLM are mocks under
+  the e2e server. Use `world.setPrice` / `world.setMarketState` / `world.queueAnalysis` and
+  `serverConfig.set(KEY, value)` from `e2e/fixtures/base.ts`. All four undo themselves after the
+  test, so never reset them by hand and never leave state for the next spec.
+- **Use the locators in `e2e/fixtures/arena.ts`** (`panel`, `holdingRow`, `tradeDialog`, `toast`,
+  ...) and add to them, so a markup change is fixed in one place. Prefer roles and accessible
+  names. `toast()` exists because a toast behind an open dialog is `aria-hidden`.
+- **No `test.skip`, `test.fixme` or `waitForTimeout` as a wait.** If the setup a spec needs is
+  refused, that is a failure. Wait on what the page shows. The two real delays are the 5 s price
+  push and the 1 s leaderboard throttle: give those assertions a longer `timeout`.
+  (`waitForTimeout` is acceptable only to show that something did *not* happen.)
+- **A user limit needs limits on.** The e2e server runs with `LIMITS_ENABLED=false`. Create the
+  accounts first, then `serverConfig.set('LIMITS_ENABLED', true)`: every account comes from
+  127.0.0.1, so a registration after that point is already past the per-network cap.
+- **Script only request-scoped LLM errors** (`UPSTREAM_ERROR`, `REFUSED`, `TIMEOUT`,
+  `INVALID_OUTPUT`). A feature-scoped one (`AUTH`, `NO_CREDITS`, ...) trips the breaker and takes
+  stock analysis down for the specs that follow. Use a fresh symbol per analysis test: results are
+  cached per symbol for a day and shared by every user.
+- **The mocks are refused in production.** `validateProductionEnv` rejects `mock` for
+  `STOCK_PROVIDER`, `MARKET_STATUS_PROVIDER` and `LLM_PROVIDER`, and the `/__e2e/*` routes are
+  registered only when a mock backend is running. Keep both: the routes change prices.
+- `e2e` has its own `tsconfig.json` and is part of `pnpm typecheck` and `pnpm lint`.
 
 ---
 

@@ -14,14 +14,11 @@ const API_BASE = 'http://127.0.0.1:3000';
 const ADMIN_GROUP_ID = '00000000-0000-0000-0000-000000000001';
 
 /**
- * Adds a user to the `admin` group by writing to the server's SQLite file.
- *
- * The API exposes no way to create the first admin — that is the point of the
- * fix this replaces — so the fixture reaches around it. `node:sqlite` keeps
- * this dependency-free; the server package's Drizzle client is not available
- * to the frontend workspace. Idempotent, so a worker restart is harmless.
+ * Runs `fn` against the server's SQLite file, for the few setups the API has
+ * no route for. `node:sqlite` keeps this dependency-free; the server package's
+ * Drizzle client is not available to the frontend workspace.
  */
-function promoteToAdmin(userId: string): void {
+function withDatabase<T>(fn: (db: DatabaseSync) => T): T {
   const file = process.env['E2E_DATABASE_FILE'];
   if (!file) throw new Error('E2E_DATABASE_FILE is unset — see playwright.config.ts');
   // The server holds this same file in WAL mode and writes to it from its
@@ -29,12 +26,34 @@ function promoteToAdmin(userId: string): void {
   // throws "database is locked" and fails every test in the worker.
   const db = new DatabaseSync(file, { timeout: 5000 });
   try {
-    db.prepare(
-      'INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)',
-    ).run(userId, ADMIN_GROUP_ID);
+    return fn(db);
   } finally {
     db.close();
   }
+}
+
+/**
+ * Adds a user to the `admin` group. The API exposes no way to create the
+ * first admin, on purpose, so the fixture reaches around it. Idempotent, so a
+ * worker restart is harmless.
+ */
+function promoteToAdmin(userId: string): void {
+  withDatabase((db) => {
+    db.prepare('INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)').run(
+      userId,
+      ADMIN_GROUP_ID,
+    );
+  });
+}
+
+/**
+ * Turns a game into one created before invite codes existed. Every game now
+ * gets a code at creation, so those rows cannot be made through the API.
+ */
+export function forgetInviteCode(gameId: string): void {
+  withDatabase((db) => {
+    db.prepare('UPDATE games SET invite_code = NULL WHERE id = ?').run(gameId);
+  });
 }
 
 // Cookie path emitted by the API server. The Vite dev proxy rewrites this to
@@ -45,6 +64,14 @@ function promoteToAdmin(userId: string): void {
 const BROWSER_REFRESH_COOKIE_PATH = '/api/auth/refresh';
 
 type Creds = { username: string; password: string };
+
+/**
+ * An access token lasts 15 minutes and the admin session is made once per
+ * worker, so a run longer than that would end with every admin call refused.
+ * Past this age the admin logs in again before the next test.
+ */
+const ADMIN_TOKEN_MAX_AGE_MS = 10 * 60 * 1000;
+let adminTokenMintedAt = 0;
 
 type AuthCookie = {
   name: string;
@@ -78,6 +105,55 @@ type GameOpts = {
   allowStopOrders?: boolean;
   allowBracketOrders?: boolean;
   allowGTC?: boolean;
+  achievementsEnabled?: boolean;
+  visibility?: 'public' | 'private';
+  /** Who creates (and so hosts) the game. Defaults to the admin. */
+  owner?: UserSession;
+};
+
+/** Body of `POST /games/:id/trades`. */
+export type OrderInput = {
+  symbol: string;
+  direction: 'buy' | 'sell';
+  quantity: number;
+  orderType?: 'market' | 'limit' | 'stop' | 'stop_limit' | 'bracket';
+  timeInForce?: 'day' | 'gtc';
+  limitPrice?: number;
+  stopPrice?: number;
+  takeProfitPrice?: number;
+  stopLossPrice?: number;
+};
+
+/** Trading sessions the mock market clock accepts. */
+export type MarketSession = 'PRE' | 'REGULAR' | 'POST' | 'CLOSED';
+
+/** One scripted outcome of the next stock-analysis LLM call. */
+export type AnalysisStep = {
+  /** Parsed model output; omit for a failure. */
+  answer?: Record<string, unknown>;
+  /** An `LlmErrorCode` to fail with instead. */
+  error?: string;
+  /** Keeps the call open this long first, to observe the loading state. */
+  delayMs?: number;
+};
+
+/**
+ * Steers the server's mock backends through its `/__e2e` routes (ADR-021).
+ * Everything set through it is undone when the test ends.
+ */
+export type World = {
+  /** Every later quote for `symbol` reports `price`; live pages learn it on the next 5 s poll. */
+  setPrice: (symbol: string, price: number) => Promise<void>;
+  setMarketState: (state: MarketSession) => Promise<void>;
+  queueAnalysis: (...steps: AnalysisStep[]) => Promise<void>;
+};
+
+/**
+ * Overrides live server options through `/admin/config`, as an admin would.
+ * Every key touched is reset to its boot value when the test ends.
+ */
+export type ServerConfig = {
+  set: (key: string, value: string | number | boolean) => Promise<void>;
 };
 
 /** Subset of the POST /games response that fixtures rely on. */
@@ -88,16 +164,31 @@ export type Game = {
 
 export type Fixtures = {
   apiClient: APIRequestContext;
+  /** Runs before every test; see {@link ADMIN_TOKEN_MAX_AGE_MS}. */
+  adminSessionKeptFresh: void;
   registerUser: (opts?: Partial<Creds>) => Promise<UserSession>;
   loginAs: (creds: Creds) => Promise<UserSession>;
   playerUser: UserSession;
   makeGame: (opts?: GameOpts) => Promise<Game>;
   joinedPlayer: (gameId: string) => Promise<UserSession>;
+  /** Joins `user` to a game through the API. */
+  joinAs: (user: UserSession, gameId: string) => Promise<void>;
+  /** The invite code of a game, as one of its members sees it. */
+  inviteCodeOf: (member: UserSession, gameId: string) => Promise<string>;
   pageAs: (user: UserSession) => Promise<Page>;
   secondPage: (user: UserSession) => Promise<Page>;
   adminPage: Page;
   playerPage: Page;
+  world: World;
+  serverConfig: ServerConfig;
+  /** Places an order through the API as `user`, and fails the test if it is refused. */
+  placeOrder: (user: UserSession, gameId: string, order: OrderInput) => Promise<{ id: string }>;
 };
+
+/** `Authorization` header for API calls made on a user's behalf. */
+export function bearer(user: UserSession): { Authorization: string } {
+  return { Authorization: `Bearer ${user.accessToken}` };
+}
 
 export type WorkerFixtures = {
   adminUser: UserSession;
@@ -168,6 +259,25 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
     });
   },
 
+  adminSessionKeptFresh: [
+    async ({ adminUser, apiClient }, use) => {
+      if (Date.now() - adminTokenMintedAt > ADMIN_TOKEN_MAX_AGE_MS) {
+        const res = await apiClient.post('/auth/login', {
+          data: { username: adminUser.username, password: adminUser.password },
+        });
+        expect(res.ok(), `admin re-login failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+        const refreshToken = extractRefreshToken(res.headers());
+        // In place: every fixture and spec holds this same worker-scoped object.
+        adminUser.accessToken = ((await res.json()) as AuthBody).token;
+        adminUser.refreshToken = refreshToken;
+        adminUser.cookies = authCookies(refreshToken);
+        adminTokenMintedAt = Date.now();
+      }
+      await use();
+    },
+    { auto: true },
+  ],
+
   loginAs: async ({ apiClient }, use) => {
     await use(async ({ username, password }) => {
       const res = await apiClient.post('/auth/login', {
@@ -235,6 +345,7 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
           `admin re-login failed: ${loginRes.status()} ${await loginRes.text()}`,
         ).toBeTruthy();
         const body = (await loginRes.json()) as AuthBody;
+        adminTokenMintedAt = Date.now();
         const session: UserSession = {
           username,
           password,
@@ -274,7 +385,7 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
       const endDate =
         opts?.endDate ?? new Date(now + 60 * 60 * 1000).toISOString();
       const res = await apiClient.post('/games', {
-        headers: { Authorization: `Bearer ${adminUser.accessToken}` },
+        headers: bearer(opts?.owner ?? adminUser),
         data: {
           name: opts?.name ?? uniqueName('game'),
           startDate,
@@ -294,6 +405,10 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
             allowBracketOrders: opts.allowBracketOrders,
           }),
           ...(opts?.allowGTC !== undefined && { allowGTC: opts.allowGTC }),
+          ...(opts?.achievementsEnabled !== undefined && {
+            achievementsEnabled: opts.achievementsEnabled,
+          }),
+          ...(opts?.visibility !== undefined && { visibility: opts.visibility }),
         },
       });
       expect(
@@ -316,6 +431,21 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
         `join failed: ${res.status()} ${await res.text()}`,
       ).toBeTruthy();
       return user;
+    });
+  },
+
+  joinAs: async ({ apiClient }, use) => {
+    await use(async (user, gameId) => {
+      const res = await apiClient.post(`/games/${gameId}/join`, { headers: bearer(user) });
+      expect(res.ok(), `join failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+    });
+  },
+
+  inviteCodeOf: async ({ apiClient }, use) => {
+    await use(async (member, gameId) => {
+      const res = await apiClient.post(`/games/${gameId}/invite-code`, { headers: bearer(member) });
+      expect(res.ok(), `invite code failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+      return ((await res.json()) as { inviteCode: string }).inviteCode;
     });
   },
 
@@ -357,6 +487,61 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
   playerPage: async ({ pageAs, playerUser }, use) => {
     const p = await pageAs(playerUser);
     await use(p);
+  },
+
+  world: async ({ apiClient, adminUser }, use) => {
+    const control = async (path: string, data?: unknown) => {
+      const res = await apiClient.post(`/__e2e/${path}`, {
+        headers: bearer(adminUser),
+        ...(data === undefined ? {} : { data }),
+      });
+      expect(res.status(), `/__e2e/${path} failed: ${await res.text()}`).toBe(204);
+    };
+    await use({
+      setPrice: (symbol, price) => control('prices', { symbol, price }),
+      setMarketState: (state) => control('market-state', { state }),
+      queueAnalysis: (...steps) => control('llm', { steps }),
+    });
+    // The mocks are global to the server, so a state left behind would leak
+    // into every later spec.
+    await control('reset');
+  },
+
+  serverConfig: async ({ apiClient, adminUser }, use) => {
+    const touched = new Set<string>();
+    await use({
+      set: async (key, value) => {
+        touched.add(key);
+        const res = await apiClient.put(`/admin/config/${key}`, {
+          headers: bearer(adminUser),
+          data: { value },
+        });
+        expect(res.ok(), `config ${key}=${String(value)} failed: ${await res.text()}`).toBeTruthy();
+      },
+    });
+    for (const key of touched) {
+      const res = await apiClient.delete(`/admin/config/${key}`, { headers: bearer(adminUser) });
+      expect(res.ok(), `config reset ${key} failed: ${await res.text()}`).toBeTruthy();
+    }
+  },
+
+  placeOrder: async ({ apiClient }, use) => {
+    await use(async (user, gameId, order) => {
+      const res = await apiClient.post(`/games/${gameId}/trades`, {
+        headers: bearer(user),
+        data: order,
+      });
+      expect(res.ok(), `order refused: ${res.status()} ${await res.text()}`).toBeTruthy();
+      // 201 fills at once (`trade`); 202 rests (`orders`) or waits for the open (`pending`).
+      const body = (await res.json()) as {
+        trade?: { id: string };
+        orders?: Array<{ id: string }>;
+        pending?: { id: string };
+      };
+      const id = body.trade?.id ?? body.orders?.[0]?.id ?? body.pending?.id;
+      expect(id, `no order id in ${JSON.stringify(body)}`).toBeTruthy();
+      return { id: id as string };
+    });
   },
 });
 

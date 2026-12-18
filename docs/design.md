@@ -17,6 +17,10 @@ Target audience: small friend groups (2–20 players), casual investors, people 
 ### 1. Register and log in
 User picks a username and password. JWT token returned. No email required (MVP).
 
+A signed-out visitor who asks for a protected page is sent to log in and, once signed in or
+registered, lands on the page they asked for (`returnPathFrom` in `frontend/src/lib/returnPath.ts`).
+This is what lets an invite link work for someone who is not signed in yet.
+
 ### 2. Create a game
 - Set a name, start date, end date, and starting balance (e.g. $100,000)
 - Game status: `pending` until start date, `active` during the trading window, `ended` after end date
@@ -46,6 +50,9 @@ User picks a username and password. JWT token returned. No email required (MVP).
 - Status flips to `ended` at `endDate`
 - Final leaderboard snapshot is preserved
 - No more trades accepted
+- The game page says so: a banner with a link to the final standings, `ENDED` in the status
+  strip, and no trade buttons (arena or quote window). An order sent from a page that was opened
+  before the end is refused by the server with `GAME_NOT_ACTIVE`.
 
 ---
 
@@ -415,7 +422,11 @@ only for analytics. `trade.executed` carries an `origin` (`player` / `settler` /
 
 The server maintains a set of "watched symbols" per active game (union of all symbols any player holds). A price polling loop (configurable interval, default 5s) fetches prices for all watched symbols and broadcasts `price_update` events to all connected clients in that game's WebSocket channel.
 
-After each trade, the server rebroadcasts a `leaderboard_update` event recalculated with the latest prices.
+After each trade, the server rebroadcasts a `leaderboard_update` event recalculated with the latest prices. The broadcast is limited to one per game per second by `BroadcastThrottle` (`ws/broadcast-throttle.ts`), which also runs once at the end of the second when trades arrived inside it. Without that trailing run the last trade of a burst is never broadcast.
+
+The browser writes each `leaderboard_update` into the React Query cache entry for the game (`gameKeys.detail`), which is what the arena panel and the leaderboard page both render. Standings are valued at the price the server last fetched for each symbol (`stock_price_cache`), so a price move alone re-ranks nobody until the next trade or snapshot.
+
+The player's own total in the arena does follow live prices: `LivePortfolioPanel` revalues the server's `totalValue` by what each holding moved since the price the server used (`revalueAtLivePrices` in `lib/positionMath.ts`).
 
 ### Connection lifecycle
 
@@ -430,6 +441,31 @@ Once the attempt budget is spent the hook stops and publishes `offline` on `useC
 `ChartCanvas` (`frontend/src/components/StockChart.tsx`) draws `GET /stocks/:symbol/history` as a line, area or candlestick series, with an optional volume pane. The choice is a per-browser preference in `chartPrefsStore` (localStorage key `mt:chart`). History bars carry optional `open/high/low/volume`, and a provider that only has closes renders flat candles. The response's `barSeconds` (from `RANGE_BAR_SECONDS` in `providers/interface.ts`) lets the client fold live ticks into the current candle during regular hours.
 
 Inside a game the chart also overlays the viewer's own executed trades as buy/sell markers, snapped to the plotted bar at or before each fill, plus a dashed avg-cost line for a held position. A `trade_executed` event for the viewer's own user id refreshes both. Note that that event's `playerId` is a *user* id.
+
+---
+
+## End-to-end tests
+
+`packages/frontend/e2e` is a Playwright suite that drives the real SPA against the real server. `pnpm --filter frontend e2e` starts both (see `playwright.config.ts`): the server on a fresh SQLite file with `STOCK_PROVIDER`, `MARKET_STATUS_PROVIDER` and `LLM_PROVIDER` all set to `mock`, and the Vite dev server in front of it. CI runs it as its own job on every pull request and uploads the HTML report and traces when it fails.
+
+**The goal is that every action a player can take is performed through the browser at least once**, with the states around it: market closed, a limit refused, a game not started or ended, a dropped socket. API calls in a spec are for setup only. The specs under `e2e/player` are grouped by what the player is doing (`trade-dialog`, `resting-orders`, `game-joining`, `game-info`, `leaderboard`, `live-updates`, `watchlist-panel`, `research`, `edge-states`, ...). `e2e/admin` covers the admin pages less deeply.
+
+**Steering the world.** The mock backends are ordinary implementations of the provider interfaces with setters, and the server exposes those setters on admin-only `/__e2e/*` routes that exist only when a mock is running (ADR-021). Specs reach them through two fixtures in `e2e/fixtures/base.ts`:
+
+| Fixture | What it does | Undone after the test |
+|---|---|---|
+| `world.setPrice(symbol, price)` | Every later quote reports that price. An open page learns it on the next 5 s push. | yes |
+| `world.setMarketState(state)` | `PRE`, `REGULAR`, `POST` or `CLOSED`. | yes |
+| `world.queueAnalysis(...steps)` | Scripts the next stock-analysis LLM calls: an answer, an error, a delay. | yes |
+| `serverConfig.set(key, value)` | Overrides a live option through `/admin/config`, as an admin would. | yes |
+
+So a test for "an order placed while the market is closed fills at the open" sets `MARKET_HOURS_MODE` to `pending`, closes the market, places the order in the UI, opens the market and watches the holding appear.
+
+**What makes this deterministic.** The e2e server runs with a 1 ms quote and market-status cache, so a value a spec sets is what the next request sees, and a 500 ms pending-orders tick. Two timings are not shortened and specs wait for them: the 5 s price push, and the one-second leaderboard throttle. Discover normally holds back market movers while the NYSE calendar says a regular session is open; under the mock market session the worker asks the mock instead (`isSessionOpen` in `workers/discover.ts`), so a spec closes the market to get movers and the result does not depend on the hour the suite runs. Tests run serially in one worker because they share one server and its mock state.
+
+**Other fixtures.** `makeGame` (as the admin, or as `owner`), `joinAs`, `placeOrder` and `inviteCodeOf` set up state through the API. `pageAs(user)` opens a signed-in page. `e2e/fixtures/arena.ts` holds the locators for the game page and trade dialog, so a markup change is fixed in one place. `forgetInviteCode` writes to the SQLite file directly, for the one state the API cannot produce (a game from before invite codes).
+
+**Known limits of the suite.** Chromium only. SQLite only. Stock analysis is always on, because the mock LLM turns it on: the "not configured" state is covered by the server and component suites. The mock provider knows seven symbols (`MOCK_PRICE_MAP`).
 
 ---
 
@@ -456,6 +492,29 @@ These are candidates for future design cycles. None are committed.
 ---
 
 ## Known Gaps
+
+### Gaps the end-to-end suite surfaced (2026-12)
+
+Found while writing the browser specs and left as they are, because each needs a product decision
+rather than a fix:
+
+- **A watched symbol cannot be removed in the UI** (#51). `DELETE /watchlists/:id/items/:symbol` and
+  `useRemoveWatchlistSymbol` exist, and no component calls them. The only way to drop a symbol is
+  to delete the whole list.
+- **Standings on an open page move only when someone trades** (#52). `leaderboard_update` follows a
+  trade or a worker fill, never a price push, so the arena's leaderboard (badged `LIVE`) can sit
+  on old values while the viewer's own total, which is revalued in the browser, moves.
+- **A page left open across the end of a game keeps its trade buttons** (#53) until it is reloaded:
+  `useGame` polls only while a game is `pending`. The server refuses the order (`GAME_NOT_ACTIVE`),
+  so this is a late message, not a wrong fill.
+- **The achievements page ignores `achievementsEnabled`** (#54). A game created without achievements
+  still shows the header link and every achievement as locked; nothing can unlock.
+- **"Try again" after a failed stock analysis is always refused for a minute** (#55). The failure view
+  offers the button at once, and the per-symbol failure cooldown (60 s) answers it with
+  `ANALYSIS_UNAVAILABLE`.
+- **Toasts are hidden from assistive technology while a dialog is open** (#56). Radix marks everything
+  outside an open modal `aria-hidden`, including the toast region, so a refusal raised from the
+  trade dialog is not announced.
 
 ### Open orders are capped per game-player
 

@@ -4,13 +4,14 @@ import { useAuthStore } from '@/stores/authStore';
 import { useLiveStore } from '@/stores/liveStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { ReconnectController, attachResumeListeners } from '@/lib/reconnect';
+import { gameKeys } from '@/api/games';
 import { tradeKeys } from '@/api/trades';
 import { leaderboardHistoryKeys } from '@/api/leaderboard-history';
 import { toast } from '@/components/ui/toast';
 import { useAchievementUnlockStream } from './useAchievementUnlockStream';
 import { isStaleCredentialClose, wsAuthProtocols } from '@/lib/wsAuth';
 import { tryRefresh } from '@/lib/api';
-import type { WsClientEvent, WsServerEvent } from '@markettrader/shared';
+import type { GameWithLeaderboard, WsClientEvent, WsServerEvent } from '@markettrader/shared';
 
 /**
  * WebSocket URL for a game. Carries no credential: the access token is offered
@@ -124,7 +125,12 @@ export function useGameSocket(gameId: string, symbols: string[], myGamePlayerId:
           const store = useLiveStore.getState();
           if (parsed.event === 'price_update') store.applyPriceUpdate(parsed.data);
           else if (parsed.event === 'leaderboard_update') {
-            store.applyLeaderboard(parsed.data);
+            // Every page shows the leaderboard that came with `useGame`, so the
+            // push replaces that copy. A game that has not loaded yet is left
+            // alone: its first read will carry standings at least this fresh.
+            qcRef.current.setQueryData<GameWithLeaderboard>(gameKeys.detail(gameId), (game) =>
+              game ? { ...game, leaderboard: parsed.data } : game,
+            );
             // History snapshot was written server-side just before this
             // broadcast — refresh sparklines and the race chart so they
             // pick up the new point on the next render.

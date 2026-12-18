@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/stores/authStore';
 import { tryRefresh } from '@/lib/api';
+import type { ReturnState } from '@/lib/returnPath';
 
 /**
  * Wraps protected pages. If no access token is present, attempts one
  * silent refresh against the HttpOnly cookie. If that fails, redirects
- * to /login while preserving the originally requested path.
+ * to /login with the requested address as {@link ReturnState}, which the
+ * auth pages send the visitor back to once they are signed in.
  */
 export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const token = useAuthStore((s) => s.token);
@@ -39,7 +41,8 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }
 
   if (!token) {
-    return <Navigate to="/login" state={{ from: location.pathname }} replace />;
+    const state: ReturnState = { from: location.pathname + location.search + location.hash };
+    return <Navigate to="/login" state={state} replace />;
   }
 
   return <>{children}</>;

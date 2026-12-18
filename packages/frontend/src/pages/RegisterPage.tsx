@@ -1,7 +1,7 @@
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useRegister } from '@/api/auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -10,6 +10,7 @@ import { AuthAtmospherePanel } from '@/components/auth/AuthAtmospherePanel';
 import { ApiError } from '@/lib/api';
 import { formatLimitMessage, isLimitExceeded } from '@/lib/limits';
 import { capture } from '@/lib/posthog';
+import { returnPathFrom } from '@/lib/returnPath';
 
 const schema = z.object({
   username: z.string().min(3, '3-30 characters').max(30, '3-30 characters'),
@@ -20,6 +21,7 @@ type FormValues = z.infer<typeof schema>;
 
 export function RegisterPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const register = useRegister();
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -30,7 +32,7 @@ export function RegisterPage() {
     try {
       await register.mutateAsync(values);
       capture('account_registered');
-      navigate('/');
+      navigate(returnPathFrom(location.state));
     } catch {
       // surfaced below
     }
@@ -97,7 +99,7 @@ export function RegisterPage() {
           </form>
           <p className="text-xs text-muted">
             Already have an account?{' '}
-            <Link to="/login" className="text-accent hover:underline">
+            <Link to="/login" state={location.state} className="text-accent hover:underline">
               Sign in
             </Link>
           </p>

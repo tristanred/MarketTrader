@@ -15,7 +15,7 @@ import {
 } from '@/contexts/SelectedSymbolContext';
 import {
   LeaderboardPanel,
-  PortfolioPanel,
+  LivePortfolioPanel,
   QuoteHeader,
   ChartPanel,
   OhlcStrip,
@@ -25,6 +25,7 @@ import {
   ActivityPanel,
   SymbolSearchPanel,
   GameStartBanner,
+  GameEndBanner,
 } from '@/components/game/arena';
 import { JoinGameCard } from '@/components/game/arena/JoinGameCard';
 import { OpenOrdersList } from '@/components/OpenOrdersList';
@@ -287,15 +288,6 @@ function ArenaBody({
       .slice(0, 25);
   }, [tradeHistory, achievementUnlocks, usernamesByGamePlayer, user?.username]);
 
-  const myPortfolioValue = portfolioData?.totalValue ?? gameData.startingBalance;
-  const myCash = portfolioData?.cashBalance ?? 0;
-  const myPnlPct =
-    gameData.startingBalance > 0
-      ? ((myPortfolioValue - gameData.startingBalance) / gameData.startingBalance) * 100
-      : 0;
-  // Day P&L not available from server yet.
-  const myDayPnl = 0;
-
   return (
     // `min-w-0` on each column is load-bearing: grid items default to
     // `min-width: auto`, so any panel with a wide intrinsic minimum would
@@ -305,8 +297,11 @@ function ArenaBody({
       {gameData.status === 'pending' ? (
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
+      {gameData.status === 'ended' ? (
+        <GameEndBanner gameId={gameId} endDate={gameData.endDate} className="min-w-0 lg:col-span-3" />
+      ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
-        <PortfolioPanel value={myPortfolioValue} pnlPct={myPnlPct} cash={myCash} dayPnl={myDayPnl} />
+        <LivePortfolioPanel portfolio={portfolioData} startingBalance={gameData.startingBalance} />
         {/* Totals first, then the positions they're made of. The pair stays in
             this order when the grid collapses to one column, so holdings is
             always directly beneath the portfolio. */}
@@ -330,7 +325,7 @@ function ArenaBody({
           symbol={selectedSymbol}
           {...quoteData}
           {...(selectedSymbol ? { onOpenQuote: () => openQuote(selectedSymbol) } : {})}
-          {...(selectedSymbol && gameData.status !== 'pending'
+          {...(selectedSymbol && gameData.status === 'active'
             ? {
                 onTrade: (direction: TradeDirection) => openTradeOrder(selectedSymbol, direction),
               }

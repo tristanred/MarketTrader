@@ -137,5 +137,5 @@ export interface MarketStatusResult {
   /** ISO 8601 timestamp of the next session transition, if the source knows it. */
   nextChangeAt?: string;
   /** Which implementation produced this status — for diagnostics. */
-  source: 'yahoo' | 'alpaca' | 'static';
+  source: 'yahoo' | 'alpaca' | 'static' | 'mock';
 }

@@ -14,7 +14,7 @@ import { cn } from '@/lib/utils';
 export interface StatusStripGameContext {
   gameId: string;
   name: string;
-  /** Selects the marker: `pending` shows NOT STARTED rather than a day count. */
+  /** Selects the marker: `pending` shows NOT STARTED and `ended` ENDED, rather than a day count. */
   status: GameStatus;
   dayCurrent: number;
   dayTotal: number;
@@ -29,7 +29,8 @@ export interface StatusStripProps {
  * Second row of global chrome. Left: market-open pulse dot, ticking ET clock,
  * a {@link ConnectionPill} reflecting live-socket health, three major index
  * quotes. Right (only inside a game): the DAY n/N marker, or NOT STARTED
- * before the start, and an info button that opens {@link AboutGameModal}.
+ * before the start and ENDED after the end, and an info button that opens
+ * {@link AboutGameModal}.
  */
 export function StatusStrip({ gameContext }: StatusStripProps) {
   const clock = useLiveClock();
@@ -109,7 +110,9 @@ export function StatusStrip({ gameContext }: StatusStripProps) {
           <span>
             {gameContext.status === 'pending'
               ? 'NOT STARTED'
-              : `DAY ${gameContext.dayCurrent} / ${gameContext.dayTotal}`}{' '}
+              : gameContext.status === 'ended'
+                ? 'ENDED'
+                : `DAY ${gameContext.dayCurrent} / ${gameContext.dayTotal}`}{' '}
             · {gameContext.name}
           </span>
           <button

@@ -89,3 +89,20 @@ function clampPct(n: number): number {
   if (n > 100) return 100;
   return n;
 }
+
+/**
+ * A portfolio's total at live prices: the server's total, moved by what each
+ * holding gained or lost since the price the server valued it at. Starting
+ * from the server's figure keeps everything else it counts (cash, and the cash
+ * open buy orders set aside) without restating that rule here.
+ */
+export function revalueAtLivePrices(
+  totalValue: number,
+  holdings: ReadonlyArray<{ symbol: string; quantity: number; currentPrice: number }>,
+  livePrices: Readonly<Record<string, { price: number } | undefined>>,
+): number {
+  return holdings.reduce((total, holding) => {
+    const live = livePrices[holding.symbol];
+    return live ? total + (live.price - holding.currentPrice) * holding.quantity : total;
+  }, totalValue);
+}

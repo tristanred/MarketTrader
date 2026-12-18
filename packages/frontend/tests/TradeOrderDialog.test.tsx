@@ -723,7 +723,7 @@ describe('TradeOrderDialog', () => {
       );
     });
 
-    it('sizes a stop buy at its stop', async () => {
+    it('sizes a stop buy at its stop, but cannot send it with nothing to judge the stop against', async () => {
       unpricedHolding();
       const user = userEvent.setup();
       render(wrap(<TradeOrderDialog {...baseProps} />));
@@ -731,7 +731,8 @@ describe('TradeOrderDialog', () => {
       fireEvent.change(screen.getByLabelText(/stop price/i), { target: { value: '125' } });
 
       expect(screen.getByRole('button', { name: /^max 800$/i })).toBeEnabled();
-      expect(submitBtn()).toBeEnabled();
+      expect(screen.getByText('No current price to check this against')).toBeInTheDocument();
+      expect(submitBtn()).toBeDisabled();
     });
 
     it('projects the cost after a limit buy, but values neither position', async () => {

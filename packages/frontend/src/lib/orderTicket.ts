@@ -9,13 +9,15 @@
  * Two server rules are mirrored here, and nothing but the tests keeps them in step:
  * - the price-field rules: the Zod refinements on `POST /games/:id/trades`
  *   (`packages/server/src/routes/trading.ts`) and `validateWorkingOrderShape`
- *   (`services/working-order.ts`), a bracket's exits against its entry included;
+ *   (`services/working-order.ts`), a bracket's exits against its entry and a
+ *   stop against the quote included;
  * - the price a buy reserves cash at ({@link buyReservationPrice}):
  *   `computeBuyReservation` and the bracket branch of `placeWorkingOrder`
  *   (`services/working-order.ts`), and `reservePendingTrade` (`services/pending-trade.ts`).
  *
  * `packages/shared/fixtures/order-reservation-cases.json` is the table both sides test
- * against: `cases` for the reserved price, `bracketExits` for a bracket's exits.
+ * against: `cases` for the reserved price, `bracketExits` for a bracket's exits,
+ * `stopPrices` for where a stop may rest.
  */
 import type {
   OrderType,
@@ -154,7 +156,7 @@ export function evaluateOrderTicket(
     : { takeProfitPrice: field(false, draft.takeProfitPrice), stopLossPrice: field(false, draft.stopLossPrice), judged: false };
   const fields = {
     limitPrice,
-    stopPrice: field(stopShown, draft.stopPrice),
+    stopPrice: stopField(stopShown, draft.stopPrice, direction, quote),
     takeProfitPrice: exits.takeProfitPrice,
     stopLossPrice: exits.stopLossPrice,
   };
@@ -168,9 +170,11 @@ export function evaluateOrderTicket(
       case 'limit':
         return fields.limitPrice.price !== null;
       case 'stop':
-        return fields.stopPrice.price !== null;
+        return fields.stopPrice.price !== null && fields.stopPrice.error === null;
       case 'stop_limit':
-        return fields.limitPrice.price !== null && fields.stopPrice.price !== null;
+        return (
+          fields.limitPrice.price !== null && fields.stopPrice.price !== null && fields.stopPrice.error === null
+        );
       case 'bracket':
         // The entry limit is optional, but one that is typed must be valid; and
         // with no entry to judge the exits against, the server refuses the order.
@@ -211,6 +215,27 @@ export function evaluateOrderTicket(
     fields,
     ready: maxQuantity >= 1 && pricesValid,
   };
+}
+
+/**
+ * A stop or stop-limit's stop field, judged against the quote as
+ * `validateWorkingOrderShape` does: a buy stop rests above the market and a
+ * sell stop below it. One at or past the quote is already crossed and would
+ * fire at once, and with no quote to judge against the server refuses the order.
+ */
+function stopField(
+  shown: boolean,
+  text: string,
+  direction: TradeDirection,
+  quote: number | undefined,
+): PriceFieldState {
+  const stop = field(shown, text);
+  if (!shown || stop.price === null) return stop;
+  if (quote === undefined) return { ...stop, error: 'No current price to check this against' };
+  const buy = direction === 'buy';
+  return (buy ? stop.price > quote : stop.price < quote)
+    ? stop
+    : { ...stop, error: `Must be ${buy ? 'above' : 'below'} the current price` };
 }
 
 /**
@@ -339,8 +364,10 @@ type PriceFields = Pick<OrderTicketDraft, 'limitPrice' | 'stopPrice' | 'takeProf
 
 /**
  * Starting prices for the fields an order type adds, filled from the quote
- * only where the field is still empty. A bracket's exits start 5% either side,
- * take profit on the side the position gains.
+ * only where the field is still empty. A stop starts 5% past the quote on the
+ * side it may rest (above for a buy, below for a sell), and a stop-limit's
+ * limit starts at its stop. A bracket's exits start 5% either side, take
+ * profit on the side the position gains.
  */
 export function prefillPrices(
   orderType: OrderType,
@@ -351,16 +378,18 @@ export function prefillPrices(
   if (quotePrice === undefined || quotePrice <= 0) return {};
   const fmt = (n: number) => n.toFixed(2);
   const fill: Partial<PriceFields> = {};
-  if ((orderType === 'limit' || orderType === 'stop_limit') && current.limitPrice === '') {
-    fill.limitPrice = fmt(quotePrice);
+  const offset = quotePrice * 0.05;
+  const up = fmt(quotePrice + offset);
+  const down = fmt(quotePrice - offset);
+  const stopStart = direction === 'buy' ? up : down;
+  if (orderType === 'limit' && current.limitPrice === '') fill.limitPrice = fmt(quotePrice);
+  if (orderType === 'stop_limit' && current.limitPrice === '') {
+    fill.limitPrice = current.stopPrice === '' ? stopStart : current.stopPrice;
   }
   if ((orderType === 'stop' || orderType === 'stop_limit') && current.stopPrice === '') {
-    fill.stopPrice = fmt(quotePrice);
+    fill.stopPrice = stopStart;
   }
   if (orderType === 'bracket') {
-    const offset = quotePrice * 0.05;
-    const up = fmt(quotePrice + offset);
-    const down = fmt(quotePrice - offset);
     if (current.takeProfitPrice === '') fill.takeProfitPrice = direction === 'buy' ? up : down;
     if (current.stopLossPrice === '') fill.stopLossPrice = direction === 'buy' ? down : up;
   }

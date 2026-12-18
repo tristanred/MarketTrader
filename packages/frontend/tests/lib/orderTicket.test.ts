@@ -44,10 +44,13 @@ describe('price fields', () => {
     ['limit', { limitPrice: '' }, false],
     ['limit', { limitPrice: '0' }, false],
     ['stop', { stopPrice: '120' }, true],
+    ['stop', { stopPrice: '100' }, false],
+    ['stop', { stopPrice: '90' }, false],
     ['stop', { stopPrice: '0' }, false],
     ['stop_limit', { stopPrice: '0', limitPrice: '0' }, false],
     ['stop_limit', { stopPrice: '100', limitPrice: '0' }, false],
-    ['stop_limit', { stopPrice: '100', limitPrice: '101' }, true],
+    ['stop_limit', { stopPrice: '120', limitPrice: '121' }, true],
+    ['stop_limit', { stopPrice: '100', limitPrice: '101' }, false],
     ['bracket', { takeProfitPrice: '110', stopLossPrice: '90' }, true],
     ['bracket', { takeProfitPrice: '110', stopLossPrice: '' }, false],
     ['bracket', { takeProfitPrice: '90', stopLossPrice: '100' }, false],
@@ -153,6 +156,35 @@ describe("a bracket's exits, judged against its entry (shared with the server)",
   });
 });
 
+interface StopPriceCase {
+  name: string;
+  order: { direction: TradeDirection; orderType: OrderType; stopPrice: number; limitPrice?: number };
+  refused: boolean;
+}
+
+describe('where a stop may rest, judged against the quote (shared with the server)', () => {
+  const { quote, stopPrices } = JSON.parse(reservationTable) as {
+    quote: number;
+    stopPrices: { cases: StopPriceCase[] };
+  };
+  it.each(stopPrices.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    const ticket = evaluateOrderTicket(
+      draft({
+        direction: c.order.direction,
+        orderType: c.order.orderType,
+        stopPrice: String(c.order.stopPrice),
+        limitPrice: c.order.limitPrice === undefined ? '' : String(c.order.limitPrice),
+      }),
+      { cashBalance: 100_000, availableShares: 10, price: quoted(quote) },
+      0,
+    );
+    expect(ticket.fields.stopPrice.error).toBe(
+      c.refused ? `Must be ${c.order.direction === 'buy' ? 'above' : 'below'} the current price` : null,
+    );
+    expect(ticket.ready).toBe(!c.refused);
+  });
+});
+
 // The same table drives the server's route test (trading-reservation-sizing), so
 // a reservation rule changed on one side without the other fails one of them.
 interface ReservationCase {
@@ -201,9 +233,12 @@ describe('sizing at what the server reserves (shared with the server)', () => {
   });
 
   // The same buys with no market price at all. One sized at a price the player
-  // typed is sized exactly as with a quote; one sized at the quote has nothing to size from.
+  // typed is sized exactly as with a quote; one sized at the quote has nothing to
+  // size from. A stop is still sized at its own price, but with nothing to judge
+  // its stop against it cannot be sent.
   const sizedAtQuote = (o: ReservationCase['order']) =>
     o.orderType === 'market' || (o.orderType === 'bracket' && o.limitPrice === undefined);
+  const judgedAtQuote = (o: ReservationCase['order']) => o.orderType === 'stop' || o.orderType === 'stop_limit';
   it.each(
     reservations.cases.filter((c) => c.order.direction === 'buy').map((c) => [c.name, c] as const),
   )('with no market price: %s', (_name, c) => {
@@ -223,7 +258,7 @@ describe('sizing at what the server reserves (shared with the server)', () => {
     if (sizedAtQuote(c.order)) {
       expect([ticket.maxQuantity, ticket.unitPrice, ticket.ready]).toEqual([0, undefined, false]);
     } else {
-      expect([ticket.maxQuantity, ticket.unitPrice, ticket.ready]).toEqual([c.maxQuantity, c.unitPrice, true]);
+      expect([ticket.maxQuantity, ticket.unitPrice, ticket.ready]).toEqual([c.maxQuantity, c.unitPrice, !judgedAtQuote(c.order)]);
     }
   });
 });
@@ -316,14 +351,23 @@ describe('sizing', () => {
   // The server reserves these at the price the player typed and needs no quote to accept them.
   it.each([
     ['limit', { limitPrice: '80' }, 80, 'limit'],
-    ['stop', { stopPrice: '125' }, 125, 'stop'],
-    ['stop_limit', { stopPrice: '125', limitPrice: '126' }, 126, 'limit'],
     ['bracket', { limitPrice: '95', takeProfitPrice: '110', stopLossPrice: '90' }, 95, 'limit'],
   ] as const)('sizes and prices a %s buy at its own price without a market price (%j)', (orderType, prices, unit, basis) => {
     const withQuote = evaluate({ orderType, quantity: 10, ...prices });
     const ticket = evaluate({ orderType, quantity: 10, ...prices }, { price: null });
     expect(ticket).toEqual(withQuote);
     expect([ticket.unitPrice, ticket.notional, ticket.priceBasis, ticket.ready]).toEqual([unit, unit * 10, basis, true]);
+  });
+
+  // A stop is reserved at its own price too, but the server judges its stop
+  // against the quote and refuses the order without one.
+  it.each([
+    ['stop', { stopPrice: '125' }, 125, 'stop'],
+    ['stop_limit', { stopPrice: '125', limitPrice: '126' }, 126, 'limit'],
+  ] as const)('sizes a %s buy at its own price without a market price, but cannot send it (%j)', (orderType, prices, unit, basis) => {
+    const ticket = evaluate({ orderType, quantity: 10, ...prices }, { price: null });
+    expect([ticket.unitPrice, ticket.notional, ticket.priceBasis, ticket.ready]).toEqual([unit, unit * 10, basis, false]);
+    expect(ticket.fields.stopPrice.error).toBe('No current price to check this against');
   });
 
   it('still waits for the price a buy is sized at without a market price', () => {
@@ -410,9 +454,27 @@ describe('prefillPrices', () => {
 
   it('fills a new type’s empty fields from the quote', () => {
     expect(prefillPrices('limit', 'buy', 100, empty)).toEqual({ limitPrice: '100.00' });
-    expect(prefillPrices('stop_limit', 'buy', 100, empty)).toEqual({ limitPrice: '100.00', stopPrice: '100.00' });
     expect(prefillPrices('bracket', 'buy', 100, empty)).toEqual({ takeProfitPrice: '105.00', stopLossPrice: '95.00' });
     expect(prefillPrices('bracket', 'sell', 100, empty)).toEqual({ takeProfitPrice: '95.00', stopLossPrice: '105.00' });
+  });
+
+  // A stop at the quote is already crossed, so it starts where it may rest.
+  it('starts a stop 5% past the quote on the side it may rest, and a stop-limit’s limit at its stop', () => {
+    expect(prefillPrices('stop', 'buy', 100, empty)).toEqual({ stopPrice: '105.00' });
+    expect(prefillPrices('stop', 'sell', 100, empty)).toEqual({ stopPrice: '95.00' });
+    expect(prefillPrices('stop_limit', 'buy', 100, empty)).toEqual({ limitPrice: '105.00', stopPrice: '105.00' });
+    expect(prefillPrices('stop_limit', 'sell', 100, empty)).toEqual({ limitPrice: '95.00', stopPrice: '95.00' });
+    expect(prefillPrices('stop_limit', 'buy', 100, { ...empty, stopPrice: '110' })).toEqual({ limitPrice: '110' });
+  });
+
+  it('prefills every stop so that the ticket accepts it', () => {
+    for (const direction of ['buy', 'sell'] as const) {
+      for (const orderType of ['stop', 'stop_limit'] as const) {
+        const filled = { ...empty, ...prefillPrices(orderType, direction, 100, empty) };
+        const ticket = evaluateOrderTicket(draft({ direction, orderType, ...filled }), position(), 0);
+        expect([direction, orderType, ticket.ready]).toEqual([direction, orderType, true]);
+      }
+    }
   });
 
   it('leaves what the player typed, and fills nothing without a quote', () => {

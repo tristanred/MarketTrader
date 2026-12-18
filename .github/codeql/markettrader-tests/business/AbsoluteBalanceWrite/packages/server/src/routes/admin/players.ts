@@ -5,22 +5,7 @@ declare const db: any;
 declare const app: any;
 const { gamePlayers, portfolios, users } = schema;
 
-// NEGATIVE (allowlisted): operator sets an absolute balance by design.
-app.patch('/admin/players/:playerId/cash', {}, async (request: any) => {
-  const { cashBalance } = request.body;
-  await db.transaction(async (tx: any) => {
-    await tx.update(gamePlayers).set({ cashBalance }).where(eq(gamePlayers.id, request.params.playerId));
-  });
-});
-
-// NEGATIVE (allowlisted): reset restores the starting balance.
-app.post('/admin/games/:id/reset', {}, async (request: any) => {
-  await db.transaction(async (tx: any) => {
-    await tx.update(gamePlayers).set({ cashBalance: Number(request.body.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
-  });
-});
-
-// POSITIVE: same shorthand shape on a route that is not allowlisted.
+// POSITIVE: an absolute balance computed from a stale read, shorthand payload.
 app.patch('/admin/players/:playerId/bonus', {}, async (request: any) => {
   const [pl] = await db.select().from(gamePlayers).where(eq(gamePlayers.id, request.params.playerId));
   const cashBalance = Number(pl.cashBalance) + request.body.bonus;
@@ -53,17 +38,16 @@ export async function unrelated(m: Map<string, unknown>) {
   m.set('k', { cashBalance: 5 });
 }
 
-// NEGATIVE (allowlisted): real reset shape, starting balance read from the game row.
+// POSITIVE: a reset written in a route is not allowlisted; only resetGameCash in services/cash.ts is.
 app.post('/admin/games/:id/reset', {}, async (request: any) => {
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, request.params.id));
   await db.transaction(async (tx: any) => {
-    if (game) {
-      await tx.update(gamePlayers).set({ cashBalance: Number(game.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
-    }
+    await tx.update(gamePlayers).set({ cashBalance: Number(game.startingBalance) }).where(eq(gamePlayers.gameId, request.params.id));
   });
 });
 
-// POSITIVE: on the allowlisted cash route, a second write derived from an earlier read is still flagged.
+// POSITIVE: the admin cash route no longer has an allowlist of its own; a write
+// derived from an earlier read is flagged there like anywhere else.
 app.patch('/admin/players/:playerId/cash', {}, async (request: any) => {
   const [existing] = await db.select().from(gamePlayers).where(eq(gamePlayers.id, request.params.playerId));
   await db.transaction(async (tx: any) => {

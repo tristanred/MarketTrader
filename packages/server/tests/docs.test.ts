@@ -50,7 +50,7 @@ describe('swagger ui with exposeDocs: false', () => {
       db: await createTestDb(),
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       disableRateLimit: true,
       loginThrottle: { disabled: true },
       exposeDocs: false,

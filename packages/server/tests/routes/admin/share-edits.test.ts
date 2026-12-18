@@ -5,7 +5,7 @@ import type { Db } from '../../../src/db/index.js';
 import { schema } from '../../../src/db/index.js';
 import { createTestAppWithDb, registerAdmin } from '../../helpers/app.js';
 import { MockStockProvider } from '../../helpers/mock-provider.js';
-import { expectReservationInvariant } from '../../helpers/invariants.js';
+import { expectCashInvariant, expectReservationInvariant } from '../../helpers/invariants.js';
 import { executeTrade } from '../../../src/services/trade.js';
 import { placeWorkingOrder } from '../../../src/services/working-order.js';
 
@@ -22,6 +22,8 @@ describe('admin share edits', () => {
   let db: Db;
   let adminToken: string;
   const players: string[] = [];
+  /** Players whose balance a test wrote directly, so no trade explains it. */
+  const balanceSetByHand: string[] = [];
 
   beforeAll(async () => {
     const built = await createTestAppWithDb(new MockStockProvider());
@@ -36,6 +38,7 @@ describe('admin share edits', () => {
 
   afterEach(async () => {
     await expectReservationInvariant(db, players);
+    await expectCashInvariant(db, players, { balanceSetByHand });
   });
 
   const auth = () => ({ Authorization: `Bearer ${adminToken}` });
@@ -79,6 +82,7 @@ describe('admin share edits', () => {
       orderType: 'stop',
       timeInForce: 'gtc',
       stopPrice: 1,
+      referencePrice: 11,
     });
 
   async function holdingOf(gamePlayerId: string, symbol: string) {
@@ -309,6 +313,7 @@ describe('admin share edits', () => {
       await buy(gamePlayerId, 'RVPB', 10, 90);
       const { trade } = await sell(gamePlayerId, 'RVPB', 10, 150);
       await db.update(schema.gamePlayers).set({ cashBalance: 100 }).where(eq(schema.gamePlayers.id, gamePlayerId));
+      balanceSetByHand.push(gamePlayerId);
 
       const res = await reverse(trade.id);
 

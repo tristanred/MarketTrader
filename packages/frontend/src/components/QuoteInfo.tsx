@@ -3,7 +3,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useStockDetails, useStockSearch } from '@/api/stocks';
 import { useMarketStatus } from '@/api/market-status';
-import { useLiveStore } from '@/stores/liveStore';
+import { usePositionView } from '@/hooks/usePositionView';
+import type { Position } from '@/lib/positionView';
 import { usePortfolio } from '@/api/trades';
 import { AnalyzeButton } from '@/components/analysis/AnalyzeButton';
 import { AnalysisPanel } from '@/components/analysis/AnalysisPanel';
@@ -13,6 +14,7 @@ import { capture } from '@/lib/posthog';
 import { ChartCanvas, RANGES } from '@/components/StockChart';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { EtfBadge } from '@/components/search/EtfBadge';
+import { DelayedTag, NoQuoteTag } from '@/components/PriceStatusTags';
 import { cn, formatCompactNumber, formatPct, formatUSD, tradingViewUrl } from '@/lib/utils';
 import type { StockHistoryRange } from '@markettrader/shared';
 
@@ -48,7 +50,6 @@ export function QuoteInfo({
 
   const details = useStockDetails(symbol);
   const search = useStockSearch(debouncedQuery);
-  const livePrice = useLiveStore((s) => s.pricesBySymbol[symbol]?.price);
   const marketStatus = useMarketStatus();
   const portfolio = usePortfolio(gameId ?? '');
   const analysis = useStockAnalysis(symbol);
@@ -62,7 +63,15 @@ export function QuoteInfo({
   };
 
   const data = details.data;
-  const displayPrice = livePrice ?? data?.price;
+  // Outside a game there is no position, whatever the portfolio query holds.
+  const gamePortfolio = gameId ? portfolio.data : undefined;
+  const { price, position } = usePositionView(symbol, {
+    portfolio: gamePortfolio,
+    portfolioObservedAt: portfolio.dataUpdatedAt,
+    details: data,
+    detailsObservedAt: details.dataUpdatedAt,
+  });
+  const displayPrice = price?.value;
   const change = data?.change ?? 0;
   const changePercent = data?.changePercent ?? 0;
   const priceUp = change >= 0;
@@ -78,10 +87,6 @@ export function QuoteInfo({
     });
   }, [data?.fetchedAt]);
 
-  const holding = useMemo(() => {
-    if (!gameId || !portfolio.data) return undefined;
-    return portfolio.data.holdings.find((h) => h.symbol === symbol);
-  }, [gameId, portfolio.data, symbol]);
 
   const handlePick = (next: string) => {
     setSearchQuery('');
@@ -156,7 +161,11 @@ export function QuoteInfo({
         <div className="flex flex-wrap items-start justify-end gap-x-3 gap-y-2">
           <div className="flex h-7 items-center gap-2 text-[10px] uppercase tracking-[0.14em] text-muted">
             <span>Last updated {lastUpdatedLabel}</span>
-            {data?.stale && <span className="text-loss">· Delayed</span>}
+            {price?.delayed && (
+              <span>
+                · <DelayedTag />
+              </span>
+            )}
           </div>
           <AnalyzeButton
             status={analysis.status.data ?? null}
@@ -172,6 +181,9 @@ export function QuoteInfo({
           <div className="font-mono text-[44px] font-bold leading-none tracking-tight tabular-nums">
             {displayPrice !== undefined ? formatUSD(displayPrice) : '—'}
           </div>
+          {!price && position?.valuedAt === 'cost' && (
+            <NoQuoteTag className="mt-2 block text-[10px] uppercase tracking-[0.14em]" />
+          )}
           {data && (
             <div
               className={cn(
@@ -226,7 +238,7 @@ export function QuoteInfo({
         />
       )}
 
-      {holding && <PositionCard holding={holding} />}
+      {position && <PositionCard position={position} />}
 
       <VolumeBar day={data?.dayVolume} avg={data?.avgVolume} />
 
@@ -257,42 +269,45 @@ export function QuoteInfo({
   );
 }
 
-interface HoldingForCard {
-  quantity: number;
-  reservedQuantity: number;
-  avgCostBasis: number;
-  marketValue: number;
-  unrealizedPnL: number;
-  unrealizedPnLPercent: number;
-}
-
-function PositionCard({ holding }: { holding: HoldingForCard }) {
-  const gain = holding.unrealizedPnL >= 0;
+/**
+ * The player's position, valued at the same price as the hero above it. With
+ * no price at all there is no P&L to show, only "—".
+ */
+function PositionCard({ position }: { position: Position }) {
   return (
     <div className="rounded-md border border-hairline-strong bg-panel p-4">
       <div className={cn(CARD_LABEL_CLASS, 'mb-3')}>Your position</div>
       <div className="grid grid-cols-3 gap-4">
         <Stat
           label="Shares"
-          value={String(holding.quantity)}
-          {...(holding.reservedQuantity > 0 ? { note: `${holding.reservedQuantity} in orders` } : {})}
+          value={String(position.owned)}
+          {...(position.reserved > 0 ? { note: `${position.reserved} in orders` } : {})}
         />
-        <Stat label="Avg cost" value={formatUSD(holding.avgCostBasis)} />
-        <Stat
-          label="Unrealized"
-          value={
-            <span className={gain ? 'text-gain' : 'text-loss'}>
-              {gain ? '+' : ''}
-              {formatUSD(holding.unrealizedPnL)}{' '}
-              <span className="text-muted">
-                ({gain ? '+' : ''}
-                {holding.unrealizedPnLPercent.toFixed(2)}%)
-              </span>
-            </span>
-          }
-        />
+        <Stat label="Avg cost" value={formatUSD(position.avgCost)} />
+        {position.valuedAt === 'cost' ? (
+          <Stat label="Unrealized" value="—" note="No quote" />
+        ) : (
+          <Stat
+            label="Unrealized"
+            value={<UnrealizedPnL money={position.unrealizedPnL} percent={position.unrealizedPnLPercent} />}
+          />
+        )}
       </div>
     </div>
+  );
+}
+
+function UnrealizedPnL({ money, percent }: { money: number; percent: number }) {
+  const gain = money >= 0;
+  return (
+    <span className={gain ? 'text-gain' : 'text-loss'}>
+      {gain ? '+' : ''}
+      {formatUSD(money)}{' '}
+      <span className="text-muted">
+        ({gain ? '+' : ''}
+        {percent.toFixed(2)}%)
+      </span>
+    </span>
   );
 }
 

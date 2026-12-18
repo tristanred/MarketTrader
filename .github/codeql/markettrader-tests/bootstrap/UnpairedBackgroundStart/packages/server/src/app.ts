@@ -17,8 +17,15 @@ declare class Broadcaster {
   start(): Promise<void>;
   stop(): void;
 }
+declare function startIntervalWorker(name: string, tick: () => Promise<void>, ms: number): { stop(): Promise<void> };
+declare class BackgroundWork {
+  constructor(o: { enabled: boolean });
+  add(name: string, start: () => unknown): void;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+}
 
-export async function buildApp(disablePoller: boolean) {
+export async function buildApp(disableBackgroundWork: boolean) {
   const app = Fastify({});
 
   // OK: method start paired with stop on the same object.
@@ -30,11 +37,11 @@ export async function buildApp(disablePoller: boolean) {
 
   // BAD: started, never stopped.
   const broadcaster = new Broadcaster();
-  if (!disablePoller) {
+  if (!disableBackgroundWork) {
     await broadcaster.start();
   }
 
-  if (!disablePoller) {
+  if (!disableBackgroundWork) {
     // OK: nested in an if, handle stopped in an onClose hook.
     const poller = startPricePoller();
     app.addHook('onClose', async () => {
@@ -84,6 +91,52 @@ export async function buildApp(disablePoller: boolean) {
 
   // OK: not a background start (no receiver variable to own it).
   new Feed().describe();
+
+  const work = new BackgroundWork({ enabled: !disableBackgroundWork });
+
+  // OK: the factory returns the start's own handle.
+  work.add('poller', () => startPricePoller());
+  work.add('tick', () => startIntervalWorker('tick', async () => {}, 60_000));
+
+  // OK: a method start whose receiver the factory returns.
+  work.add('broadcaster', async () => {
+    const b = new Broadcaster();
+    await b.start();
+    return b;
+  });
+
+  // OK: a wrapper whose stop releases the stored handle.
+  work.add('discover', () => {
+    const w = startDiscoverWorker();
+    return {
+      stop: async () => {
+        await w.stop();
+      },
+    };
+  });
+
+  // BAD: started inside a factory, handle discarded.
+  work.add('pending', () => {
+    startPendingOrdersWorker();
+    return { stop() {} };
+  });
+
+  // BAD: started inside a factory, stored, but the returned stop ignores it.
+  work.add('heartbeat', () => {
+    const hb = startWsHeartbeat();
+    return { stop() {} };
+  });
+
+  // OK: the registry itself is started and stopped on close.
+  await work.start();
+  app.addHook('onClose', async () => {
+    await work.stop();
+  });
+
+  // BAD: a registry that is started but never stopped.
+  const orphan = new BackgroundWork({ enabled: true });
+  orphan.add('snapshot', () => startPortfolioSnapshotWorker());
+  await orphan.start();
 
   return app;
 }

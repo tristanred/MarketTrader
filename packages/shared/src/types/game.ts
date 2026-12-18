@@ -96,9 +96,12 @@ export interface LeaderboardEntry {
   /** The player's gamePlayerId — used to scope per-game queries (achievements, etc.). */
   gamePlayerId: string;
   username: string;
-  /** Cash currently held (does not include the market value of open positions). */
+  /**
+   * Cash, including what the player's open buy orders hold — so it never moves
+   * when an order is placed or cancelled. Excludes the market value of positions.
+   */
   cashBalance: number;
-  /** Cash balance + current portfolio market value. */
+  /** `cashBalance` + the market value of every share owned (open sells' shares included). */
   totalValue: number;
   /** 1-based rank by descending `totalValue`. */
   rank: number;

@@ -43,9 +43,14 @@ export class AlpacaProvider implements StockProvider {
 
   async getQuote(symbol: string): Promise<StockQuote> {
     const url = `${this.baseUrl}/stocks/${encodeURIComponent(symbol)}/quotes/latest`;
-    const res = await fetch(url, {
-      headers: this.headers,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: this.headers });
+    } catch {
+      // A transport failure (DNS, reset, timeout) is an upstream outage like a
+      // 5xx. Callers treat only StockProviderError as "no quote right now".
+      throw new StockProviderError('PROVIDER_ERROR', `Alpaca request failed for ${symbol}`);
+    }
 
     if (res.status === 404) {
       throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
@@ -57,7 +62,12 @@ export class AlpacaProvider implements StockProvider {
       throw new StockProviderError('PROVIDER_ERROR', `Alpaca error ${res.status} for ${symbol}`);
     }
 
-    const data = (await res.json()) as { quote?: { ap?: number } };
+    let data: { quote?: { ap?: number } };
+    try {
+      data = (await res.json()) as { quote?: { ap?: number } };
+    } catch {
+      throw new StockProviderError('PROVIDER_ERROR', `Alpaca sent an unreadable quote for ${symbol}`);
+    }
     const price = data.quote?.ap;
     if (price == null || price <= 0) {
       // ap is 0 when markets are closed or no current ask exists; treat as no data
@@ -114,7 +124,12 @@ export class AlpacaProvider implements StockProvider {
       dailyBar?: { c?: number; v?: number };
       prevDailyBar?: { c?: number };
     }
-    const snapshot = (await sres.json()) as SnapshotResponse;
+    let snapshot: SnapshotResponse;
+    try {
+      snapshot = (await sres.json()) as SnapshotResponse;
+    } catch {
+      throw new StockProviderError('PROVIDER_ERROR', `Alpaca sent an unreadable snapshot for ${symbol}`);
+    }
 
     const price = snapshot.latestTrade?.p ?? snapshot.dailyBar?.c;
     const previousClose = snapshot.prevDailyBar?.c;

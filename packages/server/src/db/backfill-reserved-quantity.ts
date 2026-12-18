@@ -1,8 +1,10 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { Db } from './index.js';
 import { schema } from './index.js';
 import { findReservationDrift, holdsOwnReservation } from '../services/order-reservation.js';
+import { orderIsOpen } from '../services/open-order.js';
 import { onPositionOpened } from '../services/position-high-water.js';
+import { replayPosition, ReplayOversellError, type ReplayedPosition } from '../services/holdings.js';
 
 /** `system_settings` key whose presence means the conversion has already run on this database. */
 export const RESERVED_QUANTITY_MARKER_KEY = 'data_migration.reserved_quantity';
@@ -45,12 +47,6 @@ export class BackfillReconciliationError extends Error {
   }
 }
 
-interface ReplayedPosition {
-  quantity: number;
-  avgCostBasis: number;
-  openedAt: string | null;
-}
-
 async function replayExecutedTrades(db: Db, gamePlayerId: string, symbol: string): Promise<ReplayedPosition> {
   const { trades } = schema;
   const executed = await db
@@ -67,52 +63,28 @@ async function replayExecutedTrades(db: Db, gamePlayerId: string, symbol: string
       and(eq(trades.gamePlayerId, gamePlayerId), eq(trades.symbol, symbol), eq(trades.status, 'executed')),
     );
 
-  const ordered = executed
-    .map((t) => {
-      if (t.executedAt == null || t.price == null) {
-        throw new BackfillReconciliationError(gamePlayerId, symbol, `executed trade ${t.id} has no price or fill time`);
-      }
-      // Field by field, not `{ ...t }`: a spread row still reads as one whose
-      // `price` is the raw decimal column (a string on Postgres).
-      return {
-        id: t.id,
-        direction: t.direction,
-        quantity: t.quantity,
-        placedAt: t.placedAt,
-        executedAt: t.executedAt,
-        price: Number(t.price),
-      };
-    })
-    .sort(
-      (a, b) =>
-        a.executedAt.localeCompare(b.executedAt) || a.placedAt.localeCompare(b.placedAt) || a.id.localeCompare(b.id),
-    );
-
-  let quantity = 0;
-  let avgCostBasis = 0;
-  let openedAt: string | null = null;
-  for (const t of ordered) {
-    if (t.direction === 'buy') {
-      // Same weighted average the fill path writes for an add-on buy.
-      avgCostBasis = quantity === 0 ? t.price : (quantity * avgCostBasis + t.quantity * t.price) / (quantity + t.quantity);
-      if (quantity === 0) openedAt = t.executedAt;
-      quantity += t.quantity;
-    } else {
-      if (t.quantity > quantity) {
-        throw new BackfillReconciliationError(
-          gamePlayerId,
-          symbol,
-          `trade ${t.id} sold ${t.quantity} when the executed trades before it leave ${quantity}`,
-        );
-      }
-      quantity -= t.quantity;
-      if (quantity === 0) {
-        avgCostBasis = 0;
-        openedAt = null;
-      }
+  const replayable = executed.map((t) => {
+    if (t.executedAt == null || t.price == null) {
+      throw new BackfillReconciliationError(gamePlayerId, symbol, `executed trade ${t.id} has no price or fill time`);
     }
+    // Field by field, not `{ ...t }`: a spread row still reads as one whose
+    // `price` is the raw decimal column (a string on Postgres).
+    return {
+      id: t.id,
+      direction: t.direction,
+      quantity: t.quantity,
+      placedAt: t.placedAt,
+      executedAt: t.executedAt,
+      price: Number(t.price),
+    };
+  });
+
+  try {
+    return replayPosition(replayable);
+  } catch (err) {
+    if (err instanceof ReplayOversellError) throw new BackfillReconciliationError(gamePlayerId, symbol, err.message);
+    throw err;
   }
-  return { quantity, avgCostBasis, openedAt };
 }
 
 /**
@@ -150,7 +122,7 @@ export async function backfillReservedQuantity(db: Db): Promise<ReservedQuantity
         bracketRole: trades.bracketRole,
       })
       .from(trades)
-      .where(and(inArray(trades.status, ['pending', 'working']), eq(trades.direction, 'sell')));
+      .where(and(orderIsOpen(), eq(trades.direction, 'sell')));
 
     const heldByOrders = new Map<string, { gamePlayerId: string; symbol: string; quantity: number }>();
     for (const order of openSells) {

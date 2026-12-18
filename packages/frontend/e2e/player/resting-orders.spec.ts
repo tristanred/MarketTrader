@@ -46,7 +46,7 @@ test.describe('Resting orders', () => {
     await dialog.submit('Buy 5 AAPL').click();
 
     await expect(toast(page, 'Buy 5 AAPL placed')).toContainText(
-      'limit DAY order resting — will fill when the price condition is met.',
+      'Limit $170.00 · Day. Fills when the price is reached.',
     );
     await expect(panel(page, 'Open Orders · 1')).toBeVisible();
     const row = openOrderRow(page, 'AAPL');
@@ -56,7 +56,7 @@ test.describe('Resting orders', () => {
     await expect(row.getByRole('button', { name: '✕ Cancel' })).toContainText('Working');
 
     // The order's cost has left spendable cash but is still the player's money.
-    await expect(portfolioStat(page, 'Cash')).toHaveText('$99,150.00');
+    await expect(portfolioStat(page, 'Available cash')).toHaveText('$99,150.00');
     await expect(portfolioStat(page, 'Value')).toHaveText('$100,000.00');
     await expect(holdingRow(page, 'AAPL')).toHaveCount(0);
 
@@ -81,7 +81,7 @@ test.describe('Resting orders', () => {
     await dialog.termPill('Good til canceled').click();
     await dialog.submit('Sell 10 AAPL').click();
 
-    await expect(toast(page, 'Sell 10 AAPL placed')).toContainText('stop GTC order resting');
+    await expect(toast(page, 'Sell 10 AAPL placed')).toContainText('Stop $170.00 · Good til canceled.');
     const row = openOrderRow(page, 'AAPL');
     await expect(row).toContainText('Stop $170.00');
     await expect(row).toContainText('GTC');
@@ -98,7 +98,7 @@ test.describe('Resting orders', () => {
     await expect(holdingRow(page, 'AAPL')).toHaveCount(0, { timeout: 15_000 });
     await expect(panel(page, /^Open Orders/)).toHaveCount(0);
     await expect(panel(page, 'Activity')).toContainText('SELL 10 AAPL @ 165.00');
-    await expect(portfolioStat(page, 'Cash')).toHaveText(
+    await expect(portfolioStat(page, 'Available cash')).toHaveText(
       `$${(100_000 - 10 * AAPL + 10 * 165).toLocaleString('en-US')}.00`,
     );
   });
@@ -111,17 +111,17 @@ test.describe('Resting orders', () => {
     await dialog.price('Limit price').fill('192');
     await dialog.submit('Buy 3 AAPL').click();
 
-    await expect(toast(page, 'Buy 3 AAPL placed')).toContainText('stop-limit DAY order resting');
+    await expect(toast(page, 'Buy 3 AAPL placed')).toContainText('Stop $190.00, limit $192.00 · Day.');
     const row = openOrderRow(page, 'AAPL');
     await expect(row).toContainText('Stop-Limit');
     await expect(row).toContainText('Stop $190.00 → Limit $192.00');
-    await expect(portfolioStat(page, 'Cash')).toHaveText('$99,424.00');
+    await expect(portfolioStat(page, 'Available cash')).toHaveText('$99,424.00');
 
     await row.getByRole('button', { name: '✕ Cancel' }).click();
 
     await expect(toast(page, 'Order cancelled')).toBeVisible();
     await expect(panel(page, /^Open Orders/)).toHaveCount(0);
-    await expect(portfolioStat(page, 'Cash')).toHaveText('$100,000.00');
+    await expect(portfolioStat(page, 'Available cash')).toHaveText('$100,000.00');
   });
 
   test('identical orders fold into one row and cancel together', async () => {

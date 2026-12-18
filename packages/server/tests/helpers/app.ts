@@ -74,14 +74,15 @@ export async function createTestAppWithDb(
 }> {
   const db = await createTestDb();
   const config = options.runtimeConfig ?? RuntimeConfig.fromEnvironment();
-  // Always disable the price poller in tests to prevent setInterval from
-  // keeping the Vitest process alive after app.close().
+  // No background loops (app.backgroundWork starts nothing): their ticks would
+  // write the shared database between a test's steps. Worker suites drive
+  // their ticks directly.
   const app = await buildApp({
     logger: false,
     db,
     provider: provider ?? new MockStockProvider(),
     marketStatusProvider: marketStatusProvider ?? new MockMarketStatusProvider(),
-    disablePoller: true,
+    disableBackgroundWork: true,
     disableRateLimit: true,
     // Same reasoning as disableRateLimit: shared fixtures make repeated bad-password
     // calls that would otherwise trip the per-account throttle. Tests that exercise

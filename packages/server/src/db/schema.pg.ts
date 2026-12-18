@@ -108,7 +108,7 @@ export const adminAuditLog = pgTable('admin_audit_log', {
 
 /**
  * Trading tournament instances. `status` is stored here but always recomputed
- * from `startDate`/`endDate` at read time via `recomputeGameStatus`.
+ * from `startDate`/`endDate` at read time via `GameLifecycle.recomputeStatus`.
  */
 export const games = pgTable('games', {
   id: text('id')

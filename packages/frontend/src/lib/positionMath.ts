@@ -19,7 +19,8 @@ export interface PositionSnapshot {
  * not the holding.
  *
  * For a buy that completely creates a new position, avgCost = price.
- * For a sell that closes the entire position, shares=0 and avgCost=0.
+ * For a sell that closes the entire position, shares=0 and avgCost=0. A sell's
+ * shares move whatever `price` is; a buy at a price ≤ 0 (unknown) moves nothing.
  */
 export function projectPositionAfter(
   current: PositionSnapshot,
@@ -27,11 +28,13 @@ export function projectPositionAfter(
   qty: number,
   price: number,
 ): PositionSnapshot {
-  if (qty <= 0 || price <= 0) {
+  if (qty <= 0) {
     return { shares: current.shares, avgCost: current.avgCost, value: current.shares * price };
   }
 
   if (direction === 'buy') {
+    // A buy with no known price cannot be placed, so nothing moves.
+    if (price <= 0) return { shares: current.shares, avgCost: current.avgCost, value: current.shares * price };
     const nextShares = current.shares + qty;
     const nextAvgCost =
       nextShares === 0
@@ -88,21 +91,4 @@ function clampPct(n: number): number {
   if (!Number.isFinite(n) || n < 0) return 0;
   if (n > 100) return 100;
   return n;
-}
-
-/**
- * A portfolio's total at live prices: the server's total, moved by what each
- * holding gained or lost since the price the server valued it at. Starting
- * from the server's figure keeps everything else it counts (cash, and the cash
- * open buy orders set aside) without restating that rule here.
- */
-export function revalueAtLivePrices(
-  totalValue: number,
-  holdings: ReadonlyArray<{ symbol: string; quantity: number; currentPrice: number }>,
-  livePrices: Readonly<Record<string, { price: number } | undefined>>,
-): number {
-  return holdings.reduce((total, holding) => {
-    const live = livePrices[holding.symbol];
-    return live ? total + (live.price - holding.currentPrice) * holding.quantity : total;
-  }, totalValue);
 }

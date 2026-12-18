@@ -249,7 +249,7 @@ export const CONFIG_REGISTRY = {
   // ── limits ──────────────────────────────────────────────────────────────
   PRICE_POLLER_MAX_SYMBOLS: {
     category: 'limits', kind: 'integer', mutability: 'live', min: 1, max: 5_000,
-    description: 'Most symbols one price-poller tick may fetch. Watchlist symbols are dropped first.',
+    description: 'Most symbols one price-poller tick, or one order sweep, may fetch. The poller drops watchlist symbols first; the sweep takes the rest on later ticks.',
   },
   WATCHLIST_MAX_ITEMS: {
     category: 'limits', kind: 'integer', mutability: 'live', min: 1, max: 500,
@@ -367,7 +367,7 @@ export const CONFIG_REGISTRY = {
   WS_REVALIDATE_INTERVAL_MS: {
     category: 'websocket', kind: 'integer', unit: 'ms', mutability: 'restart',
     description: 'How often live sockets are re-checked for expired tokens and revoked access.',
-    restartReason: 'Each WebSocket route arms its sweep timer once at registration.',
+    restartReason: 'Read once, when each WebSocket route registers its sweep job.',
   },
 
   // ── observability ───────────────────────────────────────────────────────

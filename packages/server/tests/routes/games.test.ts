@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
-import { createTestApp } from '../helpers/app.js';
+import { createTestApp, registerAdmin } from '../helpers/app.js';
 
 async function registerUser(
   app: FastifyInstance,
@@ -65,8 +65,8 @@ describe('POST /games', () => {
 
   it('auto-transitions status to active when startDate is in the past', async () => {
     const res = await createGame(app, token, {
-      startDate: '2026-01-01T00:00:00.000Z',
-      endDate: '2027-01-01T00:00:00.000Z',
+      startDate: new Date(Date.now() - 3_600_000).toISOString(),
+      endDate: new Date(Date.now() + 30 * 86_400_000).toISOString(),
     });
     expect(res.statusCode).toBe(201);
     expect(res.json<{ status: string }>().status).toBe('active');
@@ -167,8 +167,8 @@ describe('GET /games', () => {
   it('recomputes status to active for a game with past startDate', async () => {
     await createGame(app, alice.token, {
       name: 'Past Start',
-      startDate: '2026-01-01T00:00:00.000Z',
-      endDate: '2027-01-01T00:00:00.000Z',
+      startDate: new Date(Date.now() - 3_600_000).toISOString(),
+      endDate: new Date(Date.now() + 30 * 86_400_000).toISOString(),
     });
     const res = await app.inject({
       method: 'GET',
@@ -235,11 +235,18 @@ describe('POST /games/:id/join', () => {
   });
 
   it('returns 409 when joining an ended game', async () => {
-    const gameRes = await createGame(app, alice.token, {
-      startDate: '2026-01-01T00:00:00.000Z',
-      endDate: '2026-01-02T00:00:00.000Z',
-    });
+    const gameRes = await createGame(app, alice.token);
     const gameId = gameRes.json<{ id: string }>().id;
+    // A game cannot be created already over; an admin moving its dates into
+    // the past is the way one ends early.
+    const { token: adminToken } = await registerAdmin(app, 'ended-join-admin');
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/admin/games/${gameId}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      payload: { startDate: '2026-01-01T00:00:00.000Z', endDate: '2026-01-02T00:00:00.000Z' },
+    });
+    expect(ended.statusCode).toBe(204);
 
     const res = await app.inject({
       method: 'POST',
@@ -522,12 +529,17 @@ describe('GET /games/browse', () => {
   });
 
   it('excludes ended games', async () => {
-    const created = await createGame(app, owner.token, {
-      name: 'Finished',
-      startDate: '2020-01-01T00:00:00.000Z',
-      endDate: '2020-06-01T00:00:00.000Z',
-    });
+    const created = await createGame(app, owner.token, { name: 'Finished' });
     const gameId = created.json<{ id: string }>().id;
+    expect(browseHas(await browse(browser.token), gameId)).toBe(true);
+    const { token: adminToken } = await registerAdmin(app, 'browse-ended-admin');
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/admin/games/${gameId}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      payload: { startDate: '2020-01-01T00:00:00.000Z', endDate: '2020-06-01T00:00:00.000Z' },
+    });
+    expect(ended.statusCode).toBe(204);
 
     expect(browseHas(await browse(browser.token), gameId)).toBe(false);
   });

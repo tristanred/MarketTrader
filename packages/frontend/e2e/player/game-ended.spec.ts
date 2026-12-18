@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { test as base, expect, bearer, uniqueName, type Game } from '../fixtures/base';
-import { holdingRow, toast, tradeDialog } from '../fixtures/arena';
+import { holdingRow, openOrderRow, panel, portfolioStat, toast, tradeDialog } from '../fixtures/arena';
 
 const banner = (page: Page) => page.getByRole('region', { name: 'Game ended' });
 const buy = (page: Page) => page.getByRole('button', { name: 'BUY', exact: true });
@@ -120,6 +120,36 @@ test.describe('A game that has ended', () => {
     await dialog.submit('Buy 1 AAPL').click();
 
     await expect(toast(playerPage, 'Trade failed')).toContainText('Game is ended');
+  });
+
+  test('closes the orders still open and gives their cash back, on a page left open', async ({
+    playerPage,
+    makeGame,
+    joinAs,
+    placeOrder,
+    playerUser,
+    endGame,
+  }) => {
+    const game = await makeGame({ name: uniqueName('finale'), allowLimitOrders: true });
+    await joinAs(playerUser, game.id);
+    // 5 AAPL at 170 rests under the 180 quote and holds $850.
+    await placeOrder(playerUser, game.id, {
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 5,
+      orderType: 'limit',
+      limitPrice: 170,
+    });
+    await playerPage.goto(`/games/${game.id}`);
+    await expect(openOrderRow(playerPage, 'AAPL')).toContainText('@ $170.00');
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$99,150.00');
+
+    await endGame(game);
+
+    // The cancel reaches the owner over the game socket, so nothing is reloaded.
+    await expect(panel(playerPage, /^Open Orders/)).toHaveCount(0);
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$100,000.00');
+    await expect(banner(playerPage)).toContainText('Trading is closed');
   });
 });
 

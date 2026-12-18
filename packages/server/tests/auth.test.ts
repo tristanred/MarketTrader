@@ -194,7 +194,7 @@ describe('POST /auth/login — per-account throttle', () => {
       db: await createTestDb(),
       provider: new MockStockProvider(),
       marketStatusProvider: new MockMarketStatusProvider(),
-      disablePoller: true,
+      disableBackgroundWork: true,
       limits: { disabled: true },
       disableRateLimit: true,
       runtimeConfig: RuntimeConfig.fromEnvironment({

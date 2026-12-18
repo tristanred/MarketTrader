@@ -570,3 +570,34 @@ Keeping the shares in the holding removes the add-back, keeps cost basis and ope
 **Revisit when:** specs need to run in parallel (the mocks are process-global, so the suite is serial), or a backend needs richer scripting than "the next value is X".
 
 **See also:** `docs/design.md` → End-to-end tests.
+
+---
+
+## ADR-022: One Writer for Cash, and One Module for What an Open Order Holds
+
+**Date:** 2026-12-11
+**Status:** Accepted
+
+**Decision:** `game_players.cash_balance` is updated only in `services/cash.ts`, the counterpart of `services/holdings.ts` (ADR-020). `debitCash` and `creditCash` are relative writes inside the caller's transaction; the debit is guarded on the balance covering it. The two absolute writes have their own names and purposes: `resetGameCash` for a game reset (which deletes the players' trades and holdings in the same transaction) and `setCashBalance` for the admin's chosen balance. A new seat's starting balance is part of the `INSERT` that creates it. What an open order holds — cash for a buy, shares for a sell — moves through four operations in `services/order-reservation.ts`: `reserveForOrder` at placement, `releaseOrderHold` on cancel or expiry, `settleFill` on a fill, and `reverseFill` for an admin reversal. Each reads what the order holds from its stored row.
+
+**Reason:** Shares had one writer; cash did not. Placement, cancel, settle, fill and the admin routes each did their own balance arithmetic, and each order path paired its cash and share writes by hand. Two defects came out of that, both in the admin price edit:
+- It read the balance outside its transaction and wrote it back as an absolute value, so a cash change that committed in between was lost (a 500 credit vanished: 9,100 where 9,600 was right).
+- Its write was unguarded, so it could move cash for a trade a reversal had just cancelled. The reversal had the mirror image: guarded on the status only, it could refund a price an edit had just replaced. Both writes are now guarded on the status *and* the price their amount was computed from, and a lost race answers 409 `race_lost`.
+
+A third came from the order paths computing a reservation in JavaScript and storing it separately: on Postgres `reserved_cash` is rounded to the cent, so a debit of the unrounded figure and a refund of the stored one could differ by a cent. Reserving from the inserted row removes that.
+
+**How it is held together:**
+- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits take the player's cash row, then the holding, then an existing `trades` row (the order's status flip, a reversal, a price edit). A new order's insert comes first, but no other transaction can see that row until commit; the foreign-key lock it takes on the player row does not conflict with a balance update (reasoned, not tested on Postgres). The fill path writes `game_player_stats` after the cash row, so the cash row serializes it per player. `GameLifecycle.reset` was the exception at first (it deleted trades and holdings before resetting the cash, and could deadlock with a concurrent fill on Postgres); it now resets the cash first, then deletes the holdings and the trades, in the same order.
+- **CodeQL.** `cash-write-outside-cash-module` confines updates of `cashBalance` to the module; `absolute-balance-write` allowlists only `setCashBalance` and `resetGameCash` there.
+- **A test-only replay.** `expectCashInvariant` (`tests/helpers/invariants.ts`) rebuilds each player's balance from the starting cash, executed trades and open buys after the order and admin tests. It is not a production check: an admin cash edit writes a balance no trade explains.
+
+**Alternatives considered:**
+- **Keep the balance writes where they were and add the CodeQL guard only** — rejected. The rule would hold, but every order path would still pair cash and shares by hand.
+- **A `CHECK (cash_balance >= 0)`** — deferred. It needs a schema change whose SQLite migration rebuilds `game_players`. The guarded debit already refuses an overdraft in the same statement.
+
+**Consequences:**
+- An admin price edit or reversal that loses a race is refused with 409 `race_lost` instead of applying on stale numbers.
+- An admin buy price edit also re-derives the holding's average cost, by replaying the position's trades (`repriceBuyInHolding`). When the holding is not what its trades replay to (shares an admin granted or removed, or a cost an older model wrote), the edit is refused with 409 `holding_history_mismatch`.
+- Statistics, achievements, and the average cost after a reversal are still not re-derived (`docs/design.md` → Known Gaps).
+
+**See also:** ADR-020; `docs/design.md` → Cash and what an open order holds.

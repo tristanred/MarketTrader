@@ -17,8 +17,8 @@ export function holdingRow(page: Page, symbol: string): Locator {
   return page.getByRole('button', { name: new RegExp(`^${symbol}, \\d+% of holdings`) });
 }
 
-/** A stat in the "Your portfolio" panel, e.g. `portfolioStat(page, 'Cash')`. */
-export function portfolioStat(page: Page, label: 'Value' | 'P&L' | 'Cash' | 'Day'): Locator {
+/** A stat in the "Your portfolio" panel, e.g. `portfolioStat(page, 'Available cash')`. */
+export function portfolioStat(page: Page, label: 'Value' | 'P&L' | 'Available cash' | 'Day'): Locator {
   return panel(page, 'Your portfolio')
     .getByText(label, { exact: true })
     .locator('xpath=following-sibling::div[1]');

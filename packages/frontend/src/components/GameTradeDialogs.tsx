@@ -3,6 +3,7 @@ import type { Game } from '@markettrader/shared';
 import { QuoteInfoDialog } from '@/components/QuoteInfoDialog';
 import { TradeOrderDialog } from '@/components/TradeOrderDialog';
 import { useQuoteDialogStore } from '@/stores/quoteDialogStore';
+import { canTradeIn } from '@/lib/positionView';
 
 type TradeContext = Pick<
   Game,
@@ -54,7 +55,7 @@ export function GameTradeDialogs({
         onOpenChange={(open) => {
           if (!open) quoteDialog.closeQuote();
         }}
-        {...(game.status === 'active'
+        {...(canTradeIn(game.status)
           ? {
               onTradeClick: (s: string) => {
                 onTradeSymbol?.(s);

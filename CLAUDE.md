@@ -16,7 +16,7 @@ MarketTrader is a virtual stock trading tournament platform. Groups of friends c
 packages/
   server/     ← Fastify REST API + WebSocket server (Node.js + TypeScript)
               src/: routes services providers db ws events
-              workers (pending-orders settler, portfolio-snapshot, discover)
+              workers (pending-orders settler + game-status sweep, portfolio-snapshot, discover)
               achievements observability (OpenTelemetry)
   frontend/   ← React 19 + Vite SPA
   shared/     ← API contracts shared between server and frontend — types, plus the one
@@ -110,6 +110,16 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   `removeReservedShares` / `removeAvailableShares` / `addShares` inside the caller's transaction. A
   reservation that does not match its open order throws `HoldingInvariantError` — never clamp or
   re-create the row.
+- **`game_players.cash_balance` is written only by `services/cash.ts`** (ADR-022). `debitCash` /
+  `creditCash` are relative, guarded writes inside the caller's transaction. The absolute writes
+  are named for their one purpose: `resetGameCash` (the reset, which deletes the trades and holdings
+  in the same transaction) and `setCashBalance` (the admin's chosen balance). A new seat's first
+  balance is set by its `INSERT`. What an open order holds — cash for a buy, shares for a sell —
+  moves only through `reserveForOrder` / `releaseOrderHold` / `settleFill` / `reverseFill` in
+  `services/order-reservation.ts`, which read it from the order's stored row; take locks cash row,
+  then holding, then the existing `trades` row. A reserving buy with no `reservedCash` throws
+  `CashHoldInvariantError` — never skip or default it. CodeQL: `cash-write-outside-cash-module`,
+  `absolute-balance-write`.
 - `db` is typed as `LibSQLDatabase` everywhere, but on Postgres numeric columns come back as **strings**
   at runtime — wrap monetary reads (`cashBalance`, `price`, `avgCostBasis`) in `Number(...)`.
 - Driver selection at startup:
@@ -133,12 +143,18 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   on its write path too. Those write ceilings (`LIMIT_OPEN_ORDERS_PER_PLAYER`, the `WATCHLIST_MAX_*`
   pair) are user limits, so admins and `LIMITS_ENABLED=false` have none — `PRICE_POLLER_MAX_SYMBOLS`
   is what still bounds the fan-out then, so never remove it on the grounds that the limits exist.
+  The order sweep (`sweepOpenOrders`) reads the same ceiling: it quotes through `getQuotes`, at most
+  `PRICE_POLLER_MAX_SYMBOLS` symbols per tick, and its `SweepRotation` (kept by the worker) takes the
+  rest on the following ticks — rotated, not dropped, because every order there must fill.
+  `CachedProvider.getQuotes` keys each quote by the symbol requested, never the upstream's spelling,
+  so a caller can look up its own ticker.
 - **Clean up disconnected clients** — always remove sockets from broadcast lists on `close` and `error`
-- **Throttle a broadcast with `BroadcastThrottle`** (`ws/broadcast-throttle.ts`), never with a bare
-  "skip if the last one was recent" check. `leaderboard_update` is limited to one per game per
-  second, and the throttle's trailing run is what carries the last trade of a burst; dropping
-  requests inside the window leaves every client on standings that miss it.
-- **A pushed leaderboard goes into the game query** — `useGameSocket` writes `leaderboard_update`
+- **Never throttle a broadcast by dropping it** — a bare "skip if the last one was recent" check
+  loses the last trade of a burst, and every client then sits on standings that miss it.
+  `leaderboard_update` is limited to one per game per second by the `OrderAnnouncer`'s throttle
+  (*Who hears what*, below), which defers a refresh asked for inside the window to the window's end.
+  Ask it for a refresh (`announce`); do not broadcast a leaderboard from anywhere else.
+- **A pushed leaderboard goes into the game query** — `applyGameEvent` writes `leaderboard_update`
   into `gameKeys.detail(gameId)`, the copy every page renders from `useGame`. Do not park it in a
   store beside that query: nothing read the one that used to exist, and standings never moved.
 - **Auth on upgrade** — validate the JWT offered in `Sec-WebSocket-Protocol` at connection time, not
@@ -146,22 +162,47 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   does the reverse proxy. The offer is `[WS_AUTH_SUBPROTOCOL, <access_token>]`
   (`ws/subprotocol.ts`), and `handleProtocols` echoes back the marker only — echoing the token would
   put it straight back into a logged response.
-- **Re-check admitted sockets** — a socket is not a one-time decision. Both routes sweep every
-  `WS_REVALIDATE_INTERVAL_MS` and close (1008 — credentials only) anything whose token has expired
-  or whose account is gone or disabled; `/games/:id/live` also re-checks game membership, which
-  `/ws/live` has no notion of. Per-socket state for the sweep lives in a `WeakMap`, and the timer is
-  `unref`'d and cleared on `onClose`.
+- **One session module for both routes** — `createWsSessions` (`ws/session.ts`) owns what is not
+  route-specific: the listeners, the credential check and live account read, the per-user connection
+  cap, registration paired with removal, inbound frame validation, and the revalidation sweep. A
+  route supplies `name`, `sweepName`, `upgradesPerMinute`, a `registry` (`add`/`remove`/`sockets`),
+  `authorize` (its refusal reason becomes the 1008 reason), and optionally `reauthorize` (the
+  sweep's batched re-check), `inbound` (`schema` + `apply`) and `onAdmitted` (the achievement
+  replay). The route handler hands the socket to `sessions.accept(socket, request)` synchronously,
+  with no `await` before it, or the listeners go on late. Frames that arrive during admission queue
+  behind it and are applied in arrival order once it succeeds; none is validated, counted or
+  answered before the credential decision, so a refused socket hears 1008, never 4400. The queue holds
+  `MAX_FRAMES_DURING_ADMISSION` (8 — a browser sends one `subscribe` from `onopen`, plus a debounced
+  re-send if its symbols change meanwhile): past that the session stops buffering, because admission
+  can stall for seconds under SQLite write contention, and an admitted socket is then closed with
+  4400. A frame queued behind a close is dropped, never applied to the dead socket.
+- **Re-check admitted sockets** — a socket is not a one-time decision. Each route's session sweeps
+  that route's registry every `WS_REVALIDATE_INTERVAL_MS` and closes (1008 — credentials only)
+  anything whose token has expired or whose account is gone or disabled; `/games/:id/live` also
+  re-checks game membership through its `reauthorize`, which `/ws/live` has no notion of. The
+  per-socket state the sweep reads (account, grant, token expiry) lives in the session module's
+  `WeakMap`. The sweep is a `BackgroundWork` job named by the route's `sweepName`
+  (`ws-revalidation`, `global-ws-revalidation`), so one never starts while the last is running,
+  and app close waits for one in flight; `createWsSessions` throws on an app with no
+  `backgroundWork`. Each check closes as soon as it is decided — expired tokens before any read,
+  missing or disabled accounts before `reauthorize` — so a read that throws leaves the earlier
+  closes standing. A failed read only logs — a database blip must not mass-disconnect every
+  player — and the next sweep revokes.
 - **Attach socket listeners before the first `await`** — `close` fires exactly once, so a listener
-  added after an `await` never hears a peer that vanished during it. That leaks the registry entry
-  for the life of the process (and the revalidation sweep then re-processes the zombie forever), and
-  drops the client's first `subscribe`, which the browser sends from `onopen`.
+  added after an `await` never hears a peer that vanished during it, and a frame that arrives while
+  no `message` listener is attached is dropped. `accept` attaches all three before admission's first
+  `await`, and admission registers nothing once the peer has left. Without that the registry entry
+  leaks for the life of the process (and the sweep re-processes the zombie forever), and the
+  client's first `subscribe`, which the browser sends from `onopen`, is lost.
 - **Bound and validate inbound frames** — `@fastify/websocket` is registered with an explicit
-  `maxPayload` (ws defaults to 100 MiB), and `subscribe` — the only frame a client may send — is
-  Zod-validated with a cap on symbol count and length. Anything else closes the socket with
-  `WS_INVALID_FRAME_CLOSE_CODE` (4400, `ws/close-codes.ts`) — **not** 1008. Keep the two codes
-  disjoint: 1008 means "your credential is no longer good", the client answers it by refreshing its
-  token, and a malformed frame answered that way burns a refresh that cannot help. 4400 rather than
-  1003/1007 because `ws` emits those itself and would re-create the overlap.
+  `maxPayload` (ws defaults to 100 MiB), and `subscribe` — the only frame a client may send, and only
+  on `/games/:id/live` — is Zod-validated with a cap on symbol count and length. Anything else,
+  including any data frame on `/ws/live` (it declares no `inbound`), closes the socket with
+  `WS_INVALID_FRAME_CLOSE_CODE` (4400, `ws/close-codes.ts`), from inside the `message` listener —
+  **not** 1008. Keep the two codes disjoint: 1008 means "your credential is no longer good", the
+  client answers it by refreshing its token, and a malformed frame answered that way burns a refresh
+  that cannot help. 4400 rather than 1003/1007 because `ws` emits those itself and would re-create
+  the overlap.
 - **Per-user socket limits** — a socket past `LIMIT_WS_CONNECTIONS_PER_USER` is closed at upgrade with
   `WS_LIMIT_EXCEEDED_CLOSE_CODE` (4429, `ws/close-codes.ts`, mirrored in `frontend/src/lib/wsAuth.ts`).
   Keep it disjoint from 1008 and 4400: the client treats 4429 as a plain backoff, never a refresh. A
@@ -177,20 +218,110 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   `WS_HEARTBEAT_INTERVAL_MS` and terminates clients that missed the previous ping. Keep the interval
   under the shortest idle timeout on the deployed path (`proxy_read_timeout`), or intermediaries reap
   idle sockets and neither end is told.
-- **Client backoff lives in one place** — `ReconnectController` (`frontend/src/lib/reconnect.ts`).
-  Both socket hooks use it. Its attempt counter clears only after a connection has been open for 30s;
-  clearing on `open` pins a socket that opens and immediately drops to the base delay forever
-  (issue #27). Sockets stop after 10 consecutive attempts and publish `offline` on
+- **One client module owns the connection** — `openLiveSocket` (`frontend/src/lib/liveSocket.ts`),
+  mounted by `useLiveSocket` (`hooks/useLiveSocket.ts`), is the only code that constructs a
+  `WebSocket`: the subprotocol offer, close classification, backoff, the refresh path, resume, and
+  status on `useConnectionStore` live there once. `useGameSocket` and `useIndicesSocket` own only
+  their path, their channel, and what they do with frames — plus, for the game hook, the `subscribe`
+  frame and its 60 s re-send. A new socket goes through `useLiveSocket`; a hand-rolled one is how the
+  two hooks drifted apart on the rules below.
+- **Client backoff lives in one place** — `ReconnectController` (`frontend/src/lib/reconnect.ts`),
+  driven by `openLiveSocket` for both sockets. Its attempt counter clears only after a connection has
+  been open for 30s; clearing on `open` pins a socket that opens and immediately drops to the base
+  delay forever (issue #27). Sockets stop after 10 consecutive attempts and publish `offline` on
   `useConnectionStore`, which turns the `LIVE` pill into a retry button.
-- **A 1008 close is not a backoff case** — since the server now closes sockets on token expiry, both
-  hooks route a 1008 on an *established* socket (open ≥ `WS_CREDENTIAL_STALE_AFTER_MS`, a frontend
-  constant in `lib/wsAuth.ts` — not an env var) to
-  `tryRefresh()` instead of `scheduleReconnect`; the new token re-runs the effect. A 1008 that lands
-  immediately is an authorization refusal — not a member, account disabled — where a fresh token
-  changes nothing, so it takes the normal backoff and reaches `offline`. Keep the two apart:
+- **A 1008 close is not a backoff case** — since the server now closes sockets on token expiry,
+  `openLiveSocket` routes a 1008 on an *established* socket (open ≥ `WS_CREDENTIAL_STALE_AFTER_MS`,
+  a frontend constant in `lib/wsAuth.ts` — not an env var) to `tryRefresh()` instead of
+  `scheduleReconnect` and stops; `useLiveSocket` opens the replacement on the new token. A 1008 that
+  lands immediately is an authorization refusal — not a member, account disabled — where a fresh
+  token changes nothing, so it takes the normal backoff and reaches `offline`. Keep the two apart:
   refreshing on the second spins forever. A 4400 (rejected frame) is never a credential case and
-  always takes the backoff path — that is the whole reason it has its own code.
-  The same holds for a 4429 (connection cap).
+  always takes the backoff path — that is the whole reason it has its own code. The same holds for a
+  4429 (connection cap). `classifyClose` (`lib/wsAuth.ts`) names each close and `CLOSE_REACTION`
+  (`lib/liveSocket.ts`) maps each kind to refresh or backoff; it is a `Record`, so a new kind fails
+  typecheck until it is decided.
+- **Live data outlives its socket** — `useGameSocket` clears `liveStore` (prices only) only when the
+  game changes or the page unmounts. A new token (every 15 minutes) or a reconnect replaces the socket
+  but keeps the last prices on screen, and `useConnectionStore` makes the pill say they are not live;
+  clearing per socket blanked them on every renewal. The standings live in the game-detail query
+  cache, and neither it nor the indices cache is cleared by a reconnect (logout clears the whole
+  query cache).
+- **A throwing frame handler is reported, never fatal** — `openLiveSocket` runs every hook callback
+  (`onMessage`, `onOpen`, `onClose`) behind one guard that reports the error once with
+  `captureException` (`@/lib/posthog`): the socket stays open, the next frame is handled, and a throw
+  in `onClose` cannot skip the reconnect decision. A hook catches only its own `JSON.parse` (a
+  malformed frame is dropped silently); a catch around the dispatch hides the error, and rethrowing
+  makes PostHog's unhandled-error capture report it twice.
+- **What a game event does to the caches is decided in one place** — `applyGameEvent`
+  (`frontend/src/api/game-events.ts`). `useGameSocket` hands it every frame but `price_update` and
+  `error`, and the trade mutations hand it their own confirmed outcome as the event it amounts to, at
+  once — never waiting on the socket's echo, which then costs a refetch and never a wrong value. Two
+  tables that disagreed are how another player's trade stopped reaching the leaderboard. An event
+  touches only what it can have changed: the standings arrive in `leaderboard_update`, and the
+  viewer's own events (`portfolio_changed` included) touch their own data and the leaderboard.
+  A new game event, or a new query key that shows game data, means updating that mapping and
+  `tests/api/gameEvents.test.ts`.
+- **Who hears what** — every game-socket event about an order, a trade, an account or the standings
+  goes out through the one `OrderAnnouncer` (`services/order-announcer.ts`, `app.orderAnnouncer`),
+  called after the transaction commits; no route, worker or service sends those to the game registry
+  itself. (Achievement unlocks come from the achievement engine, and the live route replays them to
+  a connecting socket.) What concerns
+  one player — `order_placed` (resting or queued), `order_cancelled`, `order_triggered`,
+  `trade_executed`, and `portfolio_changed` (an admin edit, a game reset, a removal) — goes only to
+  that player's sockets, through `GameClientRegistry.sendToPlayer`; after a removal the announcer
+then closes that player's sockets for the game (`closePlayer`, 1008 as the sweep would), before
+the refresh, so they never hear the next board. The whole game hears only
+  `leaderboard_update` (after a fill or an adjustment; throttled per game, deferred and never
+  dropped; a snapshot is recorded with it only while the game is active) and `achievement_unlocked`. `broadcast` takes only `WsGameWideEvent`, so handing it a
+  private event is a compile error; a new public event widens that union on purpose. The standings'
+  `cashBalance` counts what open buy orders hold, so an order's placement, trigger or cancel moves no
+  standings field and sends no board — a cash figure net of reservations would publish the order's
+  size. (The player's own `PortfolioPanel` shows the net figure, labelled "Available cash" so it is
+  not read as the standings' "Cash".) `tests/ws/order-privacy.test.ts` follows one player through real sockets and checks that
+  nothing about them reaches a rival.
+- **Other players' orders are private on the client too** — an order event naming another player is
+  ignored outright: no cache effect, no toast (`isAnotherPlayersOrder`, checked by the socket before
+  anything else). Never build a view of another player's resting orders or trades.
+- **A frame belongs to its socket's game** — `useLiveSocket` passes `onMessage` the path of the socket
+  that delivered the frame, because handlers close over the latest render: until the commit that
+  replaces the socket, the previous game's socket is still open. `useGameSocket` drops a frame whose
+  path is not the current game's.
+
+---
+
+## Background Work
+
+Every timer, loop and worker the app starts is registered with the one `BackgroundWork` in
+`buildApp` (`workers/background-work.ts`, decorated as `app.backgroundWork`) — never a bare
+`setInterval` plus its own `onClose` hook. A periodic job is
+`app.backgroundWork.every(name, intervalMs, tick, { immediate?, runsWhenDisabled? })`;
+`add(name, start, { runsWhenDisabled? })` is for a task with its own start or stop work (the
+indices broadcaster loads settings first, the usage rollup flushes on stop). Register before `buildApp` calls `start()` — a route plugin may, a later call throws.
+
+- **What the runner guarantees** (`startIntervalWorker`, `workers/interval-worker.ts`, which every
+  loop runs on): a tick never starts while the previous one is running (a slow upstream skips a
+  fire instead of stacking calls); `stop()` resolves only once the tick in flight has finished, so no
+  tick writes the database after `closeDb()`; a tick that rejects is logged and the next still runs
+  (`every` supplies the registry's logger; a direct caller must pass `onError`, or the failure shows
+  only as `outcome=error` on `markettrader.worker.ticks`); the timer is `unref`'d. A live interval is passed as a getter and re-read at least every 10 s, so an
+  admin override applies without a restart.
+- **Order.** `start()` runs after `ConfigOverridesService` has loaded the persisted overrides, so no
+  first tick reads a stale value. Tasks start in registration order and stop in reverse, each stop
+  awaited, from one `onClose` hook added last — Fastify runs `onClose` last-added first, so every
+  loop has finished before the analysis service stops and `EventBus.drain()` waits out the handlers
+  the loops' events started.
+- `disableBackgroundWork` (tests only) starts only the jobs registered with
+  `{ runsWhenDisabled: true }` (on `add` or `every`). That is for an access control that happens to
+  run on a timer, and today only the two WS revalidation sweeps use it: switching off the loops
+  must not switch off a revocation, and the suites that test revocation build with
+  `disableBackgroundWork`.
+  A bare test app that mounts a socket route gets its registry from `decorateBackgroundWork`
+  (`tests/helpers/background-work.ts`).
+- The CodeQL query `unpaired-background-start` reports a start in `buildApp` that is neither
+  returned from a `BackgroundWork.add` factory nor stopped from an `onClose` hook, and
+  `bare-set-interval` reports any `setInterval` in `packages/server/src` outside
+  `workers/interval-worker.ts`.
 
 ---
 
@@ -248,8 +379,10 @@ Abuse controls live in `packages/server/src/limits/` (ADR-018, `docs/design.md` 
     enforced on several routes (`orderCancels`) goes through one `app.rateLimit(rateLimitFor(...))`
     handler in each route's `onRequest`, after `authenticate`: every `config.rateLimit` gets its own
     counter store, so per-route configs would hand out one budget per route.
-  - **quota and concurrent:** `limits.enforcer.enforce(request, key, count)` before the insert, counting the real rows (helpers in `limits/quota-counts.ts`) — inside the insert's transaction where one exists, but just before it when the insert path retries on constraint errors (game create and join), because a failed statement aborts a Postgres transaction.
-  - **open orders:** `assertOpenOrderCapacity` inside the order transaction, with the resolver's max.
+  - **how each key is counted:** one entry per key in `LIMIT_COUNTS` (`limits/quota-counts.ts`). Enforcement, its `Retry-After`, and the admin "Limits & usage" figure all read that entry, so the three cannot disagree.
+  - **quota and concurrent:** `limits.enforcer.enforceCount(request, key, reader, { userId })` before the insert (`enforceCountFor` for a subject not tied to a request). The count comes from the key's entry, never from the caller: `enforce(request, key, count)` refuses a key counted from rows at typecheck. Pass the insert's transaction as `reader` where one exists, but enforce just before the insert when the insert path retries on constraint errors (game create and join), because a failed statement aborts a Postgres transaction. A transaction does not hold a count to its insert on Postgres at READ COMMITTED, so where the cap must be exact, the count and insert run under a `KeyedLock`: registration per address, the watchlist caps per user.
+  - **open orders:** `assertOpenOrderCapacity` inside the order transaction, with the resolver's max. It counts through the `openOrders` entry but checks `open + rowsToInsert` (a bracket inserts three), so `openOrders` is not an `enforceCount` key.
+  - **the admin card:** `usedBy` reads the same entries at one query per key: the enforced count for a per-user or per-IP key, the fullest scope for a per-game or per-list key (open orders only in games still running), the live counters for `apiRequests` and sockets, and `null` for the other rate keys, whose store has no read API, and for the per-IP key when no registration address is on record.
   - **sockets:** `admitConnection` (`ws/limits.ts`) against the live registries; **`subscribe` frames:** the live route's own per-user `SlidingWindowCounter`.
   - **global per-user ceiling:** the `UsageTracker` `preHandler`.
 
@@ -259,12 +392,12 @@ Abuse controls live in `packages/server/src/limits/` (ADR-018, `docs/design.md` 
   2. Add a `LIMIT_*` live option (env.ts + registry, with `min`/`max`).
   3. Add a catalogue entry in `limits/catalogue.ts`, including its `label` (used in denial messages). Its `satisfies` clause fails typecheck until you do.
   4. Add a UI label to `LIMIT_LABELS` in `frontend/src/lib/limitLabels.ts`. Its `Record` fails typecheck until you do.
-  5. Add one enforcement point.
-  6. Add a case to the exhaustive `usedFor` switch in `routes/admin/limits.ts` (what the admin "Limits & usage" card shows as `used`). Typecheck fails until you do.
+  5. Add an entry to `LIMIT_COUNTS` in `limits/quota-counts.ts`. This says how the limit is counted, and the admin card shows that count as `used`. Every key needs one, rate keys included (`memory` or `unread`). Its `satisfies` clause fails typecheck until you add it, or if the entry's shape does not fit the catalogue kind (a windowed quota needs `oldest`, which `Retry-After` reads).
+  6. Add one enforcement point: `enforceCount` for a key counted from rows, `enforce` with the caller's own counter otherwise. Nothing checks this step.
 
   Tests opt in with `createTestAppWithDb(…, { limits: { disabled: false } })`; the fixture disables limits by default.
 - **The per-IP `@fastify/rate-limit` configs are a second layer, not a replacement.** Their `max` goes through `withPrivilegedIp` so the office allowlist lifts them too, and `LIMITS_ENABLED=false` leaves them on. Keep both layers, as with the login controls.
-- **Refusals** use `LimitExceededBody` (`code: 'LIMIT_EXCEEDED'`, plus `maturityDays` when `probation` is true): 429 + `Retry-After` for rates and windowed quotas, 409 for concurrent caps. A `LimitExceededError` thrown anywhere is turned into that body by `registerLimitErrorHandler(app, config, onUnrecorded?)`, which also records denials no enforcer saw.
+- **Refusals** use `LimitExceededBody` (`code: 'LIMIT_EXCEEDED'`, plus `maturityDays` when `probation` is true): 429 + `Retry-After` for rates and windowed quotas, 409 for concurrent caps. A `LimitExceededError` thrown anywhere is turned into that body by `registerLimitErrorHandler(app, config, onUnrecorded?)`, which also records denials no enforcer saw. It is the app's one `setErrorHandler`: any other 5xx is logged and answered with its status text, never `err.message` (Fastify's default would repeat it verbatim); a 4xx goes to Fastify's default handler unchanged. `onError` hooks (error capture) run before it, with the real error.
 - **Personal data:** a change that stores or ships new personal data (an IP, an email, free text about a person) updates `docs/pii-inventory.md` in the same commit.
 
 ---
@@ -429,16 +562,70 @@ needs a spec there, in the same PR.
 ## Business Rules (do not violate)
 
 1. Market orders fill immediately at the last fetched price (no order book). Limit/stop/bracket
-   orders rest as `working` rows filled by the trigger worker; orders placed while the market is
-   closed are `pending` and settle at next open (`services/working-order.ts`, `pending-trade.ts`)
+   orders rest as `working` rows (placed by `services/working-order.ts`); orders placed while the
+   market is closed — or while its status cannot be read — are `pending` (placed by
+   `services/pending-trade.ts`) and settle at next open. Everything after placement is one module
+   for both: `cancelOpenOrder`, the pending-orders sweep (`sweepOpenOrders`), expiry and the
+   game-end cancel live in `services/order-lifecycle.ts`, and "open" is defined once, in
+   `services/open-order.ts` (`orderIsOpen`) — never spell `['pending', 'working']` again.
+   A bracket leg's fill cancels its sibling inside the fill's transaction, whoever fills it.
+   A stop or stop-limit is placed only where it can rest: a buy stop above the quote, a sell stop
+   below it (422 `INVALID_ORDER` otherwise, and when there is no quote to judge it against)
 2. No short selling — players can only sell shares they own
 3. No fractional shares — quantity must be a positive integer ≥ 1
 4. Buy requires `quantity × price ≤ cashBalance`
-5. Trades only accepted when `game.status === 'active'`
+5. Trades only accepted when `game.status === 'active'`. An ended game holds no open orders: ending
+   it cancels them (`GAME_ENDED`), releasing their cash and shares, and the pending-orders tick
+   enforces that for any it missed. Admin force-execute is refused outside an active game
+   (409 `game_not_active`) and for a bracket leg whose entry has not filled
+   (409 `bracket_entry_not_filled`)
 6. Portfolio value = `cashBalance + Σ(quantity × currentPrice)`, plus the cash open buy orders took
    out of `cashBalance` at placement. Shares in an open sell order never leave the holding
-   (`portfolios.reserved_quantity` marks them) — never add open sells back
+   (`portfolios.reserved_quantity` marks them) — never add open sells back. A holding whose quote
+   cannot be fetched is carried at average cost and marked as such in the response
+   (`priceStatus: 'unavailable'`); that figure is never shown as a price or used to size an order.
+   The position view (`frontend/src/lib/positionView.ts`) joins a holding with its prices: of the
+   live tick, REST quote, REST details and the holding's server price (received with the portfolio,
+   and only when the server quoted it), the one this browser *received* most recently wins (fixed
+   order breaks ties; a source passed without a time counts as oldest)
 7. Leaderboard rank = descending portfolio value
+
+**The trade dialog mirrors rules 1–4 in one place:** `frontend/src/lib/orderTicket.ts` decides how
+many shares an order may ask for, what it costs, which price fields are valid and what is sent;
+`TradeOrderDialog` only renders it, from the position view's price and position. A buy is sized at
+the price the server reserves cash at, so a limit, stop or stop-limit buy is sized even with no
+quote; a sell is estimated where it fills (a limit sell at its limit). A bracket's exits are judged
+against its entry (its limit, or the quote it is placed at): take profit > entry > stop loss on a
+buy, the reverse on a sell. `packages/shared/fixtures/order-reservation-cases.json` is
+one table that a server route test and the ticket's test both read: a change to how the server
+reserves, or to which bracket exits it accepts (`bracketExits`), updates that table, and the ticket
+with it.
+
+**Game lifecycle** (rule 5's `game.status`; `services/game-lifecycle.ts`):
+
+- **`games.status` changes only through `GameLifecycle`.** It is derived from the dates
+  (`pending` → `active` → `ended`) and written when something observes it. Routes call
+  `recomputeStatus` / `recomputeStatuses`; code without the server's bus (tools) reads `statusAt`
+  and writes nothing. `statusAt` compares parsed instants — Postgres returns the dates as
+  zone-less text, which sorts wrongly against an ISO string.
+- **A transition is a guarded write** (`UPDATE … WHERE status = <seen>`): exactly one caller wins,
+  and only the winner runs the effects (`game.started`, or the finale in `finish`: cancel open
+  orders, final snapshot, ranking, day-counter flush, `game.ended`). The cancel has its own error
+  handling — a failure is logged and never costs the ranking or `game.ended`. Never write the status any other way, or the effects
+  run twice or never.
+- **The finale is delivered at most once.** It runs after the write commits, so a crash between
+  the two loses it. At-least-once would need a persisted "finale done" marker; there is none.
+- **The pending-orders tick sweeps statuses first** (`sweepStatuses`), so a game ends within one
+  tick of its end date whether or not anyone requests it. It then cancels any order still open in
+  an ended game (`cancelOpenOrdersInEndedGames`, one bounded query when there is none) — the finale
+  runs at most once, so this is what makes "an ended game holds no open orders" hold. The sweep
+  also bounds `games.endDate` itself (in SQL, as `sweepStatuses` compares), so no order fills past
+  the end date even before the status has moved.
+- **`ended` is final.** Admin force-status runs the same transition (a forced end gets its
+  finale), refuses to leave `ended` (409 `game_ended`), and refuses a `pending`/`active` the dates
+  would undo (409 `status_contradicts_dates`). Reset leaves the status alone.
+- **A game cannot be created already over:** `POST /games` refuses an `endDate` that is not in
+  the future (400). A start in the past is fine — the game starts at once.
 
 ---
 

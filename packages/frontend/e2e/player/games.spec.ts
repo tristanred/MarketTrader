@@ -46,6 +46,27 @@ test.describe('Player games', () => {
     await expect(playerPage.getByRole('link', { name: new RegExp(name) })).toBeVisible();
   });
 
+  test('a game that would already be over cannot be created', async ({ playerPage, adminUser }) => {
+    void adminUser;
+    await playerPage.goto('/games');
+    await playerPage.getByRole('button', { name: /games menu/i }).click();
+    await playerPage.getByRole('menuitem', { name: /new game/i }).click();
+    const dialog = playerPage.getByRole('dialog');
+    const name = `past_${Date.now()}`;
+    await dialog.getByLabel(/^name$/i).fill(name);
+    // Days rather than hours, so the browser's time zone cannot move the end back into the future.
+    const DAY_MS = 24 * HOUR_MS;
+    const fmt = (d: Date) => d.toISOString().slice(0, 16);
+    await dialog.getByLabel(/^start$/i).fill(fmt(new Date(Date.now() - 3 * DAY_MS)));
+    await dialog.getByLabel(/^end$/i).fill(fmt(new Date(Date.now() - 2 * DAY_MS)));
+    await dialog.getByRole('button', { name: /^create$/i }).click();
+
+    await expect(dialog.getByText('End must be in the future')).toBeVisible();
+    await expect(
+      playerPage.getByRole('link', { name: new RegExp(name), includeHidden: true }),
+    ).toHaveCount(0);
+  });
+
   test('joins a private game by pasting its invite code', async ({
     playerPage,
     apiClient,

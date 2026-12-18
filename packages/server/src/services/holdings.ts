@@ -55,6 +55,78 @@ export class HoldingInvariantError extends Error {
   }
 }
 
+/** One executed trade of a position, its price already a number. */
+export interface ReplayTrade {
+  id: string;
+  direction: string;
+  quantity: number;
+  price: number;
+  executedAt: string;
+  placedAt: string;
+}
+
+/** A position as its executed trades rebuild it; quantity 0 means closed. */
+export interface ReplayedPosition {
+  quantity: number;
+  avgCostBasis: number;
+  openedAt: string | null;
+}
+
+/** A replayed sell took more shares than the trades before it leave. */
+export class ReplayOversellError extends Error {
+  constructor(
+    readonly tradeId: string,
+    readonly sold: number,
+    readonly held: number,
+  ) {
+    super(`trade ${tradeId} sold ${sold} when the executed trades before it leave ${held}`);
+    this.name = 'ReplayOversellError';
+  }
+}
+
+/**
+ * Rebuilds a position from its executed trades in fill order, with the same
+ * weighted average {@link addShares} writes for a buy.
+ *
+ * @throws {ReplayOversellError} when a sell takes more than the trades before it leave.
+ */
+export function replayPosition(executed: readonly ReplayTrade[]): ReplayedPosition {
+  const ordered = [...executed].sort(
+    (a, b) =>
+      a.executedAt.localeCompare(b.executedAt) || a.placedAt.localeCompare(b.placedAt) || a.id.localeCompare(b.id),
+  );
+  let quantity = 0;
+  let avgCostBasis = 0;
+  let openedAt: string | null = null;
+  for (const t of ordered) {
+    if (t.direction === 'buy') {
+      avgCostBasis = quantity === 0 ? t.price : (quantity * avgCostBasis + t.quantity * t.price) / (quantity + t.quantity);
+      if (quantity === 0) openedAt = t.executedAt;
+      quantity += t.quantity;
+    } else {
+      if (t.quantity > quantity) throw new ReplayOversellError(t.id, t.quantity, quantity);
+      quantity -= t.quantity;
+      if (quantity === 0) {
+        avgCostBasis = 0;
+        openedAt = null;
+      }
+    }
+  }
+  return { quantity, avgCostBasis, openedAt };
+}
+
+/**
+ * A holding is not what its executed trades replay to — shares an admin
+ * granted or removed, or a cost basis an older model wrote — so a change to
+ * one of those trades cannot be carried into it. Reported, never guessed at.
+ */
+export class HoldingHistoryMismatchError extends Error {
+  constructor(position: PositionRef, detail: string) {
+    super(`holding ${position.symbol} of game player ${position.gamePlayerId} does not match its trade history: ${detail}`);
+    this.name = 'HoldingHistoryMismatchError';
+  }
+}
+
 function positionFilter(position: PositionRef) {
   const { portfolios } = schema;
   return and(eq(portfolios.gamePlayerId, position.gamePlayerId), eq(portfolios.symbol, position.symbol));
@@ -202,6 +274,88 @@ export async function addShares(
     avgCostBasis: costPerShare,
   });
   return { opened: true };
+}
+
+// Postgres stores average cost to the cent; SQLite's replay is exact.
+const COST_TOLERANCE = 0.01;
+
+/**
+ * Re-derives a holding's average cost for an admin edit of one executed buy's
+ * price: replays the position's executed trades with `newPrice` and writes the
+ * result, guarded on the row it checked. Call it before the trade row's price
+ * is written, so the replay still sees the old one.
+ *
+ * @returns false when the holding changed under the call (a lost race); true otherwise,
+ *   including when the history leaves no shares and there is nothing to re-derive.
+ * @throws {HoldingHistoryMismatchError} when the stored holding is not what the trades
+ *   replay to before the edit; nothing is written.
+ */
+export async function repriceBuyInHolding(
+  tx: HoldingsTx,
+  position: PositionRef,
+  tradeId: string,
+  newPrice: number,
+): Promise<boolean> {
+  const { portfolios, trades } = schema;
+  const rows = await tx
+    .select({
+      id: trades.id,
+      direction: trades.direction,
+      quantity: trades.quantity,
+      price: trades.price,
+      executedAt: trades.executedAt,
+      placedAt: trades.placedAt,
+    })
+    .from(trades)
+    .where(and(eq(trades.gamePlayerId, position.gamePlayerId), eq(trades.symbol, position.symbol), eq(trades.status, 'executed')));
+  const executed: ReplayTrade[] = [];
+  for (const t of rows) {
+    if (t.price == null || t.executedAt == null) {
+      throw new HoldingHistoryMismatchError(position, `executed trade ${t.id} has no price or fill time`);
+    }
+    executed.push({
+      id: t.id,
+      direction: t.direction,
+      quantity: t.quantity,
+      placedAt: t.placedAt,
+      executedAt: t.executedAt,
+      price: Number(t.price),
+    });
+  }
+  const replay = (trades: readonly ReplayTrade[]): ReplayedPosition => {
+    try {
+      return replayPosition(trades);
+    } catch (err) {
+      if (err instanceof ReplayOversellError) throw new HoldingHistoryMismatchError(position, err.message);
+      throw err;
+    }
+  };
+
+  const before = replay(executed);
+  const [row] = await tx
+    .select({ quantity: portfolios.quantity, avgCostBasis: portfolios.avgCostBasis })
+    .from(portfolios)
+    .where(positionFilter(position))
+    .limit(1);
+  const storedQuantity = row?.quantity ?? 0;
+  if (before.quantity !== storedQuantity) {
+    throw new HoldingHistoryMismatchError(position, `trades leave ${before.quantity} share(s), the holding has ${storedQuantity}`);
+  }
+  if (!row) return true;
+  const storedCost = Number(row.avgCostBasis);
+  if (Math.abs(before.avgCostBasis - storedCost) > COST_TOLERANCE) {
+    throw new HoldingHistoryMismatchError(position, `trades average ${before.avgCostBasis}, the holding ${storedCost}`);
+  }
+
+  const after = replay(executed.map((t) => (t.id === tradeId ? { ...t, price: newPrice } : t)));
+  const updated = await tx
+    .update(portfolios)
+    .set({ avgCostBasis: after.avgCostBasis })
+    .where(
+      and(positionFilter(position), eq(portfolios.quantity, row.quantity), eq(portfolios.avgCostBasis, row.avgCostBasis)),
+    )
+    .returning({ id: portfolios.id });
+  return updated.length > 0;
 }
 
 /**

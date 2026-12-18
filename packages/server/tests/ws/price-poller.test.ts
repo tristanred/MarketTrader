@@ -1,12 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
-import { pollPrices } from '../../src/ws/price-poller.js';
+import { pollPrices, startPricePoller } from '../../src/ws/price-poller.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
 import { schema } from '../../src/db/index.js';
 import type { StockQuote } from '@markettrader/shared';
 import type { WebSocket } from 'ws';
+import type { Db } from '../../src/db/index.js';
 
 /**
  * Minimal WebSocket double for the registry — we only need readyState=OPEN
@@ -112,5 +113,29 @@ describe('pollPrices — watchlist symbols', () => {
 
     await pollPrices(db, provider, registry, config);
     expect(calls).toBe(0);
+  });
+});
+
+describe('startPricePoller', () => {
+  afterEach(() => vi.useRealTimers());
+
+  // A rejected poll used to surface only as outcome=error on the worker metric:
+  // with the database gone, live prices stopped and the log said nothing.
+  it('logs a poll that rejects and polls again on the next interval', async () => {
+    vi.useFakeTimers();
+    const select = vi.fn(() => {
+      throw new Error('database is locked');
+    });
+    const db = { select } as unknown as Db;
+    const registry = { getActiveGameIds: () => ['g1'] } as unknown as GameClientRegistry;
+    const logger = { warn: vi.fn(), error: vi.fn() };
+
+    const poller = startPricePoller(db, new MockStockProvider(), registry, config, logger);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await poller.stop();
+
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(logger.error).toHaveBeenCalledTimes(2);
+    expect(logger.error.mock.calls[0]?.[1]).toBe('price poller tick failed');
   });
 });

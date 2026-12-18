@@ -498,21 +498,21 @@ These are candidates for future design cycles. None are committed.
 Found while writing the browser specs and left as they are, because each needs a product decision
 rather than a fix:
 
-- **A watched symbol cannot be removed in the UI.** `DELETE /watchlists/:id/items/:symbol` and
+- **A watched symbol cannot be removed in the UI** (#51). `DELETE /watchlists/:id/items/:symbol` and
   `useRemoveWatchlistSymbol` exist, and no component calls them. The only way to drop a symbol is
   to delete the whole list.
-- **Standings on an open page move only when someone trades.** `leaderboard_update` follows a
+- **Standings on an open page move only when someone trades** (#52). `leaderboard_update` follows a
   trade or a worker fill, never a price push, so the arena's leaderboard (badged `LIVE`) can sit
   on old values while the viewer's own total, which is revalued in the browser, moves.
-- **A page left open across the end of a game keeps its trade buttons** until it is reloaded:
+- **A page left open across the end of a game keeps its trade buttons** (#53) until it is reloaded:
   `useGame` polls only while a game is `pending`. The server refuses the order (`GAME_NOT_ACTIVE`),
   so this is a late message, not a wrong fill.
-- **The achievements page ignores `achievementsEnabled`.** A game created without achievements
+- **The achievements page ignores `achievementsEnabled`** (#54). A game created without achievements
   still shows the header link and every achievement as locked; nothing can unlock.
-- **"Try again" after a failed stock analysis is always refused for a minute.** The failure view
+- **"Try again" after a failed stock analysis is always refused for a minute** (#55). The failure view
   offers the button at once, and the per-symbol failure cooldown (60 s) answers it with
   `ANALYSIS_UNAVAILABLE`.
-- **Toasts are hidden from assistive technology while a dialog is open.** Radix marks everything
+- **Toasts are hidden from assistive technology while a dialog is open** (#56). Radix marks everything
   outside an open modal `aria-hidden`, including the toast region, so a refusal raised from the
   trade dialog is not announced.
 

@@ -13,6 +13,11 @@ export class MockMarketStatus implements MarketStatusProvider {
     this.state = state;
   }
 
+  /** True while the session a test last set is the regular one. */
+  isRegularSession(): boolean {
+    return this.state === 'REGULAR';
+  }
+
   /** Returns to the `REGULAR` session. */
   reset(): void {
     this.state = 'REGULAR';

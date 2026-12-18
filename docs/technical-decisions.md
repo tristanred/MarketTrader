@@ -564,6 +564,7 @@ Keeping the shares in the holding removes the add-back, keeps cost basis and ope
 **Consequences:**
 - `LLM_PROVIDER=mock` turns stock analysis **on** without a key. The e2e server therefore always has the feature on; the off state is covered by the server and component suites.
 - `MockMarketStatus` starts in `REGULAR`, so the e2e run no longer depends on the time of day it is started.
+- The Discover worker is the one consumer that reads the NYSE calendar directly (it files market movers under a session date). While the mock market session is running, its capture gate asks the mock instead of the calendar; the session date still comes from the calendar. Without this the Discover spec failed whenever the suite ran during regular trading hours, which the first CI run did.
 - A new external dependency needs a mock and a control here before its behaviour can be covered end to end.
 
 **Revisit when:** specs need to run in parallel (the mocks are process-global, so the suite is serial), or a backend needs richer scripting than "the next value is X".

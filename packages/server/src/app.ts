@@ -301,7 +301,14 @@ export async function buildApp(
       await snapshotWorker.stop();
     });
 
-    const discoverWorker = startDiscoverWorker({ db, provider, config: runtimeConfig, logger: app.log });
+    const mockSession = mockBackends?.marketStatus;
+    const discoverWorker = startDiscoverWorker({
+      db,
+      provider,
+      config: runtimeConfig,
+      logger: app.log,
+      ...(mockSession && { isSessionOpen: () => mockSession.isRegularSession() }),
+    });
     app.addHook('onClose', async () => {
       await discoverWorker.stop();
     });

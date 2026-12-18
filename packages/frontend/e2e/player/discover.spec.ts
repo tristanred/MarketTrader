@@ -10,7 +10,10 @@ test('header link → Discover picks → quote → trade dialog', async ({
   makeGame,
   joinedPlayer,
   pageAs,
+  world,
 }) => {
+  // Market movers are captured only once the session has closed.
+  await world.setMarketState('CLOSED');
   const game = await makeGame({ name: `E2E_DISCOVER_${Date.now()}` });
   const player = await joinedPlayer(game.id);
   const page = await pageAs(player);
@@ -23,12 +26,13 @@ test('header link → Discover picks → quote → trade dialog', async ({
   // Until the worker's tick lands the page shows "being prepared"; it polls on its own,
   // but a reload makes the wait independent of the 60s poll interval.
   const tiles = page.getByRole('button', { name: /Open quote\.$/ });
+  const gainers = page.getByRole('list', { name: 'Top gainers' });
   await expect(async () => {
     await page.reload();
     await expect(tiles.first()).toBeVisible({ timeout: 2_000 });
+    await expect(gainers).toBeVisible({ timeout: 2_000 });
   }).toPass({ timeout: 20_000 });
   await expect(tiles).toHaveCount(20);
-  await expect(page.getByRole('list', { name: 'Top gainers' })).toBeVisible();
 
   const symbol = (await tiles.first().getAttribute('aria-label'))?.split(',')[0] ?? '';
   await tiles.first().click();

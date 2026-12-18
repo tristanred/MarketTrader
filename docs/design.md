@@ -23,7 +23,7 @@ This is what lets an invite link work for someone who is not signed in yet.
 
 ### 2. Create a game
 - Set a name, start date, end date, and starting balance (e.g. $100,000)
-- The end date must be in the future (`POST /games` answers 400 otherwise). A start date in the past is accepted and the game starts at once, which is how "start now" works
+- The end date must be in the future (`POST /games` answers 400 otherwise; the create-game form says "End must be in the future" before sending). A start date in the past is accepted and the game starts at once, which is how "start now" works
 - Game status: `pending` until start date, `active` during the trading window, `ended` after end date. The status is derived from the dates and written by `GameLifecycle` (`services/game-lifecycle.ts`) whenever something observes the game: a request that reports or checks it, or the pending-orders worker's sweep on every tick
 - While `pending`, members can open the game page to research symbols and see who has joined. It shows when the game starts with a countdown, the status strip reads NOT STARTED rather than a day count, and the Buy/Sell buttons stay disabled. The page polls `GET /games/:id`, and re-reads it when the tab regains focus, and unlocks by itself when the server reports `active`; the server still refuses early trades with `GAME_NOT_ACTIVE`
 - Choose public (listed for everyone) or private (invite-only); public is the default
@@ -674,7 +674,7 @@ Inside a game the chart also overlays the viewer's own executed trades as buy/se
 
 `packages/frontend/e2e` is a Playwright suite that drives the real SPA against the real server. `pnpm --filter frontend e2e` starts both (see `playwright.config.ts`): the server on a fresh SQLite file with `STOCK_PROVIDER`, `MARKET_STATUS_PROVIDER` and `LLM_PROVIDER` all set to `mock`, and the Vite dev server in front of it. CI runs it as its own job on every pull request and uploads the HTML report and traces when it fails.
 
-**The goal is that every action a player can take is performed through the browser at least once**, with the states around it: market closed, a limit refused, a game not started or ended, a dropped socket. API calls in a spec are for setup only. The specs under `e2e/player` are grouped by what the player is doing (`trade-dialog`, `resting-orders`, `game-joining`, `game-info`, `leaderboard`, `live-updates`, `watchlist-panel`, `research`, `edge-states`, ...). `e2e/admin` covers the admin pages less deeply.
+**The goal is that every action a player can take is performed through the browser at least once**, with the states around it: market closed, a limit refused, a game not started or ended, a dropped socket. API calls in a spec are for setup only. The specs under `e2e/player` are grouped by what the player is doing (`trade-dialog`, `resting-orders`, `game-joining`, `game-info`, `leaderboard`, `live-updates`, `order-privacy`, `watchlist-panel`, `research`, `edge-states`, ...). `e2e/admin` covers the admin pages less deeply.
 
 **Steering the world.** The mock backends are ordinary implementations of the provider interfaces with setters, and the server exposes those setters on admin-only `/__e2e/*` routes that exist only when a mock is running (ADR-021). Specs reach them through two fixtures in `e2e/fixtures/base.ts`:
 

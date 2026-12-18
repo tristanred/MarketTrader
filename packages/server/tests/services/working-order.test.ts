@@ -245,6 +245,7 @@ describe('placeWorkingOrder — limit sell', () => {
       orderType: 'stop',
       timeInForce: 'gtc',
       stopPrice: 40,
+      referencePrice: 50,
     });
     expect(await getHolding(db, gamePlayerId, 'AAPL')).toMatchObject({
       quantity: 10,

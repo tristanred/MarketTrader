@@ -59,8 +59,10 @@ export interface PlaceWorkingOrderInput {
   /** Required when `orderType='bracket'`. */
   stopLossPrice?: number;
   /**
-   * Reference price used to estimate the cash reservation for stop orders
-   * (which have no limit price ceiling). Typically the current quote.
+   * The current quote. A stop or stop-limit is judged against it (the stop
+   * must not be crossed already), and a bracket with a market entry is
+   * reserved at it and has its exits judged against it. Those are refused
+   * without one; a plain limit order does not need it.
    */
   referencePrice?: number;
   /** ISO 8601 expiry for day-TIF orders. Computed by the caller. */
@@ -136,6 +138,31 @@ export function bracketExitIssues(
 }
 
 /**
+ * Why a stop at `stopPrice` cannot rest against `quote`, or null when it can.
+ * A buy stop waits above the market and a sell stop below it. One at or past
+ * the quote is already crossed: the next sweep would fire it as a market order
+ * at a price the player did not choose.
+ */
+export function stopPriceIssue(direction: TradeDirection, stopPrice: number, quote: number): string | null {
+  const buy = direction === 'buy';
+  if (buy ? stopPrice > quote : stopPrice < quote) return null;
+  return `For a ${direction} stop, stopPrice must be ${buy ? 'above' : 'below'} the current price (${quote})`;
+}
+
+/** Refuses a stop or stop-limit whose stop is already crossed, or that no quote can judge. */
+function assertStopRests(input: PlaceWorkingOrderInput, stopPrice: number): void {
+  const quote = input.referencePrice;
+  if (quote == null || quote <= 0) {
+    throw new TradeError(
+      'INVALID_ORDER',
+      'A stop order needs a current quote to check its stopPrice against; try again',
+    );
+  }
+  const issue = stopPriceIssue(input.direction, stopPrice, quote);
+  if (issue) throw new TradeError('INVALID_ORDER', issue);
+}
+
+/**
  * Validates the shape of a working-order input. Throws `TradeError('INVALID_ORDER')`
  * with a descriptive message on logical inconsistencies. Quantity validity
  * is enforced separately by the existing `validateBuy`/`validateSell` helpers
@@ -163,6 +190,7 @@ function validateWorkingOrderShape(input: PlaceWorkingOrderInput): void {
       if (stopPrice == null || stopPrice <= 0) {
         throw new TradeError('INVALID_ORDER', 'Stop orders require a positive stopPrice');
       }
+      assertStopRests(input, stopPrice);
       break;
     case 'stop_limit':
       if (limitPrice == null || limitPrice <= 0 || stopPrice == null || stopPrice <= 0) {
@@ -171,6 +199,7 @@ function validateWorkingOrderShape(input: PlaceWorkingOrderInput): void {
           'Stop-limit orders require both stopPrice and limitPrice',
         );
       }
+      assertStopRests(input, stopPrice);
       break;
     case 'bracket': {
       if (takeProfitPrice == null || stopLossPrice == null) {

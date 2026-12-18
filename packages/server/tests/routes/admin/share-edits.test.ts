@@ -82,6 +82,7 @@ describe('admin share edits', () => {
       orderType: 'stop',
       timeInForce: 'gtc',
       stopPrice: 1,
+      referencePrice: 11,
     });
 
   async function holdingOf(gamePlayerId: string, symbol: string) {

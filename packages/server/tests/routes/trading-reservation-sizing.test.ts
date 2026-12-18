@@ -31,11 +31,17 @@ interface BracketExitCase {
   refused: 'takeProfitPrice' | 'stopLossPrice' | null;
   status?: 400 | 422;
 }
+interface StopPriceCase {
+  name: string;
+  order: ReservationCase['order'];
+  refused: boolean;
+}
 interface ReservationTable {
   quote: number;
   cash: number;
   cases: ReservationCase[];
   bracketExits: { cases: BracketExitCase[] };
+  stopPrices: { cases: StopPriceCase[] };
 }
 
 const table = JSON.parse(
@@ -212,5 +218,62 @@ describe("a bracket's exits, judged against its entry (shared with the trade tic
       expect(res.json<{ code: string }>().code).toBe('INVALID_ORDER');
     }
     expect(await holds()).toEqual(before);
+  });
+});
+
+describe('where a stop may rest, judged against the quote (shared with the trade ticket)', () => {
+  table.stopPrices.cases.forEach((c, i) => {
+    it(c.name, async () => {
+      const { app } = await appFor();
+      const { place, portfolio } = await playerIn(app, `stops-${i}`, table.cash);
+      if (c.order.direction === 'sell') {
+        expect((await place({ direction: 'buy', quantity: 10 })).statusCode).toBe(201);
+      }
+      const before = await portfolio();
+
+      const res = await place({ ...c.order, quantity: 1 });
+
+      if (!c.refused) {
+        expect(res.statusCode, res.body).toBe(202);
+        return;
+      }
+      expect(res.statusCode, res.body).toBe(422);
+      expect(res.json<{ code: string }>().code).toBe('INVALID_ORDER');
+      expect(res.body).toContain('stopPrice');
+      expect(await portfolio()).toEqual(before);
+    });
+  });
+
+  it('refuses a stop when no quote can be had to judge it, and holds nothing', async () => {
+    const { app, provider } = await appFor();
+    const { place, portfolio } = await playerIn(app, 'stops-no-quote', table.cash);
+    expect((await place({ direction: 'buy', quantity: 10 })).statusCode).toBe(201);
+    const holds = async () => {
+      const p = await portfolio();
+      return { cash: p.cashBalance, reservedCash: p.reservedCash, reservedShares: p.holdings[0]?.reservedQuantity };
+    };
+    const before = await holds();
+    provider.setError('AAPL', 'PROVIDER_ERROR');
+
+    for (const order of [
+      { direction: 'buy', orderType: 'stop', stopPrice: 125 },
+      { direction: 'sell', orderType: 'stop', stopPrice: 80 },
+      { direction: 'buy', orderType: 'stop_limit', stopPrice: 125, limitPrice: 130 },
+    ]) {
+      const res = await place({ ...order, quantity: 1 });
+      expect(res.statusCode, res.body).toBe(422);
+      expect(res.json<{ code: string }>().code).toBe('INVALID_ORDER');
+    }
+    expect(await holds()).toEqual(before);
+  });
+
+  it('still rests a limit order when no quote can be had: it names its own price', async () => {
+    const { app, provider } = await appFor();
+    const { place } = await playerIn(app, 'limit-no-quote', table.cash);
+    provider.setError('AAPL', 'PROVIDER_ERROR');
+
+    const res = await place({ direction: 'buy', orderType: 'limit', limitPrice: 80, quantity: 1 });
+
+    expect(res.statusCode, res.body).toBe(202);
   });
 });

@@ -478,6 +478,7 @@ describe('cancelOpenOrder — working orders', () => {
       orderType: 'stop',
       timeInForce: 'gtc',
       stopPrice: 70,
+      referencePrice: 80,
     });
 
     await cancelOpenOrder(db, { gamePlayerId, tradeId: order!.id, reason: 'USER_CANCELLED' });
@@ -600,6 +601,7 @@ describe('sweepOpenOrders — stop', () => {
       orderType: 'stop',
       timeInForce: 'day',
       stopPrice: 100,
+      referencePrice: 110,
     });
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 92 });
@@ -624,6 +626,7 @@ describe('sweepOpenOrders — stop', () => {
       orderType: 'stop',
       timeInForce: 'day',
       stopPrice: 100,
+      referencePrice: 90,
     });
     expect(await getCash(db, gamePlayerId)).toBe(100);
     const provider = new MockStockProvider();
@@ -651,6 +654,7 @@ describe('sweepOpenOrders — stop_limit', () => {
       orderType: 'stop_limit',
       timeInForce: 'day',
       stopPrice: 100,
+      referencePrice: 110,
       limitPrice: 95,
     });
     const provider = new MockStockProvider();
@@ -689,6 +693,7 @@ describe('sweepOpenOrders — stop_limit', () => {
       orderType: 'stop_limit',
       timeInForce: 'gtc',
       stopPrice: 100,
+      referencePrice: 90,
       limitPrice: 105,
     });
     const provider = new MockStockProvider();
@@ -862,6 +867,7 @@ describe('sweepOpenOrders — sells of reserved shares', () => {
       orderType: 'stop',
       timeInForce: 'gtc',
       stopPrice: 40,
+      referencePrice: 50,
     });
 
   it('a partial fill leaves the rest of the holding, with nothing reserved', async () => {

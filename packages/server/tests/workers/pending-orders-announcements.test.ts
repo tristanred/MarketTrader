@@ -85,7 +85,7 @@ describe('runPendingOrdersTick — announcements', () => {
     });
     const [fillCancel] = await placeWorkingOrder(db, {
       gamePlayerId, symbol: 'ANND', direction: 'buy', quantity: 10,
-      orderType: 'stop', timeInForce: 'gtc', stopPrice: 100,
+      orderType: 'stop', timeInForce: 'gtc', stopPrice: 100, referencePrice: 90,
     });
 
     const provider = new MockStockProvider();

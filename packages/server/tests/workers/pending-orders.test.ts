@@ -124,6 +124,7 @@ describe('runPendingOrdersTick — every sell records the close', () => {
       orderType: 'stop',
       timeInForce: 'gtc',
       stopPrice: 90,
+      referencePrice: 100,
     });
     provider.setQuote('TKST', { price: 85 });
 

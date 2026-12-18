@@ -240,7 +240,7 @@ export function tradingRoutes(
         // Non-market orders are placed as resting working orders. The trigger
         // worker fills them when the price condition is met.
         if (orderType !== 'market') {
-          // Fetch a reference quote for stops (no limit ceiling) and brackets
+          // Fetch a reference quote for stops (whose stop is judged against it) and brackets
           // with a market entry. Best-effort: if it fails, the service will
           // throw INVALID_ORDER for cases that need it.
           let referencePrice: number | undefined;

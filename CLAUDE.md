@@ -149,11 +149,12 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   `CachedProvider.getQuotes` keys each quote by the symbol requested, never the upstream's spelling,
   so a caller can look up its own ticker.
 - **Clean up disconnected clients** — always remove sockets from broadcast lists on `close` and `error`
-- **Throttle a broadcast with `BroadcastThrottle`** (`ws/broadcast-throttle.ts`), never with a bare
-  "skip if the last one was recent" check. `leaderboard_update` is limited to one per game per
-  second, and the throttle's trailing run is what carries the last trade of a burst; dropping
-  requests inside the window leaves every client on standings that miss it.
-- **A pushed leaderboard goes into the game query** — `useGameSocket` writes `leaderboard_update`
+- **Never throttle a broadcast by dropping it** — a bare "skip if the last one was recent" check
+  loses the last trade of a burst, and every client then sits on standings that miss it.
+  `leaderboard_update` is limited to one per game per second by the `OrderAnnouncer`'s throttle
+  (*Who hears what*, below), which defers a refresh asked for inside the window to the window's end.
+  Ask it for a refresh (`announce`); do not broadcast a leaderboard from anywhere else.
+- **A pushed leaderboard goes into the game query** — `applyGameEvent` writes `leaderboard_update`
   into `gameKeys.detail(gameId)`, the copy every page renders from `useGame`. Do not park it in a
   store beside that query: nothing read the one that used to exist, and standings never moved.
 - **Auth on upgrade** — validate the JWT offered in `Sec-WebSocket-Protocol` at connection time, not

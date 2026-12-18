@@ -40,14 +40,14 @@ test.describe('While the market is closed', () => {
     await expect(openOrderRow(playerPage, 'AAPL')).toHaveCount(1);
     // 10 shares bought earlier, and 5 more paid for but not delivered.
     await expect(holdingRow(playerPage, 'AAPL')).toContainText('10 @ 180.00');
-    await expect(portfolioStat(playerPage, 'Cash')).toHaveText('$97,300.00');
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$97,300.00');
     await expect(portfolioStat(playerPage, 'Value')).toHaveText('$100,000.00');
 
     await world.setMarketState('REGULAR');
 
     await expect(holdingRow(playerPage, 'AAPL')).toContainText('15 @ 180.00', { timeout: 10_000 });
     await expect(panel(playerPage, /^Open Orders/)).toHaveCount(0);
-    await expect(portfolioStat(playerPage, 'Cash')).toHaveText('$97,300.00');
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$97,300.00');
   });
 
   test('a queued order fills at the opening price, not the one it was placed at', async ({
@@ -67,7 +67,7 @@ test.describe('While the market is closed', () => {
 
     // 10 at 180 and 5 at 170 average 176.67; the 50 saved comes back as cash.
     await expect(holdingRow(playerPage, 'AAPL')).toContainText('15 @ 176.67', { timeout: 10_000 });
-    await expect(portfolioStat(playerPage, 'Cash')).toHaveText('$97,350.00');
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$97,350.00');
   });
 
   test('a queued order can be cancelled, and its cash comes back', async ({
@@ -80,12 +80,12 @@ test.describe('While the market is closed', () => {
     await world.setMarketState('CLOSED');
     await playerPage.goto(`/games/${arena.id}`);
     await buyAtMarket(playerPage, 5);
-    await expect(portfolioStat(playerPage, 'Cash')).toHaveText('$97,300.00');
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$97,300.00');
 
     await openOrderRow(playerPage, 'AAPL').getByRole('button', { name: '✕ Cancel' }).click();
 
     await expect(panel(playerPage, /^Open Orders/)).toHaveCount(0);
-    await expect(portfolioStat(playerPage, 'Cash')).toHaveText('$98,200.00');
+    await expect(portfolioStat(playerPage, 'Available cash')).toHaveText('$98,200.00');
     // Opening the market now has nothing left to fill.
     await world.setMarketState('REGULAR');
     await playerPage.waitForTimeout(1_500);

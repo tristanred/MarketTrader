@@ -12,6 +12,13 @@ export interface DiscoverWorkerDeps {
   logger?: FastifyBaseLogger;
   /** Injectable clock for tests. */
   now?: () => Date;
+  /**
+   * Whether a regular session is in progress, which holds back the capture of
+   * market movers. Defaults to the NYSE calendar. A server running the mock
+   * market session answers from it, so its Discover data does not depend on
+   * the time of day the process happens to run.
+   */
+  isSessionOpen?: (now: Date) => boolean;
 }
 
 /**
@@ -25,7 +32,7 @@ export async function runDiscoverTick(deps: DiscoverWorkerDeps): Promise<void> {
   const now = deps.now?.() ?? new Date();
   const onError = (err: unknown, context: string) =>
     deps.logger?.warn({ err, context }, 'discover refresh step failed');
-  await refreshMarketMovers(deps.db, deps.provider, now, onError);
+  await refreshMarketMovers(deps.db, deps.provider, now, onError, deps.isSessionOpen);
   await refreshGamePicks(deps.db, deps.provider, now, onError);
   await pruneDiscover(deps.db, now);
 }

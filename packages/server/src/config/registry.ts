@@ -3,6 +3,7 @@ import type { ConfigCategory, ConfigKind } from '@markettrader/shared';
 import type { env, liveBootConfig } from '../env.js';
 import { validateCidrList } from '../limits/cidr.js';
 import {
+  VALID_LLM_PROVIDERS,
   VALID_MARKET_HOURS_MODES,
   VALID_MARKET_STATUS_PROVIDERS,
   VALID_NODE_ENVS,
@@ -177,6 +178,11 @@ export const CONFIG_REGISTRY = {
   OPENROUTER_API_KEY: {
     category: 'analysis', kind: 'string', secret: true, mutability: 'restart',
     description: 'OpenRouter API key. Unset turns stock analysis off and hides the Analyze button.',
+    restartReason: LLM_BOOT,
+  },
+  LLM_PROVIDER: {
+    category: 'analysis', kind: 'enum', options: VALID_LLM_PROVIDERS, mutability: 'restart',
+    description: 'LLM transport. mock is a scripted in-process client for the e2e suite, refused in production.',
     restartReason: LLM_BOOT,
   },
   ANALYSIS_MODEL: {

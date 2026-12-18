@@ -94,6 +94,17 @@ describe('StatusStrip', () => {
     expect(screen.queryByText(/DAY 1/)).not.toBeInTheDocument();
   });
 
+  it('says ENDED instead of a day count once the game is over', () => {
+    const { ui } = wrap(
+      <StatusStrip
+        gameContext={{ name: 'Friday Night', status: 'ended', dayCurrent: 14, dayTotal: 14, gameId: 'g1' }}
+      />,
+    );
+    render(ui);
+    expect(screen.getByText(/ENDED · Friday Night/)).toBeInTheDocument();
+    expect(screen.queryByText(/DAY 14/)).not.toBeInTheDocument();
+  });
+
   it('replaces the LIVE pill with RECONNECTING while a socket is backing off', () => {
     useConnectionStore.setState({ global: 'reconnecting' });
     const { ui } = wrap(<StatusStrip />);

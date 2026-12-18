@@ -3,7 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useGame } from '@/api/games';
 import { usePortfolio, useTradeHistory } from '@/api/trades';
 import { useGameSocket } from '@/hooks/useGameSocket';
-import { useHoldingsAtCost, useLiveTotalValue, usePositionView } from '@/hooks/usePositionView';
+import { usePositionView } from '@/hooks/usePositionView';
 import { useLiveStore } from '@/stores/liveStore';
 import { useWatchlists } from '@/api/watchlists';
 import { useWatchlistUiStore } from '@/stores/watchlistUiStore';
@@ -16,7 +16,7 @@ import {
 } from '@/contexts/SelectedSymbolContext';
 import {
   LeaderboardPanel,
-  PortfolioPanel,
+  LivePortfolioPanel,
   QuoteHeader,
   ChartPanel,
   OhlcStrip,
@@ -26,6 +26,7 @@ import {
   ActivityPanel,
   SymbolSearchPanel,
   GameStartBanner,
+  GameEndBanner,
 } from '@/components/game/arena';
 import { JoinGameCard } from '@/components/game/arena/JoinGameCard';
 import { OpenOrdersList } from '@/components/OpenOrdersList';
@@ -35,7 +36,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { canTradeIn } from '@/lib/positionView';
 import { ApiError } from '@/lib/api';
 import type { ActivityEvent } from '@/components/game/arena';
-import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
+import type { TradeDirection } from '@markettrader/shared';
 import {
   useActivityFeedStore,
   type AchievementActivityEvent,
@@ -296,6 +297,9 @@ function ArenaBody({
       {gameData.status === 'pending' ? (
         <GameStartBanner startDate={gameData.startDate} className="min-w-0 lg:col-span-3" />
       ) : null}
+      {gameData.status === 'ended' ? (
+        <GameEndBanner gameId={gameId} endDate={gameData.endDate} className="min-w-0 lg:col-span-3" />
+      ) : null}
       <aside className="flex min-w-0 flex-col gap-2">
         <LivePortfolioPanel
           portfolio={portfolioData}
@@ -359,33 +363,5 @@ function ArenaBody({
         onTradeSymbol={setSelectedSymbol}
       />
     </main>
-  );
-}
-
-/**
- * The player's portfolio totals, re-valued at live ticks. Its own component so
- * a tick re-renders this panel rather than the whole arena.
- */
-function LivePortfolioPanel({
-  portfolio,
-  portfolioObservedAt,
-  startingBalance,
-}: {
-  portfolio: PlayerPortfolio | undefined;
-  portfolioObservedAt: number;
-  startingBalance: number;
-}) {
-  const value = useLiveTotalValue(portfolio, portfolioObservedAt) ?? startingBalance;
-  const atCost = useHoldingsAtCost(portfolio);
-  const pnlPct = startingBalance > 0 ? ((value - startingBalance) / startingBalance) * 100 : 0;
-  return (
-    <PortfolioPanel
-      value={value}
-      pnlPct={pnlPct}
-      cash={portfolio?.cashBalance ?? 0}
-      // Day P&L not available from server yet.
-      dayPnl={0}
-      carriesAtCost={atCost > 0}
-    />
   );
 }

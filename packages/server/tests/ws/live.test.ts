@@ -190,3 +190,53 @@ describe('GET /games/:id/live (WebSocket)', () => {
     await waitForClose(ws);
   });
 });
+
+describe('leaderboard_update after a burst of trades', () => {
+  const THROTTLE_MS = 300;
+  let app: FastifyInstance;
+  let port: number;
+  let token: string;
+  let gameId: string;
+
+  beforeAll(async () => {
+    const provider = new MockStockProvider();
+    provider.setQuote('AAPL', { price: 150 });
+    const db = await createTestDb();
+    app = await buildApp({ db, provider, logger: false, disableBackgroundWork: true, limits: { disabled: true }, leaderboardThrottleMs: THROTTLE_MS });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    port = (app.server.address() as AddressInfo).port;
+    ({ token } = await registerUser(app, 'wsburst1'));
+    ({ id: gameId } = await createActiveGame(app, token));
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('still broadcasts the standings left by the last trade', async () => {
+    const ws = connectWs(port, gameId, token);
+    await waitForOpen(ws);
+    const updates: Array<Array<{ cashBalance: number }>> = [];
+    ws.on('message', (data: Buffer) => {
+      const msg = JSON.parse(data.toString()) as { event: string; data: Array<{ cashBalance: number }> };
+      if (msg.event === 'leaderboard_update') updates.push(msg.data);
+    });
+
+    const buy = () =>
+      app.inject({
+        method: 'POST',
+        url: `/games/${gameId}/trades`,
+        headers: { Authorization: `Bearer ${token}` },
+        payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
+      });
+    expect((await buy()).statusCode).toBe(201);
+    expect((await buy()).statusCode).toBe(201);
+
+    await expect.poll(() => updates.length, { timeout: THROTTLE_MS * 10 }).toBe(2);
+    // Two shares at 150 out of 10,000: the second trade is in the last frame.
+    expect(updates[1]![0]!.cashBalance).toBe(9_700);
+
+    ws.close();
+    await waitForClose(ws);
+  });
+});

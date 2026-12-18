@@ -69,7 +69,7 @@ async function isOrderOpen(tx: Db | HoldingsTx, tradeId: string): Promise<boolea
  * every path: the player's cash row, then the holding, then an existing
  * `trades` row — so releaseOrderHold and settleFill come before the guarded
  * flip of the order's status. reserveForOrder comes right after the insert of
- * a new order, whose row no other transaction can see until commit (ADR-021).
+ * a new order, whose row no other transaction can see until commit (ADR-022).
  */
 
 /** An order just inserted, as `.returning()` gave it back, as far as its reservation is concerned. */

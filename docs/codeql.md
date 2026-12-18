@@ -116,8 +116,8 @@ results. Re-run the whole pack and update this table when a change moves a count
 
 | Query id | Invariant | Status |
 |---|---|---|
-| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions. Allowlisted: the two named absolute writes in `services/cash.ts`, each only for its own parameter written as passed — `setCashBalance` (`value`) and `resetGameCash` (`startingBalance`) — and the one-time reserved-quantity conversion | Holds (re-run with ADR-021; the pack before it reported 3 on the same code paths: the admin price edit, the admin cash route and `GameLifecycle.reset`) |
-| `cash-write-outside-cash-module` | Every update of `gamePlayers.cashBalance` is in `services/cash.ts` (ADR-021); a seat's first balance is an insert and not covered | Holds |
+| `absolute-balance-write` | `cashBalance`/`quantity`/`reservedQuantity` updates are relative `sql` expressions. Allowlisted: the two named absolute writes in `services/cash.ts`, each only for its own parameter written as passed — `setCashBalance` (`value`) and `resetGameCash` (`startingBalance`) — and the one-time reserved-quantity conversion | Holds (re-run with ADR-022; the pack before it reported 3 on the same code paths: the admin price edit, the admin cash route and `GameLifecycle.reset`) |
+| `cash-write-outside-cash-module` | Every update of `gamePlayers.cashBalance` is in `services/cash.ts` (ADR-022); a seat's first balance is an insert and not covered | Holds |
 | `balance-write-outside-transaction` | Cash/holding writes run on a transaction handle | Holds (the creator seat is inserted in the game's transaction, in `GameLifecycle.create`) |
 | `open-order-cap-missing` | Working/pending inserts sit behind `assertOpenOrderCapacity` (the resolved `openOrders` limit) | Holds |
 | `direct-pending-cancel` | No update flips an open (pending or working) trade to `cancelled` outside `services/order-lifecycle.ts` (whose `cancelOpenOrder` releases cash *and* shares and cascades to bracket legs) and `services/open-order.ts` (the OCO sibling cancel; legs hold nothing) | Holds |

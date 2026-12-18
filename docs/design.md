@@ -59,9 +59,11 @@ fills at or better:
 With no market price, an order whose price column reads "the quote" has nothing to be sized or
 estimated from: a market buy or market-entry bracket buy offers Max 0 and cannot be submitted, a
 market-entry bracket sell cannot be submitted (its exits have nothing to be judged against), and
-a market or stop sell is still sized from its shares but shows no figure. Every other order is
+a market sell is still sized from its shares but shows no figure, and a stop or stop-limit is
+sized (a buy at the price typed, a sell from its shares) but cannot be submitted: its stop has
+nothing to be judged against (below). A limit order and a limit-entry bracket are
 sized, totalled and submittable from the price the player typed, exactly as with a quote, since the
-server reserves it there without one; only what needs the market price is withheld — the
+server reserves them there without one; only what needs the market price is withheld — the
 positions' Value, the allocation bar and the distance of a typed price from the last price. A cost
 basis is never used in place of the quote. The dialog's REST quote query is skipped only while the
 game socket is live and has ticked the symbol; in any other socket state it polls, so a tick kept
@@ -75,7 +77,15 @@ at: take profit above the entry and stop loss below it on a buy, the reverse on 
 exit fires the moment the entry fills. The server refuses a breach with 400 when the entry limit is
 in the request (the route's Zod schema) and 422 `INVALID_ORDER` against the quote
 (`validateWorkingOrderShape`), and refuses a market-entry bracket it cannot quote; the same file's
-`bracketExits` table holds both sides to that rule. A market order is
+`bracketExits` table holds both sides to that rule. A stop or stop-limit's stop is judged against
+the quote in the same way: a buy stop must be above it and a sell stop below it. One at or past the
+quote is already crossed, so the next sweep would fire it as a market order at a price the player
+did not choose (a buy could then be cancelled for insufficient funds). The ticket flags the field
+and starts a new stop 5% past the quote on the side it may rest; the server refuses with 422
+`INVALID_ORDER` (`stopPriceIssue` in `services/working-order.ts`), and refuses a stop it cannot
+quote. The `stopPrices` table holds both sides to it. A plain limit order is not judged this way:
+one already through the market fills on the next sweep at the quote, which is at its limit or
+better. A market order is
 sent without a term. The confirmation is built from the response alone: a fill at the price and
 quantity the server filled, a resting order at the prices it stored, a queued order with the cash
 it held.
@@ -626,6 +636,8 @@ Every game-socket event about an order, a trade, a player's account or the stand
 | `achievement_unlocked` | the whole game | an unlock |
 
 `GameClientRegistry.broadcast` accepts only `WsGameWideEvent` (`leaderboard_update`, `achievement_unlocked`), so a private event cannot be broadcast by mistake. Placing, triggering or cancelling an order sends no `leaderboard_update`: nothing on the board moves.
+
+Achievement unlocks stay public on purpose (decided 2026-12-18). Some follow from a trade (a large one, an all-in one), but an unlock names no symbol, price or quantity, and the activity feed every player sees is built on them.
 
 **The leaderboard payload.** Each `LeaderboardEntry` carries `rank`, `playerId`, `gamePlayerId`, `username`, `cashBalance` and `totalValue`. `cashBalance` includes the cash the player's open buy orders hold, so it never moves when an order is placed or cancelled — a figure net of reservations would show every rival the order's price × quantity. The standings table shows it as "Cash"; the player's own portfolio panel shows the portfolio's `cashBalance`, net of what open buys hold, as "Available cash", so the two figures never sit under the same word. `totalValue` is that cash plus the market value of every share owned, open sells' shares included.
 

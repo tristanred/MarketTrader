@@ -3,6 +3,7 @@ import { test, expect, type UserSession, type Game } from '../fixtures/base';
 import { priceOf } from '../fixtures/mock-prices';
 import {
   holdingRow,
+  openOrderRow,
   openTrade,
   panel,
   portfolioStat,
@@ -149,6 +150,40 @@ test.describe('Trade dialog', () => {
     await dialog.price('Stop price').fill('0');
     await expect(dialog.root.getByText('Must be greater than 0')).toBeVisible();
     await expect(dialog.submit('Buy 1 AAPL')).toBeDisabled();
+  });
+
+  test('a stop must sit where it can rest: above the price for a buy, below it for a sell', async ({
+    placeOrder,
+  }) => {
+    const dialog = await openTrade(page, 'BUY');
+    await dialog.typePill('Stop').click();
+    // A new stop starts 5% past the 180 quote, on the side it may rest.
+    await expect(dialog.price('Stop price')).toHaveValue('189.00');
+    await expect(dialog.submit('Buy 1 AAPL')).toBeEnabled();
+
+    // Below the market a buy stop is already crossed: it would fire at once.
+    await dialog.price('Stop price').fill('170');
+    await expect(dialog.root.getByText('Must be above the current price')).toBeVisible();
+    await expect(dialog.submit('Buy 1 AAPL')).toBeDisabled();
+    await dialog.price('Stop price').fill('180');
+    await expect(dialog.root.getByText('Must be above the current price')).toBeVisible();
+
+    await dialog.price('Stop price').fill('190');
+    await expect(dialog.root.getByText('Must be above the current price')).toHaveCount(0);
+    await dialog.submit('Buy 1 AAPL').click();
+    await expect(toast(page, 'Buy 1 AAPL placed')).toContainText('Stop $190.00');
+    await expect(openOrderRow(page, 'AAPL')).toContainText('Stop $190.00');
+
+    // The mirror for a sell, which needs shares to hold.
+    await placeOrder(player, game.id, { symbol: 'AAPL', direction: 'buy', quantity: 5 });
+    await expect(holdingRow(page, 'AAPL')).toContainText('5 @');
+    const sell = await openTrade(page, 'SELL');
+    await sell.typePill('Stop').click();
+    await sell.price('Stop price').fill('190');
+    await expect(sell.root.getByText('Must be below the current price')).toBeVisible();
+    await expect(sell.submit('Sell 1 AAPL')).toBeDisabled();
+    await sell.price('Stop price').fill('170');
+    await expect(sell.submit('Sell 1 AAPL')).toBeEnabled();
   });
 
   test('a bracket needs its take profit above the price it enters at, and its stop loss below', async () => {

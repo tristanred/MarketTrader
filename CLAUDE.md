@@ -568,7 +568,9 @@ needs a spec there, in the same PR.
    for both: `cancelOpenOrder`, the pending-orders sweep (`sweepOpenOrders`), expiry and the
    game-end cancel live in `services/order-lifecycle.ts`, and "open" is defined once, in
    `services/open-order.ts` (`orderIsOpen`) — never spell `['pending', 'working']` again.
-   A bracket leg's fill cancels its sibling inside the fill's transaction, whoever fills it
+   A bracket leg's fill cancels its sibling inside the fill's transaction, whoever fills it.
+   A stop or stop-limit is placed only where it can rest: a buy stop above the quote, a sell stop
+   below it (422 `INVALID_ORDER` otherwise, and when there is no quote to judge it against)
 2. No short selling — players can only sell shares they own
 3. No fractional shares — quantity must be a positive integer ≥ 1
 4. Buy requires `quantity × price ≤ cashBalance`

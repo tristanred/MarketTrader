@@ -107,7 +107,9 @@ describe('POST /games/:id/trades — MARKET_HOURS_MODE=pending', () => {
     expect(res.statusCode).toBe(202);
     const body = res.json<{
       pending: { symbol: string; quantity: number; reservedPrice: number; reservedCash: number };
+      waitingFor: string;
     }>();
+    expect(body.waitingFor).toBe('market_open');
     expect(body.pending.symbol).toBe('AAPL');
     expect(body.pending.quantity).toBe(3);
     expect(body.pending.reservedPrice).toBe(100);
@@ -368,7 +370,9 @@ describe('extended-hours fills need a price printed in the open session', () => 
     const res = await buy();
 
     expect(res.statusCode).toBe(202);
-    expect(res.json<{ pending?: { reservedPrice: number } }>().pending?.reservedPrice).toBe(100);
+    const body = res.json<{ pending?: { reservedPrice: number }; waitingFor?: string }>();
+    expect(body.pending?.reservedPrice).toBe(100);
+    expect(body.waitingFor).toBe('session_price');
   });
 
   it('rejects with NO_SESSION_PRICE when queueing is disabled', async () => {

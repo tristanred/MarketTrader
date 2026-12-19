@@ -17,7 +17,7 @@ import { reservePendingTrade, listPendingTrades } from '../services/pending-trad
 import { bracketExitIssues, placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
 import { cancelledOrders, cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
-import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
+import type { PendingWait, PlayerPortfolio, TradeDirection } from '@markettrader/shared';
 import type { OrderAnnouncer } from '../services/order-announcer.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import type { Limits } from '../limits/index.js';
@@ -366,7 +366,8 @@ export function tradingRoutes(
               openOrderLimit,
             });
             await announcer.announce({ kind: 'placed', gamePlayerId: gamePlayer.id, orders: [pending] });
-            return reply.status(202).send({ pending });
+            const waitingFor: PendingWait = closedCode === 'NO_SESSION_PRICE' ? 'session_price' : 'market_open';
+            return reply.status(202).send({ pending, waitingFor });
           } catch (err) {
             if (err instanceof TradeError) {
               return reply.status(422).send({ code: err.code, message: err.message });

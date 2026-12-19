@@ -3,7 +3,6 @@ import {
   isLiveTick,
   isTradingOpen,
   marketSessionLabel,
-  queuedOrderNote,
 } from '@/lib/marketSession';
 
 describe('marketSessionLabel', () => {
@@ -55,26 +54,5 @@ describe('isLiveTick', () => {
   it('drops every tick while trading is closed', () => {
     expect(isLiveTick('POST', { state: 'POST', tradingOpen: false })).toBe(false);
     expect(isLiveTick('REGULAR', undefined)).toBe(false);
-  });
-});
-
-describe('queuedOrderNote', () => {
-  it('says the order waits for the open when the market is closed', () => {
-    expect(queuedOrderNote('AAPL', { state: 'CLOSED', tradingOpen: false })).toBe(
-      'Order will execute at next market open',
-    );
-    expect(queuedOrderNote('AAPL', undefined)).toBe('Order will execute at next market open');
-  });
-
-  it('says the order waits for a trade when a session is open but the stock has not traded in it', () => {
-    expect(queuedOrderNote('AAPL', { state: 'POST', tradingOpen: true })).toBe(
-      'AAPL has not traded after hours yet. Order will execute when it does',
-    );
-    expect(queuedOrderNote('AAPL', { state: 'OVERNIGHT', tradingOpen: true })).toBe(
-      'AAPL has not traded overnight yet. Order will execute when it does',
-    );
-    expect(queuedOrderNote('AAPL', { state: 'PRE', tradingOpen: true })).toBe(
-      'AAPL has not traded pre-market yet. Order will execute when it does',
-    );
   });
 });

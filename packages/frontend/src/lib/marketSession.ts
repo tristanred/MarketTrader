@@ -47,19 +47,3 @@ export function isLiveTick(
 ): boolean {
   return isTradingOpen(status) && (tickSession ?? 'REGULAR') === status?.state;
 }
-
-const SESSION_PHRASES: Partial<Record<MarketState, string>> = {
-  PRE: 'pre-market',
-  POST: 'after hours',
-  OVERNIGHT: 'overnight',
-};
-
-/**
- * Why a market order was queued instead of filled, for the confirmation toast:
- * the market is closed, or a session is open but `symbol` has no price in it yet.
- */
-export function queuedOrderNote(symbol: string, status: MarketStatusView | undefined): string {
-  const phrase = status && isTradingOpen(status) ? SESSION_PHRASES[status.state] : undefined;
-  if (!phrase) return 'Order will execute at next market open';
-  return `${symbol} has not traded ${phrase} yet. Order will execute when it does`;
-}

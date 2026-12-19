@@ -4,6 +4,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { applyGameEvent, type GameEvent } from '@/api/game-events';
 import type {
   PendingTrade,
+  PendingWait,
   PlaceTradeRequest,
   PlayerPortfolio,
   Trade,
@@ -68,6 +69,8 @@ export interface PlaceTradeExecuted {
 export interface PlaceTradePending {
   kind: 'pending';
   pending: PendingTrade;
+  /** Why it was queued. Absent from a server that predates extended sessions: the market was closed. */
+  waitingFor?: PendingWait;
 }
 
 /**
@@ -94,11 +97,11 @@ export type PlaceTradeResponse =
  */
 async function placeTradeRaw(gameId: string, body: PlaceTradeRequest): Promise<PlaceTradeResponse> {
   const res = await apiFetchWithStatus<
-    Omit<PlaceTradeExecuted, 'kind'> | { pending: PendingTrade } | { orders: WorkingOrder[] }
+    Omit<PlaceTradeExecuted, 'kind'> | Omit<PlaceTradePending, 'kind'> | { orders: WorkingOrder[] }
   >(`/games/${gameId}/trades`, { method: 'POST', body });
   if (res.status === 201 && 'trade' in res.data) return { kind: 'executed', ...res.data };
   if (res.status === 202 && 'orders' in res.data) return { kind: 'working', orders: res.data.orders };
-  if (res.status === 202 && 'pending' in res.data) return { kind: 'pending', pending: res.data.pending };
+  if (res.status === 202 && 'pending' in res.data) return { kind: 'pending', ...res.data };
   throw new ApiError(res.status, res.data, `${res.status} unexpected trade response`);
 }
 

@@ -445,7 +445,8 @@ function restingPrices(order: WorkingOrder, isBracketEntry: boolean): string {
 /**
  * The toast for a placed order, from what the server answered: a fill at the
  * price and quantity it filled, a resting order at the prices it stored, or a
- * queued order with the cash it held. A quote is never presented as a fill.
+ * queued order with the cash it held and what it waits for. A quote is never
+ * presented as a fill.
  */
 export function describeOutcome(
   result: PlaceTradeResponse,
@@ -454,8 +455,12 @@ export function describeOutcome(
   const verb = order.direction === 'buy' ? 'Buy' : 'Sell';
   if (result.kind === 'pending') {
     const { pending } = result;
-    const title = `${verb} ${pending.quantity} ${pending.symbol} queued for the open`;
-    const opens = 'Fills at the next market open.';
+    // A session is open, but the stock has no price in it yet to fill at.
+    const untraded = result.waitingFor === 'session_price';
+    const title = `${verb} ${pending.quantity} ${pending.symbol} queued${untraded ? '' : ' for the open'}`;
+    const opens = untraded
+      ? `${pending.symbol} has not traded in this session yet. Fills when it does.`
+      : 'Fills at the next market open.';
     return pending.reservedCash === null
       ? { title, description: opens }
       : {

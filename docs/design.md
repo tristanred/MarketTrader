@@ -687,7 +687,8 @@ US exchanges trade 23 hours a day, five days a week (ADR-023). In Eastern Time:
 | Pause, weekend, holiday | 20:00–21:00; Fri 20:00 to Sun 21:00 | `CLOSED` | never |
 
 `sessionWindowAt` (`services/market-calendar.ts`) is the one schedule. The market status asks it
-first and asks Yahoo or Alpaca only inside the 04:00–20:00 trading day (`ScheduledMarketStatus`).
+first and asks Yahoo or Alpaca only inside the 04:00–20:00 trading day (`ScheduledMarketStatus`),
+and says when the running session began (`sessionStart`).
 `GET /market/status` returns the state plus `tradingOpen`, the two options applied to it. Both
 options are live and default to off, so by default only the regular session is open.
 
@@ -695,8 +696,12 @@ A quote says when and in which session its price was printed (`priceAt`, `priceS
 the regular session an order fills only at a price printed in the session that is open. If the
 stock has not traded in it yet, a market order is queued (`MARKET_HOURS_MODE=pending`) or refused
 with `409 NO_SESSION_PRICE` (`disabled`), and queued and resting orders wait for a later worker
-tick. With extended hours on, holdings are valued at those session prices too; night prices are
-used only when the night option is on as well.
+tick. The `202` answer to a queued order says which it was (`waitingFor`: `market_open` or
+`session_price`), and the toast repeats it. With extended hours on, holdings are valued at those
+session prices too; night prices are used only when the night option is on as well.
+
+The night option stays off on Yahoo: as of 2026-12-18 Yahoo publishes no night prices, so no night
+order could fill (ADR-023). Night trading needs a second price source first.
 
 The status pill names the session (`MARKET OPEN`, `PRE-MARKET`, `AFTER HOURS`, `NIGHT SESSION`,
 `MARKET CLOSED`) and its dot pulses while `tradingOpen` is true. The quote view tags a price from

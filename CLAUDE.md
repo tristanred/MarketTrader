@@ -538,6 +538,9 @@ needs a spec there, in the same PR.
   the e2e server. Use `world.setPrice` / `world.setMarketState` / `world.queueAnalysis` and
   `serverConfig.set(KEY, value)` from `e2e/fixtures/base.ts`. All four undo themselves after the
   test, so never reset them by hand and never leave state for the next spec.
+  `world.setMarketState` starts the session at that moment, and `world.setPrice(symbol, price,
+  'REGULAR')` names the session a price was printed in: that is how a spec shows an order waiting
+  for its stock to trade after hours. A price set without a session reads as just printed.
 - **Use the locators in `e2e/fixtures/arena.ts`** (`panel`, `holdingRow`, `tradeDialog`, `toast`,
   ...) and add to them, so a markup change is fixed in one place. Prefer roles and accessible
   names. `toast()` exists because a toast behind an open dialog is `aria-hidden`.
@@ -571,7 +574,9 @@ needs a spec there, in the same PR.
    Outside the regular session a fill needs a price printed in the session that is open
    (`hasSessionPrice`, `services/trading-hours.ts`): never fill a pre-market, after-hours or night
    order at the last regular close. One schedule decides the session — `sessionWindowAt` in
-   `services/market-calendar.ts` (ADR-023); do not add a second clock.
+   `services/market-calendar.ts` (ADR-023); do not add a second clock. The gate takes the session's
+   start from the market status (`sessionStart`), never from the clock. `MARKET_HOURS_INCLUDE_OVERNIGHT`
+   stays off while the price source has no night prices (Yahoo has none)
    A bracket leg's fill cancels its sibling inside the fill's transaction, whoever fills it.
    A stop or stop-limit is placed only where it can rest: a buy stop above the quote, a sell stop
    below it (422 `INVALID_ORDER` otherwise, and when there is no quote to judge it against)

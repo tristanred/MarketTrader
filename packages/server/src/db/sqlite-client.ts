@@ -39,13 +39,10 @@ export interface SqliteClientOptions {
 }
 
 /**
- * Opens a libsql client on a local SQLite database that closes every connection it opens.
- * Each transaction runs on a connection of its own, closed when it commits or rolls back;
- * everything else runs on the client's own connection. Foreign keys are enforced on all of
- * them. `url` is a file or a shared-cache in-memory database (`file::memory:?cache=shared`).
- *
- * @throws RangeError for a private in-memory database, which a transaction's connection
- *   could not open, or a `busyTimeoutMs` that is not a whole number of ms ≥ 0.
+ * Opens a libsql client on a local SQLite database (a file, or `file::memory:?cache=shared`)
+ * that closes every connection it opens: each transaction runs on a connection of its own,
+ * closed when it settles. Foreign keys are enforced on all of them (ADR-023).
+ * @throws RangeError for a private in-memory database, or a `busyTimeoutMs` that is not a whole number ≥ 0.
  */
 export async function createSqliteClient(url: string, options: SqliteClientOptions = {}): Promise<Client> {
   const busyTimeoutMs = options.busyTimeoutMs ?? 0;
@@ -53,27 +50,26 @@ export async function createSqliteClient(url: string, options: SqliteClientOptio
     throw new RangeError(`busyTimeoutMs must be a whole number of ms ≥ 0, got ${busyTimeoutMs}`);
   }
   if (url.includes(':memory:') && !url.includes('cache=shared')) {
-    throw new RangeError(`An in-memory database must be shared between connections (file::memory:?cache=shared), got ${url}`);
+    // A transaction's connection would open a different, empty database.
+    throw new RangeError(`An in-memory database must be file::memory:?cache=shared, got ${url}`);
   }
   const own = createClient({ url });
   await own.execute(FOREIGN_KEYS_ON);
   return new SqliteClient(url, busyTimeoutMs, own);
 }
 
-/**
- * Why this exists rather than the driver's own client:
- *
- * `@libsql/client` 0.14 runs a transaction on the client's connection, detaches it, and never
- * closes it — not on commit, not on `client.close()`. It stays open until it is garbage
- * collected, and on Windows the native library sometimes kills the process with an access
- * violation when the collector finalizes connections that were never closed.
- *
- * libsql's local client is synchronous: a statement runs inside the call to `execute`, before
- * the promise is returned. Two things here rest on that. A statement that waits for a lock
- * blocks the event loop, so waiting for a lock that this process holds can only end in
- * `SQLITE_BUSY`, after freezing the server for the whole timeout. And statements issued one
- * after another with no `await` between them run with nothing of this process in between.
- */
+// Why this exists rather than the driver's own client:
+//
+// `@libsql/client` 0.14 runs a transaction on the client's connection, detaches it, and never
+// closes it: not on commit, not on `client.close()`. It stays open until it is garbage
+// collected, and on Windows the native library sometimes kills the process with an access
+// violation when the collector finalizes connections that were never closed.
+//
+// libsql's local client is synchronous: a statement runs inside the call to `execute`, before
+// the promise is returned. Two things here rest on that. A statement that waits for a lock
+// blocks the event loop, so waiting for a lock that this process holds can only end in
+// `SQLITE_BUSY`, after freezing the server for the whole timeout. And statements issued one
+// after another with no `await` between them run with nothing of this process in between.
 class SqliteClient implements Client {
   readonly protocol = 'file';
   closed = false;

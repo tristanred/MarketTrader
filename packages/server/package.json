@@ -5,7 +5,7 @@
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
-    "dev": "tsx watch --env-file=../../.env src/index.ts",
+    "dev": "node ../../scripts/dev-server.mjs watch --env-file=../../.env src/index.ts",
     "build": "tsup",
     "start": "node dist/index.js",
     "test": "vitest run",

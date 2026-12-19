@@ -607,11 +607,15 @@ pnpm bench --compare main       # ... and show a later run against it. Same flag
 pnpm bench:smoke                # what CI runs: everything once, no timings compared
 ```
 
-- **Seed in a file-level `beforeAll`.** Vitest's bench runner does not run a hook declared inside
-  a `describe`; the benchmark then throws on an undefined fixture, on every iteration.
-- **A benchmark that throws is not a failed run to Vitest**: it prints an empty row and exits 0.
-  `scripts/bench.mjs` fails on any benchmark without samples, so run through `pnpm bench`, not
-  `vitest bench` directly, when the exit code matters.
+- **Seed in a file-level `beforeAll`**, once for the file's one database; `describe` only groups
+  rows. (Vitest 4 ran no hook declared inside a `describe`. Vitest 5 does, as a row is a test.)
+- **A row is `bench(name, fn, benchOptions())` from the package's own helper**
+  (`bench/helpers/bench.ts`, `frontend/bench/bench.ts`), never Vitest's `bench` fixture used
+  directly. In Vitest 5 a benchmark runs inside a test; the helper is that test, so a row that
+  throws fails the run. It also makes tinybench's "is this function async?" call itself, awaited:
+  tinybench 6 makes it without waiting, and the stray call overlaps the timed ones (two write
+  transactions: `SQLITE_BUSY`). `scripts/bench.mjs` fails a test in a bench file that timed
+  nothing, and prints the `--compare` table — Vitest 5 has no compare mode.
 - **Never time a refusal.** A DB or HTTP benchmark checks its result and throws (`injectOk` takes
   the expected status); a load scenario fails on any error or non-2xx response. A route that
   starts answering 4xx is otherwise reported as a speed-up.

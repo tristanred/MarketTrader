@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import WebSocket from 'ws';
 import { WS_AUTH_SUBPROTOCOL } from '../../../src/ws/subprotocol.js';
+import { send } from '../http.js';
 import type { LoadContext, Scenario } from '../scenario.js';
 
 const OPEN_WAVE = 25;
@@ -217,13 +218,13 @@ const wsLeaderboardFanout: Scenario = {
         await sleep(PAST_LEADERBOARD_THROTTLE_MS);
         forget(sockets);
         const sent = performance.now();
-        const response = await fetch(`${ctx.baseUrl}/games/${ctx.world.gameId}/trades`, {
+        const reply = await send(`${ctx.baseUrl}/games/${ctx.world.gameId}/trades`, {
           method: 'POST',
-          headers: { authorization: trader.authorization, 'content-type': 'application/json' },
-          body: JSON.stringify({ symbol: 'AAPL', direction: 'buy', quantity: 1 }),
+          headers: { authorization: trader.authorization },
+          json: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
         });
         tradeMs.push(performance.now() - sent);
-        if (response.status !== 201) throw new Error(`market buy: expected 201, got ${response.status} ${await response.text()}`);
+        if (reply.status !== 201) throw new Error(`market buy: expected 201, got ${reply.status} ${reply.body}`);
 
         await everySocketHears(sockets, 'leaderboard_update', 1, LEADERBOARD_TIMEOUT_MS);
         const at = sockets.map((s) => (s.arrivals.get('leaderboard_update')?.[0] ?? Number.NaN) - sent);

@@ -173,11 +173,14 @@ catching.
 ## Known limits
 
 - **One machine, one process each.** The load client and the server share the machine's cores.
-- **SQLite on Windows before ADR-023.** `@libsql/client` 0.14 leaves a transaction's connection
-  for the garbage collector, and the native library can then crash the process. A bench worker
-  may die after printing its results, the load seeding process usually dies while exiting (the
-  runner checks the manifest it writes instead, and says so), and the server itself may die under
-  a long write scenario, which the runner reports as that scenario's failure.
+- **A baseline from before ADR-023, on Windows.** The old SQLite client left a transaction's
+  connection for the garbage collector, and the native library could then crash the process. Against
+  such a build a bench worker may die (usually after printing its results, and reliably in a file
+  that seeds thousands of transactions), and the load seeding process dies while exiting; the
+  runner reads the manifest that process writes instead of its exit code, and says so.
+- **The load client does not use `fetch`.** On Windows under Node 26 a `fetch` that reuses an idle
+  connection can wait tens of seconds before the request is sent, which reads as server latency.
+  Requests outside autocannon go through `bench/load/http.ts` (`node:http`).
 - **Vitest's bench mode is experimental.** A Vitest upgrade needs `pnpm bench:smoke` first.
 - **Two concurrent `pnpm bench` runs overwrite each other's `…-last.json`**, and one may then be
   failed for the other's rows. Give each a `--save` label.

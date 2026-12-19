@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { World, WorldSpec } from '../helpers/seed.js';
+import { send } from './http.js';
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const HEALTH_TIMEOUT_MS = 60_000;
@@ -66,8 +67,9 @@ const runTs = (script: string, ...args: string[]) => ['--import', 'tsx', script,
 /**
  * Seeds the database `env` names and returns what was created. The child writes
  * that to `manifestFile` once it has closed the database, so the file is the
- * proof the work is complete. Its exit code is not: `@libsql/client` 0.14 can
- * crash a process on Windows while it exits, after everything is committed.
+ * proof the work is complete; a child that dies after writing it (the database
+ * client before ADR-023 could crash a process on Windows while it exited) is
+ * reported and the run goes on.
  */
 function seed(env: NodeJS.ProcessEnv, spec: WorldSpec, manifestFile: string): World {
   const result = spawnSync(process.execPath, runTs('bench/load/seed-db.ts', JSON.stringify(spec), manifestFile), {
@@ -90,8 +92,7 @@ async function waitForHealth(baseUrl: string, child: ChildProcess, output: () =>
   while (Date.now() < deadline) {
     if (child.exitCode !== null) throw new Error(`server exited with ${child.exitCode} before it was healthy:\n${output()}`);
     try {
-      const response = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(2_000) });
-      if (response.ok) return;
+      if ((await send(`${baseUrl}/health`, { timeoutMs: 2_000 })).status === 200) return;
     } catch {
       // Not listening yet.
     }

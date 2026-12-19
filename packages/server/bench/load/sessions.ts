@@ -1,4 +1,5 @@
 import type { SeededPlayer, World } from '../helpers/seed.js';
+import { sendOk } from './http.js';
 
 const STALE_AFTER_MS = 8 * 60_000;
 const WATCHLIST_SYMBOLS = 10;
@@ -15,33 +16,20 @@ export interface Session extends SeededPlayer {
   issuedAt: number;
 }
 
-async function expectStatus(response: Response, expected: number, what: string): Promise<void> {
-  if (response.status !== expected) {
-    throw new Error(`${what}: expected ${expected}, got ${response.status} ${(await response.text()).slice(0, 200)}`);
-  }
-}
-
 async function login(baseUrl: string, username: string, password: string): Promise<{ token: string; refreshCookie: string }> {
-  const response = await fetch(`${baseUrl}/auth/login`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  await expectStatus(response, 200, `login ${username}`);
-  const { token } = (await response.json()) as { token: string };
-  const cookie = response.headers.getSetCookie().find((c) => c.startsWith('refreshToken='));
+  const reply = await sendOk(`${baseUrl}/auth/login`, 200, { method: 'POST', json: { username, password } });
+  const { token } = JSON.parse(reply.body) as { token: string };
+  const cookie = reply.headers['set-cookie']?.find((c) => c.startsWith('refreshToken='));
   if (!cookie) throw new Error(`login ${username}: no refresh cookie`);
   return { token, refreshCookie: cookie.split(';')[0] ?? '' };
 }
 
 async function createWatchlist(baseUrl: string, authorization: string, symbols: readonly string[]): Promise<string> {
-  const headers = { authorization, 'content-type': 'application/json' };
-  const created = await fetch(`${baseUrl}/watchlists`, { method: 'POST', headers, body: JSON.stringify({ name: 'load' }) });
-  await expectStatus(created, 201, 'create watchlist');
-  const { id } = (await created.json()) as { id: string };
+  const headers = { authorization };
+  const created = await sendOk(`${baseUrl}/watchlists`, 201, { method: 'POST', headers, json: { name: 'load' } });
+  const { id } = JSON.parse(created.body) as { id: string };
   for (const symbol of symbols) {
-    const added = await fetch(`${baseUrl}/watchlists/${id}/items`, { method: 'POST', headers, body: JSON.stringify({ symbol }) });
-    await expectStatus(added, 200, `watch ${symbol}`);
+    await sendOk(`${baseUrl}/watchlists/${id}/items`, 200, { method: 'POST', headers, json: { symbol } });
   }
   return id;
 }

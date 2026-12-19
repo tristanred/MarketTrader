@@ -15,9 +15,6 @@ const TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 500;
 
 // A database file of its own, as a developer's run has, deleted afterwards.
-// Not `:memory:`: libsql leaves each transaction's connection to the garbage
-// collector, and a shared in-memory database is gone once the last of them is
-// collected, so a booting server can find its tables missing.
 const databaseDir = mkdtempSync(path.join(os.tmpdir(), 'markettrader-smoke-'));
 
 const child = spawn('pnpm dev', {

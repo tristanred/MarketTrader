@@ -13,10 +13,10 @@ import * as sqliteSchema from './schema.sqlite.js';
 type AppDb = LibSQLDatabase<typeof sqliteSchema>;
 
 function normalizeLibsqlUrl(url: string): string {
-  // Plain `:memory:` opens a fresh in-memory DB per libsql connection, so a
-  // process that opens more than one (e.g. the migrator on boot and request
-  // handlers later) sees an empty schema on subsequent connects. Rewrite to
-  // the shared-cache form so all connections in this process see the same DB.
+  // Plain `:memory:` opens a fresh in-memory DB per libsql connection, and the
+  // client opens one for each transaction, which would then see an empty
+  // schema. Rewrite to the shared-cache form so all connections in this
+  // process see the same DB.
   if (url === ':memory:') return 'file::memory:?cache=shared';
   if (url.startsWith('file:') || url.startsWith('libsql:') || url.startsWith('http:') || url.startsWith('https:') || url.startsWith('ws:') || url.startsWith('wss:')) {
     return url;
@@ -25,7 +25,7 @@ function normalizeLibsqlUrl(url: string): string {
 }
 
 // Captured at module load so graceful shutdown can close the underlying
-// connection cleanly. Either `pgClient` or `libsqlClient` is set, never both.
+// connections cleanly. Either `pgClient` or `libsqlClient` is set, never both.
 let pgClient: { end: () => Promise<void> } | null = null;
 let libsqlClient: { close: () => void } | null = null;
 
@@ -38,27 +38,24 @@ async function createDatabase(): Promise<AppDb> {
     pgClient = client;
     return drizzle(client, { schema: pgSchema }) as unknown as AppDb;
   } else {
-    const { createClient } = await import('@libsql/client');
+    const { createSqliteClient } = await import('./sqlite-client.js');
     const url = normalizeLibsqlUrl(env.DATABASE_URL);
-    const client = createClient({ url });
+    // Each transaction runs on a connection of its own, so what a connection needs is set
+    // there, per connection, and not here: foreign keys on, and a lock wait
+    // (SQLITE_BUSY_TIMEOUT_MS) that applies only to a lock another process holds. Two
+    // writers inside this process never wait for each other: the loser fails at once with
+    // SQLITE_BUSY, and nothing retries it.
+    const client = await createSqliteClient(url, { busyTimeoutMs: env.SQLITE_BUSY_TIMEOUT_MS });
     libsqlClient = client;
-    // FK enforcement is per-connection and off by default in libsql. Cascade
-    // and restrict actions in the schema rely on it being on.
-    await client.execute('PRAGMA foreign_keys = ON');
     // WAL lets readers and the single writer run concurrently instead of
     // blocking each other — required so the API/workers can keep serving while
     // a long write job (e.g. tools/seed-game-history) runs against the same
     // file. journal_mode is stored in the DB file header, so this one PRAGMA
-    // persists across every connection libsql lazily spawns and across restarts.
+    // covers every connection the client opens and persists across restarts.
     // Skip in-memory DBs: WAL is not applicable there (stays in `memory` mode).
     if (!url.includes(':memory:')) {
       await client.execute('PRAGMA journal_mode = WAL');
     }
-    // busy_timeout makes a writer wait for a contended lock rather than failing
-    // instantly. Best-effort only: libsql opens a fresh connection after each
-    // transaction that resets this to 0 (verified), so writer-vs-writer races
-    // are ultimately handled by app-level SQLITE_BUSY retries, not this PRAGMA.
-    await client.execute(`PRAGMA busy_timeout = ${env.SQLITE_BUSY_TIMEOUT_MS}`);
     return drizzleLibsql(client, { schema: sqliteSchema });
   }
 }
@@ -69,7 +66,8 @@ export const schema = sqliteSchema;
 export type Db = AppDb;
 
 /**
- * Closes the underlying database client captured at startup. Safe to call
+ * Closes the underlying database client captured at startup, and with it every
+ * connection it has open (on SQLite, a transaction still running is rolled back). Safe to call
  * multiple times; subsequent calls are no-ops. Invoked from the graceful
  * shutdown handler in `src/index.ts`.
  */

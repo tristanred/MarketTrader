@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // Starts the real `pnpm dev` and waits for the frontend's dev server to answer
 // `/api/health` through its proxy: the bootstrap ran, the server listens, Vite
@@ -11,6 +14,12 @@ import { spawn, spawnSync } from 'node:child_process';
 const TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 500;
 
+// A database file of its own, as a developer's run has, deleted afterwards.
+// Not `:memory:`: libsql leaves each transaction's connection to the garbage
+// collector, and a shared in-memory database is gone once the last of them is
+// collected, so a booting server can find its tables missing.
+const databaseDir = mkdtempSync(path.join(os.tmpdir(), 'markettrader-smoke-'));
+
 const child = spawn('pnpm dev', {
   // pnpm is a .cmd shim on Windows, which only a shell can start.
   shell: true,
@@ -19,9 +28,10 @@ const child = spawn('pnpm dev', {
   detached: process.platform !== 'win32',
   env: {
     ...process.env,
-    // Leaves no database or administrator account behind, and asks nothing of
-    // a market-data service. The environment wins over `.env`.
-    DATABASE_URL: ':memory:',
+    // The environment wins over `.env`. The server creates this database's
+    // administrator and prints a password for it; both go when the file does.
+    DATABASE_URL: path.join(databaseDir, 'smoke.db'),
+    // Asks nothing of a market-data service.
     STOCK_PROVIDER: 'mock',
     MARKET_STATUS_PROVIDER: 'mock',
   },
@@ -52,8 +62,18 @@ function stopTree() {
   }
 }
 
+function removeDatabase() {
+  try {
+    // Windows releases a stopped process's files a moment after it is gone.
+    rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch {
+    // A leftover temp directory must not turn a passing check into a failure.
+  }
+}
+
 function finish(ok, message) {
   stopTree();
+  removeDatabase();
   console.log(`\n[smoke:dev] ${ok ? 'ok' : 'FAILED'}: ${message}`);
   process.exit(ok ? 0 : 1);
 }

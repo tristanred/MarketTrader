@@ -466,7 +466,7 @@ function schemaForKind(key: string, d: LiveDescriptor): z.ZodType<string | numbe
       if (!validate) return base;
       return base.superRefine((value, ctx) => {
         const problem = validate(value);
-        if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+        if (problem) ctx.addIssue({ code: 'custom', message: problem });
       });
     }
   }

@@ -499,7 +499,10 @@ pnpm install
 
 # Start everything (server + frontend in parallel).
 # Runs scripts/bootstrap-dev.mjs first — auto-creates .env from .env.example
-# and fills in a random JWT_SECRET if the placeholder is present.
+# and fills in a random JWT_SECRET if the placeholder is present. It then builds
+# @markettrader/shared before the parallel start: the server imports the built
+# package, and on a fresh checkout it would otherwise start before `tsc --watch`
+# has written it, crash, and not be restarted.
 pnpm dev
 
 # Or run a single package

@@ -7,7 +7,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "dev": "node scripts/bootstrap-dev.mjs && pnpm -r --parallel dev",
+    "dev": "node scripts/bootstrap-dev.mjs && pnpm build:shared && pnpm -r --parallel dev",
     "bootstrap": "node scripts/bootstrap-dev.mjs",
     "build": "pnpm -r build",
     "build:shared": "pnpm --filter @markettrader/shared build",

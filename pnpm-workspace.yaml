@@ -29,10 +29,6 @@ allowBuilds:
   protobufjs: false
   # Pulled in by posthog-js. Its postinstall only prints a funding banner.
   core-js: false
-  # Its postinstall downloads the native CLI binary from GitHub releases. Not
-  # needed at install time: the `posthog-cli` shim fetches it on first run,
-  # which only happens on a build that uploads source maps.
-  '@posthog/cli': false
   # Its postinstall calls openrouter.ai to warn when the bundled model-name types
   # are stale. Model ids are a live config string here, so the warning is noise
   # and the install should not depend on the network.

@@ -1,7 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, bench, describe } from 'vitest';
+import { afterAll, beforeAll, describe } from 'vitest';
 import { bearer, createBenchApp, injectOk, promoteToAdmin } from '../helpers/app.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { seedWorld, type World } from '../helpers/seed.js';
 

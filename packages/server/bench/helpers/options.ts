@@ -1,4 +1,4 @@
-import type { BenchOptions } from 'vitest';
+import type { BenchRunOptions } from 'vitest';
 
 /** True for the CI smoke pass: every benchmark runs once and no timing is meaningful. */
 export const SMOKE = process.env.BENCH_SMOKE === '1';
@@ -7,7 +7,7 @@ export const SMOKE = process.env.BENCH_SMOKE === '1';
  * Timing options for one `bench()` call. Every benchmark takes its options from
  * here so the smoke pass can cut all of them to a single iteration.
  */
-export function benchOptions(overrides: BenchOptions = {}): BenchOptions {
+export function benchOptions(overrides: BenchRunOptions = {}): BenchRunOptions {
   if (SMOKE) return { ...overrides, time: 0, iterations: 1, warmupTime: 0, warmupIterations: 0 };
   return { time: 1000, warmupTime: 200, ...overrides };
 }

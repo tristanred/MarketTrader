@@ -1,10 +1,11 @@
 import type { DiscoverItem, DiscoverList, DiscoverSectionKind } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { byChangeDesc, heatStyle, teaserItems } from '@/lib/discover';
 import { getDayCounter } from '@/lib/gameDay';
 import { parseInviteCode } from '@/lib/inviteCode';
 import { formatRetryAfter } from '@/lib/limits';
 import { cn, formatCompactNumber, formatPct, formatUSD } from '@/lib/utils';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 

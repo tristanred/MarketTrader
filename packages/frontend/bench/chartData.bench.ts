@@ -1,6 +1,7 @@
 import type { StockHistoryBar, Trade } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { foldTick, toCandles, toLinePoints, toVolumeBars, tradesToMarkers } from '@/lib/chart-data';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 

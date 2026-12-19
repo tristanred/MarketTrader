@@ -1,8 +1,9 @@
 import { eq } from 'drizzle-orm';
-import { beforeAll, bench, describe } from 'vitest';
+import { beforeAll, describe } from 'vitest';
 import { schema, type Db } from '../../src/db/index.js';
 import { creditCash, debitCash } from '../../src/services/cash.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions } from '../helpers/options.js';
 import { seedWorld } from '../helpers/seed.js';
 

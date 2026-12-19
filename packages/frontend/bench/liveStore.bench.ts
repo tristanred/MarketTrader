@@ -1,6 +1,7 @@
 import type { StockQuote, WsServerEvent } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { useLiveStore } from '@/stores/liveStore';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 

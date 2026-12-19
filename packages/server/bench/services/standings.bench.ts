@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import type { LeaderboardHistoryRange } from '@markettrader/shared';
-import { beforeAll, bench, describe } from 'vitest';
+import { beforeAll, describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { schema, type Db } from '../../src/db/index.js';
 import { CachedProvider } from '../../src/providers/index.js';
@@ -12,6 +12,7 @@ import { loadPlayerPortfolio } from '../../src/services/portfolio.js';
 import { recordSnapshot } from '../../src/services/portfolio-snapshot.js';
 import { listWorkingOrders } from '../../src/services/working-order.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { SEED_SYMBOLS, seedPriceOf, seedWorld } from '../helpers/seed.js';
 

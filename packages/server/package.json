@@ -10,8 +10,10 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "vitest bench --run --config vitest.bench.config.ts",
+    "bench:load": "tsx bench/load/run.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src tests",
+    "lint": "eslint src tests bench",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio"
@@ -50,8 +52,10 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@types/autocannon": "^7.12.7",
     "@types/node": "^24.13.3",
     "@types/ws": "^8.18.1",
+    "autocannon": "^9.0.0",
     "drizzle-kit": "^0.31.10",
     "pino-pretty": "^13.2.0",
     "tsup": "^8.5.1",

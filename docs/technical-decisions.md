@@ -648,3 +648,38 @@ Two things the old setup claimed did not hold:
 **Not covered:** `scripts/bootstrap-dev.mjs` and three older test files (`f4-holding-writes-relative`, `f26-unique-constraint-detection`, `system-settings`) still create a plain `@libsql/client` client. Each is a short-lived process that runs few transactions.
 
 **Revisit when:** `@libsql/client` can run setup on every connection it opens and discards (or resets) a connection after `SQLITE_BUSY`, or the server needs more than one process on the database.
+
+---
+
+## ADR-024: Benchmarks with Vitest bench and autocannon; CI Checks They Run, Not How Fast
+
+**Date:** 2026-12-19
+**Status:** Accepted
+
+**Decision:** The repo carries a benchmark suite in two layers. In-process code — services, routes through `app.inject`, the database client, the limits layer, the WebSocket registries, the workers, and the frontend's pure logic — is timed with Vitest's `bench` mode, in `packages/server/bench` and `packages/frontend/bench`. A real server process is put under load by `packages/server/bench/load`: HTTP scenarios driven by `autocannon`, and WebSocket scenarios driven by the `ws` package the server already depends on. `pnpm bench` and `pnpm bench:load` run them, save a labelled result, and compare a later run against one. CI runs `pnpm bench:smoke`, which executes every benchmark once and every load scenario for a second, and compares no timings.
+
+**Reason:** A change to how the server talks to SQLite (ADR-023) had no number to stand on: nothing in the repo could say whether it, or any other change, made the app faster or slower. The suite covers every area rather than the one under review so that it is still the tool to reach for at the next such change.
+
+**How it is held together:**
+- **DB-bound benchmarks use the production client**, the `db` singleton from `src/db/index.ts`, on a fresh SQLite file per bench file — not the test fixture's client. The client is what such a change replaces, so the fixture's would measure nothing. `BENCH_DATABASE_URL` points the same suite at Postgres.
+- **Data is seeded through the real services** (`GameLifecycle`, `executeTrade`, `placeWorkingOrder`), so `portfolios` and `cash_balance` keep their single writers (ADR-020, ADR-022). Backdated snapshot history is the exception: it is inserted directly, as `tools/seed-game-history` does.
+- **A benchmark that times an error is a failed run.** Every DB and HTTP benchmark checks its result and throws; every load scenario fails on a connection error, a non-2xx response, or a frame that never arrived. Vitest reports a throwing benchmark as an empty row and still exits 0, so `scripts/bench.mjs` reads the JSON report and fails on any benchmark without samples.
+- **The load server is a process of its own**, started the way the e2e suite starts it (mock stock, market and LLM backends; logging, rate limits and user limits off), so the load client never shares its event loop.
+- **No production code changed for it**, beyond exporting three pure frontend helpers that were unreachable.
+
+**Alternatives considered:**
+- **tinybench or mitata on their own** — rejected. Vitest's bench mode is tinybench with the repo's existing transform, aliases and config, and adds JSON output and a compare mode. mitata has more precise timers for micro-benchmarks, which is not where this app spends its time.
+- **k6** — rejected. It is a Go binary every contributor and the CI image would have to install, and its scenarios are written against its own JavaScript runtime, so they could not import the project's seed helpers or types.
+- **Artillery** — rejected. Its scenarios are YAML with a plugin model; the per-connection logins and the place-then-cancel pair are a few lines of TypeScript with autocannon.
+- **A hosted comparison service (CodSpeed)** — rejected for now. It would send every pull request's timings to a third party to solve a problem — noisy shared runners — the project avoids by not timing in CI at all.
+- **Gating CI on timings** — rejected. A shared runner's variance is larger than most regressions worth catching, so the gate would be either loose enough to pass anything or flaky.
+
+**Consequences:**
+- Vitest's `bench` is marked experimental and may change outside SemVer. Two of its behaviours are worked around today: hooks declared inside a `describe` do not run in bench mode (every bench file seeds in a file-level `beforeAll`), and the swallowed errors above. A Vitest upgrade needs a `pnpm bench:smoke` before it merges; CI runs one.
+- The figures are for comparing two builds on one machine. The load server runs without logging, rate limits or real upstreams, so its requests per second are not a capacity figure for production.
+- A regression is only caught if someone runs the suite. `docs/benchmarks.md` says when to: before merging a change to the database client, the order paths, the poller or the leaderboard.
+- `autocannon` and `@types/autocannon` are new server devDependencies.
+
+**Revisit when:** a dedicated, quiet runner is available (timings could then be tracked per commit), or Vitest's bench API changes shape.
+
+**See also:** `docs/benchmarks.md`; ADR-023.

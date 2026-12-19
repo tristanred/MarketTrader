@@ -142,6 +142,15 @@ describe('createSqliteClient', () => {
       await expect(createSqliteClient(':memory:')).rejects.toThrow(RangeError);
       await expect(createSqliteClient('file::memory:')).rejects.toThrow(RangeError);
     });
+
+    it('does not repeat the URL in that refusal, since DATABASE_URL can carry a password', async () => {
+      const url = 'file::memory:?authToken=not-for-the-logs';
+
+      const refusal: unknown = await createSqliteClient(url).catch((err: unknown) => err);
+
+      expect(refusal).toBeInstanceOf(RangeError);
+      expect(String(refusal)).not.toContain('not-for-the-logs');
+    });
   });
 
   describe('foreign keys', () => {

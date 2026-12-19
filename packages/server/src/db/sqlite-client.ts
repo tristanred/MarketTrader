@@ -50,8 +50,9 @@ export async function createSqliteClient(url: string, options: SqliteClientOptio
     throw new RangeError(`busyTimeoutMs must be a whole number of ms ≥ 0, got ${busyTimeoutMs}`);
   }
   if (url.includes(':memory:') && !url.includes('cache=shared')) {
-    // A transaction's connection would open a different, empty database.
-    throw new RangeError(`An in-memory database must be file::memory:?cache=shared, got ${url}`);
+    // A transaction's connection would open a different, empty database. The message leaves
+    // the URL out: the server's comes from DATABASE_URL, which can carry a password.
+    throw new RangeError('An in-memory database must be file::memory:?cache=shared');
   }
   const own = createClient({ url });
   await own.execute(FOREIGN_KEYS_ON);

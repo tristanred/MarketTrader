@@ -1,0 +1,20 @@
+import type { BenchOptions } from 'vitest';
+
+/** True for the CI smoke pass: every benchmark runs once and no timing is meaningful. */
+export const SMOKE = process.env.BENCH_SMOKE === '1';
+
+/**
+ * Timing options for one `bench()` call. Every benchmark takes its options from
+ * here so the smoke pass can cut all of them to a single iteration.
+ */
+export function benchOptions(overrides: BenchOptions = {}): BenchOptions {
+  if (SMOKE) return { ...overrides, time: 0, iterations: 1, warmupTime: 0, warmupIterations: 0 };
+  // Half the server's second: these are pure functions with little spread, and
+  // the fastest collect millions of samples a second, which tinybench then sorts.
+  return { time: 500, warmupTime: 100, ...overrides };
+}
+
+/** `full` normally, `smoke` under the smoke pass: for dataset sizes, not timings. */
+export function sized<T>(full: T, smoke: T): T {
+  return SMOKE ? smoke : full;
+}

@@ -22,7 +22,11 @@ interface DerivedStats {
   worstDayPct: number | null;
 }
 
-function deriveStats(series: LeaderboardHistorySeries | undefined): DerivedStats {
+/**
+ * A player's best rank and best and worst point-to-point change in percent over
+ * their history. Every field is `null` for a player with no points.
+ */
+export function deriveStats(series: LeaderboardHistorySeries | undefined): DerivedStats {
   if (!series || series.points.length === 0) {
     return { peakRank: null, bestDayPct: null, worstDayPct: null };
   }

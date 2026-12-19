@@ -203,6 +203,14 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   client answers it by refreshing its token, and a malformed frame answered that way burns a refresh
   that cannot help. 4400 rather than 1003/1007 because `ws` emits those itself and would re-create
   the overlap.
+- **The plugin's `errorHandler` is set, not defaulted** — `@fastify/websocket` (≥ 11.3.1) calls it
+  for a route handler that failed *and* for every `error` a socket emits, and its default answers
+  both with an error-level log and `terminate()`. `registerWebsocket` passes `handleSocketError`
+  (`plugins/websocket.ts`): a peer's protocol error (`ws`'s `WS_ERR_*` codes — a frame over
+  `maxPayload`, bad UTF-8) is left to `ws`, which has already sent its close code, and logged at
+  debug because the peer chooses how many there are; anything else is logged as an error and the
+  socket terminated. Without it the peer reads 1006 where `ws` sent 1009, and every bad frame is an
+  error log shipped to PostHog.
 - **Per-user socket limits** — a socket past `LIMIT_WS_CONNECTIONS_PER_USER` is closed at upgrade with
   `WS_LIMIT_EXCEEDED_CLOSE_CODE` (4429, `ws/close-codes.ts`, mirrored in `frontend/src/lib/wsAuth.ts`).
   Keep it disjoint from 1008 and 4400: the client treats 4429 as a plain backoff, never a refresh. A

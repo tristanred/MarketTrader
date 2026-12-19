@@ -47,8 +47,11 @@ pnpm bench:load --compare main
 `bench-results/` is gitignored. An unlabelled run is kept as `…-last.json`.
 
 **Measure the noise before you believe a difference.** Save a run, then compare the *same* build
-against it. Whatever change that reports is the noise floor on your machine today; on a laptop,
-5–10 % on a database-bound row is ordinary. A result smaller than that is not a result.
+against it. Whatever change that reports is the noise floor on your machine today. It is larger than
+`rme` suggests: two runs of one build on a Windows desktop differed by 10 % on most database-bound
+rows and by up to 25 % on some, and by 10–15 % on load scenarios' requests per second. For a
+comparison that matters, save three runs of each build and compare their medians; a difference
+counts only when the two builds' ranges do not overlap.
 
 ### Postgres
 

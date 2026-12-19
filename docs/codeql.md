@@ -155,7 +155,7 @@ results. Re-run the whole pack and update this table when a change moves a count
 | `otel-import-confinement` | OTel SDK packages only in `observability/otel.ts` | Holds |
 | `frontend-otel-static-import` | The frontend OTel module is only loaded with dynamic `import()` | Holds |
 | `build-global-confinement` | Build-time globals only in `build-info.ts`, behind `typeof` on the server | Holds |
-| `raw-sql-outside-allowlist` | No raw SQL beyond the connection PRAGMAs | Holds |
+| `raw-sql-outside-allowlist` | No raw SQL beyond the connection PRAGMAs in `db/index.ts` and the SQLite driver adapter (`db/sqlite-client.ts`) | Holds |
 | `server-math-random` | No `Math.random` on the server | Holds |
 | `frontend-dangerous-dom-api` | No HTML-injection DOM APIs; `_blank` links carry `noopener` | Holds |
 

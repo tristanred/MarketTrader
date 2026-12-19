@@ -269,11 +269,11 @@ export const env = {
   ),
 
   /**
-   * SQLite (libsql) busy-handler timeout in ms — how long a writer waits for a
-   * contended lock before failing with SQLITE_BUSY. Set as a per-connection
-   * `PRAGMA busy_timeout` at startup (covers reads/conn0) and re-applied before
-   * each write by the seed tool (`db-busy.ts`), because libsql resets it to 0
-   * on every fresh connection it spawns after a transaction. Ignored under PG.
+   * How long, in ms, a SQLite write waits for a lock that another process holds
+   * on the database file (e.g. `pnpm seed:history` running beside the server)
+   * before failing with SQLITE_BUSY. `createSqliteClient` applies it per
+   * connection, and never to a lock held by a transaction of this process:
+   * that wait would block the event loop and still fail. Ignored under PG.
    */
   SQLITE_BUSY_TIMEOUT_MS: parsePositiveInt(
     'SQLITE_BUSY_TIMEOUT_MS',

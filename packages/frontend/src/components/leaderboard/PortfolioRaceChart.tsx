@@ -476,7 +476,12 @@ function Axes({
   );
 }
 
-function buildFieldEnvelope(
+/**
+ * The SVG path of the band between the field's 5th and 95th percentile at each
+ * snapshot time, in the coordinates `toX` and `toY` give. `null` when fewer
+ * than two times have three or more series to rank.
+ */
+export function buildFieldEnvelope(
   fieldSeries: LeaderboardHistorySeries[],
   toX: (t: string) => number,
   toY: (v: number, r: number) => number,

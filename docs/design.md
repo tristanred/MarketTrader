@@ -676,7 +676,7 @@ A 1008 close on a socket open for at least 5s means the access token expired: th
 
 ### Trading sessions
 
-US exchanges trade 23 hours a day, five days a week (ADR-023). In Eastern Time:
+US exchanges trade 23 hours a day, five days a week (ADR-025). In Eastern Time:
 
 | Session | Hours | `MarketState` | Counts as open when |
 |---|---|---|---|
@@ -701,7 +701,7 @@ tick. The `202` answer to a queued order says which it was (`waitingFor`: `marke
 session prices too; night prices are used only when the night option is on as well.
 
 The night option stays off on Yahoo: as of 2026-12-18 Yahoo publishes no night prices, so no night
-order could fill (ADR-023). Night trading needs a second price source first.
+order could fill (ADR-025). Night trading needs a second price source first.
 
 The status pill names the session (`MARKET OPEN`, `PRE-MARKET`, `AFTER HOURS`, `NIGHT SESSION`,
 `MARKET CLOSED`) and its dot pulses while `tradingOpen` is true. The quote view tags a price from
@@ -738,6 +738,10 @@ So a test for "an order placed while the market is closed fills at the open" set
 
 **Known limits of the suite.** Chromium only. SQLite only. Stock analysis is always on, because the mock LLM turns it on: the "not configured" state is covered by the server and component suites. The mock provider knows seven symbols (`MOCK_PRICE_MAP`).
 
+## Benchmarks
+
+`pnpm bench` times services, routes, workers and the frontend's logic in process; `pnpm bench:load` puts a real server process under HTTP and WebSocket load. Both save a labelled result and compare a later run against it, which is how a change to the database client, an order path or the leaderboard is checked for a slowdown. CI only checks that every benchmark still runs. What each one measures, and how to read a comparison: `docs/benchmarks.md` (ADR-024).
+
 ---
 
 ## Feature Roadmap (post-MVP)
@@ -757,7 +761,7 @@ These are candidates for future design cycles. None are committed.
 | Question | Status |
 |---|---|
 | Should games be public (discoverable) or private (join by ID only)? | **Resolved 2026-08-13** — both. Public by default with a per-game private opt-out, plus invite links for either. Private games require the invite code to join (enforced server-side on `POST /games/:id/join`, not just at the `/games/by-code/:code` lookup) — raw ID alone is not sufficient once a game is private. |
-| What happens to stock price cache when market is closed? | **Resolved 2026-12-02** — it keeps the last price, and each row records when and in which session that price was printed (`price_at`, `price_session`). Valuation uses it as is; a fill outside the regular session needs a print from the open session (Trading sessions, ADR-023). `stale` means something else: the row was served because the provider was rate-limited. |
+| What happens to stock price cache when market is closed? | **Resolved 2026-12-02** — it keeps the last price, and each row records when and in which session that price was printed (`price_at`, `price_session`). Valuation uses it as is; a fill outside the regular session needs a print from the open session (Trading sessions, ADR-025). `stale` means something else: the row was served because the provider was rate-limited. |
 | Should there be a rate limit on trades per player per game? | **Resolved 2026-10-14** — per user rather than per game: `LIMIT_TRADES_PER_MINUTE` (60/min, live, overridable per user). See User limits. |
 
 ---
@@ -845,7 +849,7 @@ value, and any backfill of `expiresAt` for rows already resting in production.
 `expiresAt` for a `day`-TIF order is stamped from `nextSessionClose`
 (`services/market-calendar.ts`), which models regular and extended hours but not
 NYSE half-day early closes. (`sessionWindowAt` does not model them either; under
-Yahoo status the early close comes from Yahoo — see ADR-023.) A day order placed the day after Thanksgiving
+Yahoo status the early close comes from Yahoo — see ADR-025.) A day order placed the day after Thanksgiving
 expires roughly three hours late. Bounded and documented at the call site;
 fixing it means teaching the market calendar about early closes.
 

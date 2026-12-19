@@ -1,4 +1,3 @@
-import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { migrate } from 'drizzle-orm/libsql/migrator';
 import { randomUUID } from 'crypto';
@@ -8,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import * as schema from '../../src/db/schema.sqlite.js';
 import type { createTestDb } from './app.js';
+import { createSqliteClient } from '../../src/db/sqlite-client.js';
 
 const migrationsFolder = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../drizzle/sqlite');
 
@@ -18,11 +18,10 @@ const STALE_AFTER_MS = 60 * 60 * 1000;
 /**
  * Deletes a file unless the system refuses because it is still open.
  *
- * libsql never closes the connection a transaction ran on: `transaction()`
- * detaches it from the client, and neither `commit()` nor `client.close()`
- * reaches it again, so it stays open until it is garbage collected. Linux and
- * macOS delete an open file anyway. Windows answers EBUSY (EPERM for some
- * handles), and such a file is left for {@link removeStaleDatabases}.
+ * libsql keeps a database file open after `close()` for as long as a statement
+ * prepared on that connection has not been garbage collected. Linux and macOS
+ * delete an open file anyway. Windows answers EPERM or EBUSY, and such a file
+ * is left for {@link removeStaleDatabases}.
  */
 async function removeUnlessLocked(file: string): Promise<void> {
   try {
@@ -51,29 +50,42 @@ async function removeStaleDatabases(): Promise<void> {
 let staleDatabasesRemoved: Promise<void> | null = null;
 
 /**
+ * A path for a database file of this test's own, and the call that deletes the file.
+ * Close every client on it before calling `remove`.
+ */
+export async function createTestDatabaseFile(): Promise<{ file: string; remove: () => Promise<void> }> {
+  staleDatabasesRemoved ??= removeStaleDatabases();
+  await staleDatabasesRemoved;
+
+  const file = path.join(os.tmpdir(), `${FILE_PREFIX}${randomUUID()}.db`);
+  return {
+    file,
+    remove: async () => {
+      await Promise.all(['', '-journal', '-wal', '-shm'].map((suffix) => removeUnlessLocked(file + suffix)));
+    },
+  };
+}
+
+/**
  * A migrated database that no other test can see, for tests that assert on
  * everything a whole-database pass (a worker sweep, an invariant check) did.
  * `createTestDb()` shares one in-memory database per file, and libsql has no
- * private in-memory form that survives a transaction, so this is a temp file.
+ * private in-memory form that a second connection can open, so this is a temp file.
  * Call `dispose` when the test ends.
  */
 export async function createIsolatedTestDb(): Promise<{
   db: Awaited<ReturnType<typeof createTestDb>>;
   dispose: () => Promise<void>;
 }> {
-  staleDatabasesRemoved ??= removeStaleDatabases();
-  await staleDatabasesRemoved;
-
-  const file = path.join(os.tmpdir(), `${FILE_PREFIX}${randomUUID()}.db`);
-  const client = createClient({ url: `file:${file}` });
+  const { file, remove } = await createTestDatabaseFile();
+  const client = await createSqliteClient(`file:${file}`);
   const db = drizzle(client, { schema });
   await migrate(db, { migrationsFolder });
-  await client.execute('PRAGMA foreign_keys = ON');
   return {
     db,
     dispose: async () => {
       client.close();
-      await Promise.all(['', '-journal', '-wal', '-shm'].map((suffix) => removeUnlessLocked(file + suffix)));
+      await remove();
     },
   };
 }

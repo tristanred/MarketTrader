@@ -124,8 +124,8 @@ export const CONFIG_REGISTRY = {
   },
   SQLITE_BUSY_TIMEOUT_MS: {
     category: 'database', kind: 'integer', unit: 'ms', mutability: 'restart',
-    description: 'How long a SQLite writer waits on a contended lock. Ignored under Postgres.',
-    restartReason: 'Applied as a per-connection PRAGMA at startup.',
+    description: 'How long a SQLite write waits for a lock another process holds. Ignored under Postgres.',
+    restartReason: 'Given to the database client when it is created.',
   },
 
   // ── stock data ──────────────────────────────────────────────────────────

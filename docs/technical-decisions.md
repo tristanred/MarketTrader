@@ -86,7 +86,7 @@ const db = DATABASE_URL.startsWith('postgres')
 
 **Reason:** PostgreSQL provides the transactional guarantees needed for financial data (concurrent trade execution, balance updates) and runs well on a $5–10/month AWS instance or as a Docker container. SQLite eliminates external database setup for local development and allows fast in-memory databases for test runs (`DATABASE_URL=:memory:`).
 
-**Concurrency note:** File-based SQLite connections open in WAL mode so readers and the single writer don't block each other — this is what lets the API and its workers keep serving while a long write job (e.g. `tools/seed-game-history`) runs against the same file. WAL is stored in the DB-file header, so it persists across every connection libsql lazily spawns. Writer-vs-writer contention is handled separately by `PRAGMA busy_timeout` (`SQLITE_BUSY_TIMEOUT_MS`): libsql resets it to 0 on each new connection and retrying a failed `BEGIN IMMEDIATE` on the same connection does not recover, so the seed tool re-applies the PRAGMA immediately before each write (see `db-busy.ts`) to make the lock *wait* rather than fail. The live API's own writes are not yet wrapped this way (follow-up). This is connection tuning, not a driver change, so it stays under this ADR.
+**Concurrency note:** File-based SQLite runs in WAL mode so readers and the single writer don't block each other — this is what lets the API and its workers keep serving while a long write job (e.g. `tools/seed-game-history`) runs against the same file. WAL is stored in the DB-file header, so it covers every connection the client opens. Writer-vs-writer contention is settled in [ADR-023](#adr-023-sqlite-transactions-run-on-a-connection-of-their-own-libsqlclient-stays-on-014): a write waits up to `SQLITE_BUSY_TIMEOUT_MS` for a lock another process holds, and two writers inside one process never wait for each other. (This note used to say the seed tool re-applied `PRAGMA busy_timeout` before each write and that the live API's writes were not covered; ADR-023 replaced both.)
 
 ---
 
@@ -209,7 +209,7 @@ stateless-JWT rationale above is unchanged; only the transport moved.
 **What the validation change actually does:** The old check (`DATABASE_URL must start with postgres`) asserted a deployment *preference*, not a correctness property. It was replaced by `isDurableProductionDatabase` in `packages/server/src/env.ts`, which accepts a `postgres://` URL, a remote libsql URL, or an **absolute** path to a SQLite file, and rejects in-memory databases and CWD-relative paths. Those two rejected forms are the genuinely dangerous ones: `:memory:` discards every trade on restart, and a relative path resolves against `process.cwd()`, so launching from a different directory silently opens a fresh, empty database and migrates it into a working-looking app. Both fail *silently*, which is precisely what a boot guard exists to prevent.
 
 **Consequences:**
-- Single writer. Fine at this scale (WAL + `SQLITE_BUSY_TIMEOUT_MS` + app-level retries), but it is the ceiling if concurrent trading grows well beyond a few dozen active players.
+- Single writer. Fine at this scale (WAL; a second writer inside the process fails at once with `SQLITE_BUSY` and nothing retries it, see ADR-023), but it is the ceiling if concurrent trading grows well beyond a few dozen active players.
 - No network replication or read replicas. The database is only as available as the one host.
 - Backups are file-level and must never be a plain `cp` — WAL mode means a naive copy can capture a torn state. A correct snapshot uses `VACUUM INTO` and verifies with `PRAGMA quick_check` before compressing. The backup tooling itself is deployment configuration and lives outside this repo.
 - The schema must continue to be maintained in both `schema.sqlite.ts` and `schema.pg.ts`; this ADR does not retire the Postgres path.
@@ -601,3 +601,50 @@ A third came from the order paths computing a reservation in JavaScript and stor
 - Statistics, achievements, and the average cost after a reversal are still not re-derived (`docs/design.md` → Known Gaps).
 
 **See also:** ADR-020; `docs/design.md` → Cash and what an open order holds.
+
+---
+
+## ADR-023: SQLite Transactions Run on a Connection of Their Own; `@libsql/client` Stays on 0.14
+
+**Date:** 2026-12-19
+**Status:** Accepted
+**Amends:** ADR-005 (its concurrency note) and ADR-013 (its single-writer consequence)
+
+**Decision:** The SQLite client is `createSqliteClient` (`packages/server/src/db/sqlite-client.ts`), a wrapper over `@libsql/client` 0.14 that `db/index.ts` and the test fixtures both use. `@libsql/client` is not upgraded.
+
+- **Connections.** Each transaction runs on a connection of its own, opened for it and closed when it commits or rolls back. Everything else runs on the client's own connection. `close()` closes that one and the connection of every transaction still open, rolling those back.
+- **`PRAGMA foreign_keys = ON`** is set on every connection, the client's own and each transaction's.
+- **`PRAGMA busy_timeout`.** `SQLITE_BUSY_TIMEOUT_MS` is how long a write waits for a lock that *another process* holds on the file. A lock held by a transaction of the same client is never waited for: the second writer fails at once with `SQLITE_BUSY`, as it did before, and nothing retries it. In terms of connections: a transaction's connection has the timeout only for its `BEGIN IMMEDIATE`, and only when no other transaction of the client is open; the client's own connection has it only while no transaction of the client is open.
+- **After `SQLITE_BUSY`** on its own connection, the client replaces that connection.
+
+**Context:** `@libsql/client` 0.14 runs a transaction on the client's connection, detaches that connection from the client, and never closes it: neither `commit()` nor `client.close()` reaches it, so every transaction left a connection open until garbage collection. On Windows the native library (`libsql` 0.4.7) crashes the process at random, with an access violation, when the collector finalizes connections that were never closed (a standalone repro: never with 60 such connections, 5 runs in 8 with 300, every run with 1,500, never when they are closed). The test fixtures were given a client that closes them first; this ADR is the decision for the server's own client.
+
+Two things the old setup claimed did not hold:
+- `db/index.ts` set `busy_timeout` once at startup. It was in force until the first transaction took that connection away: measured, the first transaction ran with 5000 and every connection after it with 0.
+- Its comment said writer-vs-writer races were "handled by app-level `SQLITE_BUSY` retries". There are none.
+
+**Why a write never waits for a lock of its own process:** libsql's local client is synchronous: a statement runs inside the call to `execute`. A statement that waits for a lock therefore blocks the event loop, and the transaction that holds the lock needs the event loop to commit. The wait cannot succeed: measured with two connections in one process and a 500 ms timeout, the second `BEGIN IMMEDIATE` froze the process for 639 ms and then failed with `SQLITE_BUSY`. A lock held by another process is different: that process keeps running, so the wait ends when it commits.
+
+**Why the own connection is replaced after `SQLITE_BUSY`:** a statement that fails with `SQLITE_BUSY` stays active on its connection until it is garbage collected, because libsql does not reset it, and SQLite cannot end a transaction on a connection that still has an active write statement. Reproduced on 0.14.0 (and on 0.18.0, below) with one client: a write outside an open transaction fails with `SQLITE_BUSY`; the transaction commits; the next write through the client is reported as done. That write is not visible to any other connection, it keeps the write lock (every other writer gets `SQLITE_BUSY`), and when the collector runs it is dropped. A read in the same position pins the connection to one snapshot instead. This was in production code before this ADR. Statements that fail for another reason (a constraint, a syntax error) do not have this effect, and neither does `SQLITE_LOCKED` on a shared-cache in-memory database.
+
+**Alternatives considered:**
+- **Upgrade to `@libsql/client` 0.18.0**, which keeps a pool of connections and closes them in `close()`. Tried on this codebase:
+  - *The in-memory rule did not decide it.* An in-memory database gets a single connection in 0.18, and using the client while a transaction holds it rejects with `TRANSACTION_ACTIVE` (reproduced). The suite runs on `file::memory:?cache=shared`, yet with the fixtures on the plain 0.18 client 1,742 of 1,747 tests pass (4 are skipped; the one failure is the test that counts a connection per transaction). No test uses the client while a transaction is open. The rule would still make tests and production differ: contention would be `TRANSACTION_ACTIVE` on one connection in tests, and `SQLITE_BUSY` across a pool of 20 in production.
+  - *There is no per-connection setup.* A `PRAGMA` sent through the client reaches one pooled connection. Only the `timeout` option reaches all of them, and it applies to in-process locks too: with `timeout: 400`, a second transaction blocked the process for 508 ms and then failed.
+  - *The pool hands out a connection after `SQLITE_BUSY`.* The lost write described above reproduces on 0.18.0 (`libsql` 0.5.29): the connection goes back into the pool, and a later statement that draws it is reported as done and then dropped. The pool has no way to discard a connection.
+  - It also moves the native library from 0.4.7 to 0.5.29, on three operating systems, for no gain that is left after the points above.
+- **`busy_timeout` 0 everywhere.** This is what the server effectively ran with, but `tools/seed-game-history` shares the server's client and has to wait for the server's writes. It used to set the PRAGMA itself before each operation (`withBusyTimeout`), on the connection the next operation was about to take over; with a connection per transaction that no longer reaches a transaction. One rule in the client serves both, and the tool's wrapper is removed.
+- **Make the second writer in a process wait in JavaScript** (a queue in front of write transactions). Not done here: it changes behaviour rather than keeping it. A transaction body that writes through `db` instead of `tx`, or opens a second transaction, fails at once today and would deadlock behind such a queue.
+
+**Consequences:**
+- A server write now waits up to `SQLITE_BUSY_TIMEOUT_MS` (default 5000) for a lock another process holds, with the event loop blocked for the wait. Before, only statements issued before the first transaction did. This is what lets `pnpm seed:history` run beside the server without either side failing. A process that holds the write lock for a long time stalls the server for the timeout on every write; lower the value to bound that.
+- Inside one process nothing changes for the loser of a race: `SQLITE_BUSY` at once, and no retry. What changes is what follows: the next write is no longer lost.
+- With a timeout above 0, the client must be the only one its process has on the database file. A second client's transaction would be a lock "of another process" that never ends.
+- The client relies on libsql's local client being synchronous: the statements from a connection's `PRAGMA` to its `BEGIN` are issued with no `await` between them, so no other transaction of the client can start in between. A driver whose `execute` yields first (0.18 awaits its pool) breaks that, and `tests/db/sqlite-client.test.ts` ("two transactions begun in the same tick") fails.
+- A connection is opened per transaction. 0.14 already opened a new one after every transaction, so the cost is the same.
+- A private in-memory database (`:memory:` without `cache=shared`) is refused: a transaction's connection would open a different, empty database. `normalizeLibsqlUrl` already rewrites `DATABASE_URL=:memory:`.
+- The CodeQL query `raw-sql-outside-allowlist` allows `db/sqlite-client.ts`, which issues the PRAGMAs and transaction control and forwards Drizzle's statements.
+
+**Not covered:** `scripts/bootstrap-dev.mjs` and three older test files (`f4-holding-writes-relative`, `f26-unique-constraint-detection`, `system-settings`) still create a plain `@libsql/client` client. Each is a short-lived process that runs few transactions.
+
+**Revisit when:** `@libsql/client` can run setup on every connection it opens and discards (or resets) a connection after `SQLITE_BUSY`, or the server needs more than one process on the database.

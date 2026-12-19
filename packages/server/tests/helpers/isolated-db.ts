@@ -7,7 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import * as schema from '../../src/db/schema.sqlite.js';
 import type { createTestDb } from './app.js';
-import { createTestClient } from './libsql-client.js';
+import { createSqliteClient } from '../../src/db/sqlite-client.js';
 
 const migrationsFolder = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../drizzle/sqlite');
 
@@ -50,29 +50,42 @@ async function removeStaleDatabases(): Promise<void> {
 let staleDatabasesRemoved: Promise<void> | null = null;
 
 /**
+ * A path for a database file of this test's own, and the call that deletes the file.
+ * Close every client on it before calling `remove`.
+ */
+export async function createTestDatabaseFile(): Promise<{ file: string; remove: () => Promise<void> }> {
+  staleDatabasesRemoved ??= removeStaleDatabases();
+  await staleDatabasesRemoved;
+
+  const file = path.join(os.tmpdir(), `${FILE_PREFIX}${randomUUID()}.db`);
+  return {
+    file,
+    remove: async () => {
+      await Promise.all(['', '-journal', '-wal', '-shm'].map((suffix) => removeUnlessLocked(file + suffix)));
+    },
+  };
+}
+
+/**
  * A migrated database that no other test can see, for tests that assert on
  * everything a whole-database pass (a worker sweep, an invariant check) did.
  * `createTestDb()` shares one in-memory database per file, and libsql has no
- * private in-memory form that survives a transaction, so this is a temp file.
+ * private in-memory form that a second connection can open, so this is a temp file.
  * Call `dispose` when the test ends.
  */
 export async function createIsolatedTestDb(): Promise<{
   db: Awaited<ReturnType<typeof createTestDb>>;
   dispose: () => Promise<void>;
 }> {
-  staleDatabasesRemoved ??= removeStaleDatabases();
-  await staleDatabasesRemoved;
-
-  const file = path.join(os.tmpdir(), `${FILE_PREFIX}${randomUUID()}.db`);
-  const client = createTestClient(`file:${file}`);
+  const { file, remove } = await createTestDatabaseFile();
+  const client = await createSqliteClient(`file:${file}`);
   const db = drizzle(client, { schema });
   await migrate(db, { migrationsFolder });
-  await client.execute('PRAGMA foreign_keys = ON');
   return {
     db,
     dispose: async () => {
       client.close();
-      await Promise.all(['', '-journal', '-wal', '-shm'].map((suffix) => removeUnlessLocked(file + suffix)));
+      await remove();
     },
   };
 }

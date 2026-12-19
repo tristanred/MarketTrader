@@ -102,6 +102,33 @@ jobs:
       - name: Start pnpm dev and wait for the app to answer
         run: pnpm smoke:dev
 
+  # Runs every benchmark once and every load scenario for a second. It proves
+  # they still execute and gates on nothing else: a shared runner's timings say
+  # nothing about the app, so none are compared (docs/benchmarks.md).
+  bench-smoke:
+    name: Benchmarks still run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # `pnpm bench:smoke` builds the shared package first.
+      - name: Run every benchmark once
+        run: pnpm bench:smoke
+
   e2e:
     name: End-to-end (Playwright)
     runs-on: ubuntu-latest

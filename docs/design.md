@@ -705,6 +705,10 @@ So a test for "an order placed while the market is closed fills at the open" set
 
 **Known limits of the suite.** Chromium only. SQLite only. Stock analysis is always on, because the mock LLM turns it on: the "not configured" state is covered by the server and component suites. The mock provider knows seven symbols (`MOCK_PRICE_MAP`).
 
+## Benchmarks
+
+`pnpm bench` times services, routes, workers and the frontend's logic in process; `pnpm bench:load` puts a real server process under HTTP and WebSocket load. Both save a labelled result and compare a later run against it, which is how a change to the database client, an order path or the leaderboard is checked for a slowdown. CI only checks that every benchmark still runs. What each one measures, and how to read a comparison: `docs/benchmarks.md` (ADR-024).
+
 ---
 
 ## Feature Roadmap (post-MVP)

@@ -2,7 +2,8 @@
  * @name Raw SQL outside the PRAGMA allowlist
  * @description All database access goes through the Drizzle query builder; raw SQL (sql.raw,
  *              db.run/execute/all/get/values, the driver client, $client) is only allowed for
- *              the connection PRAGMAs in packages/server/src/db/index.ts.
+ *              the connection PRAGMAs in packages/server/src/db/index.ts and in the SQLite
+ *              driver adapter, packages/server/src/db/sqlite-client.ts.
  * @kind problem
  * @problem.severity warning
  * @precision medium
@@ -41,11 +42,16 @@ predicate isPragma(Expr e) {
   e.(TemplateLiteral).getElement(0).(TemplateElement).getValue().regexpMatch("(?is)\\s*PRAGMA\\s.*")
 }
 
-/** The connection-setup PRAGMAs in db/index.ts. */
+/**
+ * The connection-setup PRAGMAs in db/index.ts, and the SQLite driver adapter: it issues each
+ * connection's PRAGMAs and the transaction control, and forwards the statements Drizzle built.
+ */
 predicate isAllowlisted(DataFlow::MethodCallNode c) {
   MarketTrader::serverFile(c.getFile(), "db/index.ts") and
   c.getMethodName() = "execute" and
   isPragma(c.getArgument(0).asExpr())
+  or
+  MarketTrader::serverFile(c.getFile(), "db/sqlite-client.ts")
 }
 
 from DataFlow::Node site, string what
@@ -84,4 +90,4 @@ where
   )
 select site,
   "Raw SQL via " + what +
-    "; use the Drizzle query builder (only the PRAGMAs in db/index.ts may bypass it)."
+    "; use the Drizzle query builder (only the PRAGMAs in db/index.ts and the driver adapter db/sqlite-client.ts may bypass it)."

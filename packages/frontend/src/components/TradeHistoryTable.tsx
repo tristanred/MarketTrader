@@ -26,7 +26,11 @@ interface TradeGroup {
   lastAt: string;
 }
 
-function groupTrades(trades: readonly Trade[]): TradeGroup[] {
+/**
+ * The trades merged into one row per symbol, direction and price, with the
+ * quantity and fill count summed, newest group first.
+ */
+export function groupTrades(trades: readonly Trade[]): TradeGroup[] {
   const map = new Map<string, TradeGroup>();
   for (const t of trades) {
     const key = `${t.symbol}|${t.direction}|${t.price}`;

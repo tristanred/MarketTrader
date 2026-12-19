@@ -128,6 +128,14 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   otherwise                           → @libsql/client driver
   ```
 - Test databases use `DATABASE_URL=:memory:` (SQLite in-memory)
+- The SQLite client is `createSqliteClient` (`db/sqlite-client.ts`, ADR-023), for the server and the
+  test fixtures alike. Each transaction runs on a connection of its own, closed when it settles:
+  `@libsql/client` 0.14 leaves a transaction's connection for the garbage collector, and on Windows
+  the native library then crashes the process at random (an access violation, exit code 3221225477).
+  The client sets `foreign_keys` on every connection and owns `busy_timeout`, so never send either
+  PRAGMA yourself. A write waits `SQLITE_BUSY_TIMEOUT_MS` only for a lock another process holds. Two
+  writers inside one process never wait for each other (libsql is synchronous, so that wait blocks
+  the event loop and still fails): the second gets `SQLITE_BUSY` at once and nothing retries it.
 
 ---
 
@@ -583,6 +591,43 @@ needs a spec there, in the same PR.
 
 ---
 
+## Benchmarks
+
+`pnpm bench` times in-process code with Vitest's bench mode (`packages/server/bench`,
+`packages/frontend/bench`); `pnpm bench:load` starts a real server process and loads it with
+autocannon (HTTP) and `ws` (sockets) from `packages/server/bench/load` (ADR-024,
+`docs/benchmarks.md`). Run them before merging a change to the database client, an order path,
+the price poller or the leaderboard — nothing else will notice a slowdown.
+
+```bash
+pnpm bench                      # every in-process benchmark; `pnpm bench trading` filters by file
+pnpm bench:load                 # every load scenario; `--scenario mixed-play`, `--list`
+pnpm bench --save main          # keep a labelled result (bench-results/, gitignored) ...
+pnpm bench --compare main       # ... and show a later run against it. Same flags on bench:load
+pnpm bench:smoke                # what CI runs: everything once, no timings compared
+```
+
+- **Seed in a file-level `beforeAll`.** Vitest's bench runner does not run a hook declared inside
+  a `describe`; the benchmark then throws on an undefined fixture, on every iteration.
+- **A benchmark that throws is not a failed run to Vitest**: it prints an empty row and exits 0.
+  `scripts/bench.mjs` fails on any benchmark without samples, so run through `pnpm bench`, not
+  `vitest bench` directly, when the exit code matters.
+- **Never time a refusal.** A DB or HTTP benchmark checks its result and throws (`injectOk` takes
+  the expected status); a load scenario fails on any error or non-2xx response. A route that
+  starts answering 4xx is otherwise reported as a speed-up.
+- **Use the production client.** `openBenchDb` returns the `db` singleton on a fresh SQLite file
+  per bench file (`BENCH_DATABASE_URL` for Postgres). Seed through `seedWorld`, which goes through
+  the real services, so the single-writer rules for cash and holdings hold here too.
+- **Sizes and timings go through `benchOptions()` and `sized(full, smoke)`**, or the smoke pass
+  seeds the full dataset and CI's job times out.
+- **CI compares no timings**, and must not start to: a shared runner's noise is larger than the
+  regressions worth catching. Figures compare two builds on one machine; the load server runs with
+  logging, rate limits and real upstreams off, so they are not production capacity either.
+- A change to anything a benchmark calls keeps that benchmark working in the same PR;
+  `pnpm bench:smoke` is the check.
+
+---
+
 ## Business Rules (do not violate)
 
 1. Market orders fill immediately at the last fetched price (no order book). Limit/stop/bracket
@@ -778,6 +823,7 @@ When a PR gets an alert, fix the code. Change the query only if the alert is a g
 - `docs/observability.md` — the metric catalogue and what is instrumented
 - `docs/pii-inventory.md` — every piece of personal data stored; update it when you add one
 - `docs/codeql.md` — the invariant queries, their status, and how to write one
+- `docs/benchmarks.md` — what each benchmark and load scenario measures, and how to compare two builds
 - `docs/superpowers/specs/2026-05-08-markettrader-design.md` — the initial full spec
 
 ---

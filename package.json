@@ -16,6 +16,9 @@
     "lint": "pnpm -r lint",
     "e2e": "pnpm --filter frontend e2e",
     "smoke:dev": "node scripts/smoke-dev.mjs",
+    "bench": "node scripts/bench.mjs",
+    "bench:load": "node scripts/bench.mjs --load",
+    "bench:smoke": "node scripts/bench.mjs --smoke --all",
     "release:tag": "node scripts/tag-release.mjs",
     "seed:history": "pnpm --filter @markettrader/tools-seed-game-history start",
     "docs:achievements": "pnpm --filter @markettrader/frontend exec node ./scripts/generate-achievement-docs.mjs"

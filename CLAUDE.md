@@ -522,6 +522,11 @@ pnpm test
 pnpm typecheck
 pnpm lint
 
+# Starts the real `pnpm dev` and waits for /api/health to answer through Vite.
+# Needs ports 3000 and 5173 free. CI runs it on Linux, Windows and macOS, because
+# no test launches the app the way a developer does.
+pnpm smoke:dev
+
 # Frontend Playwright e2e (starts its own API + Vite servers; see End-to-End Tests)
 pnpm --filter frontend e2e
 

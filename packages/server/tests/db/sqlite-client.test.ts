@@ -269,31 +269,60 @@ describe('createSqliteClient', () => {
     });
   });
 
-  // libsql leaves a connection whose statement failed with SQLITE_BUSY on the snapshot that
-  // statement read: without a new connection the reads below return stale rows and the write
-  // fails with SQLITE_BUSY_SNAPSHOT until the garbage collector happens to run.
+  // A statement that fails with SQLITE_BUSY stays active on its connection until it is garbage
+  // collected, because libsql does not reset it. Until then the connection cannot end a
+  // transaction: its reads stay on one snapshot, and a write on it is reported as done but is
+  // never committed, holds the write lock, and is dropped when the statement is collected.
   describe('after SQLITE_BUSY on the client’s own connection', () => {
-    it('reads what was committed since, and writes again', async () => {
-      const url = await createDatabase();
-      const connections = watchNativeConnections();
-      const client = await createSqliteClient(url);
+    async function refuseOneWrite(client: Client): Promise<void> {
       const holder = await client.transaction();
       await holder.execute("INSERT INTO parent VALUES ('in the transaction')");
-
       await expect(client.execute("INSERT INTO parent VALUES ('refused')")).rejects.toMatchObject({
         code: 'SQLITE_BUSY',
       });
       await holder.commit();
+    }
+
+    it('a later write is committed and leaves the write lock free', async () => {
+      const url = await createDatabase();
+      const client = await openClient(url);
+      await refuseOneWrite(client);
+
+      await client.execute("INSERT INTO parent VALUES ('written after')");
+
+      const other = createClient({ url });
+      cleanups.push(() => other.close());
+      expect(await parents(other)).toEqual(['in the transaction', 'written after']);
+      await other.execute("INSERT INTO parent VALUES ('by another connection')");
+      const tx = await client.transaction();
+      await tx.commit();
+    });
+
+    it('later reads see what was committed since', async () => {
+      const url = await createDatabase();
+      const client = await openClient(url);
+      await refuseOneWrite(client);
+
+      const seen = [await parents(client)];
       const later = await client.transaction();
       await later.execute("INSERT INTO parent VALUES ('later')");
       await later.commit();
+      seen.push(await parents(client));
 
-      expect(await parents(client)).toEqual(['in the transaction', 'later']);
-      await client.execute("INSERT INTO parent VALUES ('written again')");
+      expect(seen).toEqual([['in the transaction'], ['in the transaction', 'later']]);
+    });
+
+    it('the connection that replaces it enforces foreign keys, and both are closed', async () => {
+      const url = await createDatabase();
+      const connections = watchNativeConnections();
+      const client = await createSqliteClient(url);
+      await refuseOneWrite(client);
+
       expect(await pragma(client, 'foreign_keys')).toBe(1);
       client.close();
-      // Its first connection, the one that replaced it, and the two transactions'.
-      expect(connections.opened()).toBe(4);
+
+      // Its first connection, the one that replaced it, and the transaction's.
+      expect(connections.opened()).toBe(3);
       expect(connections.leftOpen()).toBe(0);
     });
   });

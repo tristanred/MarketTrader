@@ -209,9 +209,11 @@ class SqliteClient implements Client {
     }
   }
 
-  // libsql leaves a connection whose statement failed with SQLITE_BUSY on the read snapshot
-  // that statement took: it reads stale rows and refuses every write (SQLITE_BUSY_SNAPSHOT)
-  // until the statement is garbage collected. A new connection has no such statement.
+  // A statement that fails with SQLITE_BUSY stays active on its connection until it is
+  // garbage collected: libsql does not reset it. Until then the connection cannot end a
+  // transaction. Its reads stay on one snapshot, and a write on it is reported as done but
+  // is never committed, keeps the write lock, and is dropped when the statement is
+  // collected. A new connection has no such statement.
   async #replaceOwnConnection(): Promise<void> {
     const stale = this.#own;
     this.#own = createClient({ url: this.#url });

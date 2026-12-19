@@ -1,6 +1,10 @@
-import { context, trace } from '@opentelemetry/api';
-import { logs, SeverityNumber } from '@opentelemetry/api-logs';
-import { WebTracerProvider, BatchSpanProcessor } from '@opentelemetry/sdk-trace-web';
+import { context, logs, propagation, SeverityNumber, trace } from '@opentelemetry/api';
+import {
+  CompositePropagator,
+  W3CBaggagePropagator,
+  W3CTraceContextPropagator,
+} from '@opentelemetry/core';
+import { TracerProvider, BatchSpanProcessor, StackContextManager } from '@opentelemetry/sdk-trace';
 import { LoggerProvider, BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { resourceFromAttributes } from '@opentelemetry/resources';
@@ -55,16 +59,25 @@ export function initBrowserTelemetry(): void {
     'git.commit': buildInfo.commit,
   });
 
-  const tracerProvider = new WebTracerProvider({
+  const tracerProvider = new TracerProvider({
     resource,
     spanProcessors: [
-      new BatchSpanProcessor(new OTLPTraceExporter({ url: `${base}/v1/traces` })),
+      new BatchSpanProcessor({ exporter: new OTLPTraceExporter({ url: `${base}/v1/traces` }) }),
     ],
   });
-  // The default StackContextManager is deliberate: ZoneContextManager would
-  // pull in zone.js, which is a large dependency and patches globals the app
-  // does not otherwise rely on.
-  tracerProvider.register();
+  trace.setGlobalTracerProvider(tracerProvider);
+  // StackContextManager is deliberate: ZoneContextManager would pull in
+  // zone.js, which is a large dependency and patches globals the app does not
+  // otherwise rely on.
+  context.setGlobalContextManager(new StackContextManager().enable());
+  // What carries `traceparent` to the API. The SDK's tracer provider no longer
+  // registers a propagator itself, and without one the fetch instrumentation
+  // injects nothing and the server's span starts a trace of its own.
+  propagation.setGlobalPropagator(
+    new CompositePropagator({
+      propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+    }),
+  );
 
   const loggerProvider = new LoggerProvider({
     resource,
@@ -189,7 +202,7 @@ function registerErrorCapture(): void {
  * reliable place to force an export.
  */
 function flushOnHide(
-  tracerProvider: WebTracerProvider,
+  tracerProvider: TracerProvider,
   loggerProvider: LoggerProvider,
   meterProvider: MeterProvider,
 ): void {

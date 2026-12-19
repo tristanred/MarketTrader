@@ -1,4 +1,6 @@
-import { NodeSDK, logs, metrics } from '@opentelemetry/sdk-node';
+import { NodeSDK } from '@opentelemetry/sdk-node';
+import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
+import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { defaultResource, resourceFromAttributes } from '@opentelemetry/resources';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
@@ -47,13 +49,13 @@ export function initTelemetry(): void {
     resource: defaultResource().merge(resourceFromAttributes({ ...resourceAttributes })),
     traceExporter: new OTLPTraceExporter({ url: signalUrl('/v1/traces') }),
     metricReaders: [
-      new metrics.PeriodicExportingMetricReader({
+      new PeriodicExportingMetricReader({
         exporter: new OTLPMetricExporter({ url: signalUrl('/v1/metrics') }),
         exportIntervalMillis: env.OTEL_METRIC_EXPORT_INTERVAL_MS,
       }),
     ],
     logRecordProcessors: [
-      new logs.BatchLogRecordProcessor({
+      new BatchLogRecordProcessor({
         exporter: new OTLPLogExporter({ url: signalUrl('/v1/logs') }),
       }),
     ],

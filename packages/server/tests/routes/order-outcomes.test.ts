@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import type { FastifyInstance } from 'fastify';
 import { eq, inArray } from 'drizzle-orm';
 import { metrics as metricsApi } from '@opentelemetry/api';
-import { metrics as metricsSdk } from '@opentelemetry/sdk-node';
+import * as metricsSdk from '@opentelemetry/sdk-metrics';
 import type { WsServerEvent } from '@markettrader/shared';
 import { createTestAppWithDb, createTestDb, registerAdmin } from '../helpers/app.js';
 import { buildApp } from '../../src/app.js';

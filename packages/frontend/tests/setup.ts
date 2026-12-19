@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 
 // jsdom has no ResizeObserver, and Radix's floating layers (Popover) reach
 // for it on mount.

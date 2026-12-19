@@ -1,10 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { metrics as metricsApi } from '@opentelemetry/api';
-import { metrics as metricsSdk } from '@opentelemetry/sdk-node';
+import * as metricsSdk from '@opentelemetry/sdk-metrics';
 
-// Types come off the sdk-node namespace re-export rather than a direct
-// `@opentelemetry/sdk-metrics` import — that package is a transitive dependency
-// and is not resolvable from this workspace package under pnpm.
 type ResourceMetrics = metricsSdk.ResourceMetrics;
 type NumberDataPoint = metricsSdk.DataPoint<number>;
 

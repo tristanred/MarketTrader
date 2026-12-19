@@ -12,7 +12,7 @@ function est(year: number, monthIdx: number, day: number, h: number, m: number):
 }
 const iso = (d: Date) => d.toISOString();
 
-// Tuesday 2026-12-08, two days after the 23/5 launch.
+// Tuesday 2026-12-08.
 const TUE_1600 = est(2026, 11, 8, 16, 0);
 const TUE_2100 = est(2026, 11, 8, 21, 0);
 

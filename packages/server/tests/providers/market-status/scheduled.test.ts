@@ -24,7 +24,7 @@ async function statusAt(now: Date, upstream: FakeUpstream): Promise<MarketStatus
   return new ScheduledMarketStatus(upstream, () => now).getStatus();
 }
 
-// Tuesday 2026-12-08, two days after the 23/5 launch.
+// Tuesday 2026-12-08.
 describe('ScheduledMarketStatus', () => {
   it('answers OVERNIGHT from the schedule without asking upstream', async () => {
     const upstream = new FakeUpstream('POSTPOST');

@@ -277,7 +277,7 @@ describe('YahooProvider.getHistory', () => {
   });
 
   describe('1d window', () => {
-    // Tuesday 2026-12-08 18:00 ET, after-hours, two days after the 23/5 launch.
+    // Tuesday 2026-12-08 18:00 ET, after-hours.
     const NOW = new Date('2026-12-08T23:00:00Z');
 
     beforeEach(() => {
@@ -693,7 +693,7 @@ describe('YahooProvider session prices', () => {
   const extendedOn = () =>
     new YahooProvider(RuntimeConfig.fromEnvironment({ MARKET_HOURS_INCLUDE_EXTENDED: true }));
 
-  // Tuesday 2026-12-08, after the 23/5 launch. ET is UTC-5.
+  // Tuesday 2026-12-08. ET is UTC-5.
   const MON_CLOSE = new Date('2026-12-07T21:00:00Z');
   const MON_POST = new Date('2026-12-08T00:59:00Z');
   const TUE_PRE = new Date('2026-12-08T13:00:00Z');

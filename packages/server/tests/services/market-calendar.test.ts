@@ -133,7 +133,7 @@ describe('tradingDayWindow', () => {
   const EXTENDED = { includeExtended: true, includeOvernight: false };
   const ALL = { includeExtended: true, includeOvernight: true };
 
-  // Tuesday 2026-12-08 is two days after the 23/5 launch.
+  // Tuesday 2026-12-08.
   it('is the regular session when extended hours do not count', () => {
     const now = est(2026, 11, 8, 18, 0);
     expect(tradingDayWindow(now, REGULAR_ONLY)).toEqual(mostRecentTradingSession(now));
@@ -194,8 +194,7 @@ describe('tradingDayWindow', () => {
     });
   });
 
-  it('has no night part before the 23/5 launch, and one from the launch night on', () => {
-    expect(tradingDayWindow(est(2026, 11, 4, 12, 0), ALL).start).toEqual(est(2026, 11, 4, 4, 0));
+  it("starts a Monday at Sunday's 21:00 night open", () => {
     expect(tradingDayWindow(est(2026, 11, 7, 10, 0), ALL).start).toEqual(est(2026, 11, 6, 21, 0));
   });
 });
@@ -208,7 +207,7 @@ describe('sessionWindowAt (23/5 schedule)', () => {
   };
 
   it('opens the week with a night session on Sunday at 21:00 ET', () => {
-    // 2026-12-06 is the launch Sunday.
+    // 2026-12-06 is a Sunday.
     expect(state(est(2026, 11, 6, 20, 59))).toBe('CLOSED');
     expect(state(est(2026, 11, 6, 21, 0))).toBe('OVERNIGHT');
     expect(start(est(2026, 11, 6, 23, 30))).toBe(est(2026, 11, 6, 21, 0).toISOString());
@@ -248,13 +247,6 @@ describe('sessionWindowAt (23/5 schedule)', () => {
     expect(state(est(2026, 11, 24, 21, 30))).toBe('CLOSED');
     expect(state(est(2026, 11, 25, 2, 0))).toBe('CLOSED');
     expect(state(est(2026, 11, 25, 10, 0))).toBe('CLOSED');
-  });
-
-  it('keeps nights closed before the 23/5 launch', () => {
-    // The Wednesday and Thursday before launch.
-    expect(state(est(2026, 11, 2, 22, 0))).toBe('CLOSED');
-    expect(state(est(2026, 11, 3, 1, 0))).toBe('CLOSED');
-    expect(state(est(2026, 11, 3, 10, 0))).toBe('REGULAR');
   });
 
   it('anchors a summer night session to 21:00 EDT', () => {

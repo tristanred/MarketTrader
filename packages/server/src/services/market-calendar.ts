@@ -90,13 +90,6 @@ export function isRegularSessionOpen(now: Date = new Date()): boolean {
   return isTradingDay(p) && minutes >= 9 * 60 + 30 && minutes < 16 * 60;
 }
 
-/**
- * When US exchanges began 23/5 trading: Sunday 2026-12-06 21:00 ET. Before this
- * instant there was no night session, so earlier dates keep their old meaning
- * and a build deployed ahead of the launch does not announce one early.
- */
-export const NIGHT_SESSION_LAUNCH = new Date('2026-12-07T02:00:00Z');
-
 /** A session the schedule considers tradable, and the instant it began. */
 export interface OpenSessionWindow {
   state: 'OVERNIGHT' | 'PRE' | 'REGULAR' | 'POST';
@@ -111,25 +104,24 @@ export type SessionWindow = OpenSessionWindow | { state: 'CLOSED' };
  * pre-market 04:00–09:30, regular 09:30–16:00, after-hours 16:00–20:00, closed
  * for the 20:00–21:00 pause, weekends and NYSE holidays. A night session
  * belongs to the day it leads into, so it only runs when that day is a trading
- * day: Sunday evening opens the week, Friday evening does not.
+ * day: Sunday evening opens the week, Friday evening does not. The schedule is
+ * the one in force since 23/5 trading began on 2026-12-06; it is asked about
+ * the present, never about a date before that.
  *
  * Half-day early closes are not modeled, as elsewhere in this module.
  */
 export function sessionWindowAt(now: Date = new Date()): SessionWindow {
   const today = nyParts(now);
   const minutes = today.hour * 60 + today.minute;
-  const nightsRun = now.getTime() >= NIGHT_SESSION_LAUNCH.getTime();
 
   if (minutes >= 21 * 60) {
-    return nightsRun && isTradingDay(nextDayParts(today))
+    return isTradingDay(nextDayParts(today))
       ? { state: 'OVERNIGHT', start: nyDateAt(today, 21, 0) }
       : { state: 'CLOSED' };
   }
   if (!isTradingDay(today)) return { state: 'CLOSED' };
   if (minutes < 4 * 60) {
-    return nightsRun
-      ? { state: 'OVERNIGHT', start: nyDateAt(previousDayParts(today), 21, 0) }
-      : { state: 'CLOSED' };
+    return { state: 'OVERNIGHT', start: nyDateAt(previousDayParts(today), 21, 0) };
   }
   if (minutes < 9 * 60 + 30) return { state: 'PRE', start: nyDateAt(today, 4, 0) };
   if (minutes < 16 * 60) return { state: 'REGULAR', start: nyDateAt(today, 9, 30) };
@@ -158,12 +150,8 @@ export function tradingDayWindow(now: Date, policy: SessionPolicy): TradingSessi
   const today = nyParts(now);
   const minutes = today.hour * 60 + today.minute;
   const withNight = policy.includeOvernight;
-  const dayStart = (day: NyParts): Date => {
-    const night = nyDateAt(previousDayParts(day), 21, 0);
-    return withNight && night.getTime() >= NIGHT_SESSION_LAUNCH.getTime()
-      ? night
-      : nyDateAt(day, 4, 0);
-  };
+  const dayStart = (day: NyParts): Date =>
+    withNight ? nyDateAt(previousDayParts(day), 21, 0) : nyDateAt(day, 4, 0);
 
   if (withNight && sessionWindowAt(now).state === 'OVERNIGHT' && minutes >= 21 * 60) {
     const tomorrow = nextDayParts(today);

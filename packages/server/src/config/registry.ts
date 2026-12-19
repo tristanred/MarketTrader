@@ -235,8 +235,9 @@ export const CONFIG_REGISTRY = {
   MARKET_HOURS_INCLUDE_OVERNIGHT: {
     category: 'market-hours', kind: 'boolean', mutability: 'live',
     description:
-      'Count the 21:00–04:00 ET night session as open for trading. Needs MARKET_HOURS_INCLUDE_EXTENDED; ' +
-      'an order still waits until its stock has a price printed that night. While off, night prices are ignored.',
+      'Count the 21:00–04:00 ET night session as open for trading. Needs MARKET_HOURS_INCLUDE_EXTENDED, and a ' +
+      'price source that publishes night prices: Yahoo did not as of 2026-12-18, so with it every night order ' +
+      'waits for the morning while its symbol is quoted each tick. While off, night prices are ignored.',
   },
 
   // ── workers ─────────────────────────────────────────────────────────────

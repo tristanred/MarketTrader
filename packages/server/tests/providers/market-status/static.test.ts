@@ -40,15 +40,13 @@ describe('StaticMarketStatus', () => {
     expect((await provider.getStatus()).state).toBe('POST');
   });
 
-  it('returns CLOSED late at night on a weekday', async () => {
-    vi.setSystemTime(nyEdt(2026, 4, 12, 22, 0));
-    expect((await provider.getStatus()).state).toBe('CLOSED');
-  });
-
-  it('returns OVERNIGHT late at night once 23/5 trading has launched', async () => {
-    // Tuesday 2026-12-08 22:00 EST (UTC-5), two days after the launch.
+  it('returns OVERNIGHT late at night before a trading day, with the 21:00 ET start', async () => {
+    // Tuesday 2026-12-08 22:00 EST (UTC-5).
     vi.setSystemTime(new Date(Date.UTC(2026, 11, 9, 3, 0)));
-    expect((await provider.getStatus()).state).toBe('OVERNIGHT');
+    expect(await provider.getStatus()).toMatchObject({
+      state: 'OVERNIGHT',
+      sessionStart: '2026-12-09T02:00:00.000Z',
+    });
   });
 
   it('returns CLOSED during the 20:00–21:00 ET pause', async () => {

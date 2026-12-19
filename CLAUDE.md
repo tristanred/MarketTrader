@@ -128,10 +128,14 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   otherwise                           → @libsql/client driver
   ```
 - Test databases use `DATABASE_URL=:memory:` (SQLite in-memory)
-- A test fixture creates its libsql client with `createTestClient` (`tests/helpers/libsql-client.ts`),
-  which runs each transaction on a connection of its own and closes it. `@libsql/client` 0.14 leaves a
-  transaction's connection for the garbage collector, and on Windows the native library then crashes
-  the test worker at random (an access violation, exit code 3221225477).
+- The SQLite client is `createSqliteClient` (`db/sqlite-client.ts`, ADR-023), for the server and the
+  test fixtures alike. Each transaction runs on a connection of its own, closed when it settles:
+  `@libsql/client` 0.14 leaves a transaction's connection for the garbage collector, and on Windows
+  the native library then crashes the process at random (an access violation, exit code 3221225477).
+  The client sets `foreign_keys` on every connection and owns `busy_timeout`, so never send either
+  PRAGMA yourself. A write waits `SQLITE_BUSY_TIMEOUT_MS` only for a lock another process holds. Two
+  writers inside one process never wait for each other (libsql is synchronous, so that wait blocks
+  the event loop and still fails): the second gets `SQLITE_BUSY` at once and nothing retries it.
 
 ---
 

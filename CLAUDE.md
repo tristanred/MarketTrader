@@ -514,6 +514,11 @@ pnpm dev
 pnpm --filter server dev
 pnpm --filter frontend dev
 
+# The server's `dev` script runs `tsx watch` through scripts/dev-server.mjs, not directly.
+# Under `pnpm -r --parallel` stdin is a pipe that `tsx watch` reads, and on Windows the
+# server then freezes at load, silently, as soon as any ES module imports `node:process`.
+# Keep the launcher; tests/dev-server-launcher.test.ts reproduces the hang.
+
 # Tests / typecheck / lint (root-level, runs across all packages)
 # Note: `pnpm test` and `pnpm typecheck` build @markettrader/shared first.
 # Running `pnpm --filter server test` directly can fail on stale shared types —

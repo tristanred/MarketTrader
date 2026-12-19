@@ -1,4 +1,3 @@
-import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { migrate } from 'drizzle-orm/libsql/migrator';
 import * as schema from '../../src/db/schema.sqlite.js';
@@ -10,6 +9,7 @@ import type { MarketStatusProvider } from '../../src/providers/market-status/int
 import { MockStockProvider } from './mock-provider.js';
 import { MockMarketStatusProvider } from './mock-market-status.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
+import { createTestClient } from './libsql-client.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type { UsageTracker } from '../../src/limits/usage-tracker.js';
@@ -24,7 +24,7 @@ export async function createTestDb() {
   // sees its own empty DB. Vitest isolates files into separate workers, so
   // there's no cross-file bleed; multiple createTestDb() calls within a single
   // file do share state, which is fine as long as fixtures use unique IDs.
-  const client = createClient({ url: 'file::memory:?cache=shared' });
+  const client = createTestClient('file::memory:?cache=shared');
   const db = drizzle(client, { schema });
   await migrate(db, { migrationsFolder });
   // Match production: enforce FKs so cascade/restrict actions fire in tests.

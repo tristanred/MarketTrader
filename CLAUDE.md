@@ -128,6 +128,10 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   otherwise                           → @libsql/client driver
   ```
 - Test databases use `DATABASE_URL=:memory:` (SQLite in-memory)
+- A test fixture creates its libsql client with `createTestClient` (`tests/helpers/libsql-client.ts`),
+  which runs each transaction on a connection of its own and closes it. `@libsql/client` 0.14 leaves a
+  transaction's connection for the garbage collector, and on Windows the native library then crashes
+  the test worker at random (an access violation, exit code 3221225477).
 
 ---
 

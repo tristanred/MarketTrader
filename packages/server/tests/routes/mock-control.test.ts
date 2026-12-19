@@ -37,6 +37,28 @@ describe('mock control routes (/__e2e)', () => {
     expect((await get('/stocks/AAPL')).json()).toMatchObject({ symbol: 'AAPL', price: 212.5 });
   });
 
+  it('POST /__e2e/prices can name the session a price was printed in, until the next reset', async () => {
+    const { post, get } = await mockedApp();
+    expect((await get('/stocks/AAPL')).json()).not.toHaveProperty('priceSession');
+
+    expect((await post('/__e2e/prices', { symbol: 'AAPL', price: 190, printedIn: 'POST' })).statusCode).toBe(204);
+    expect((await get('/stocks/AAPL')).json()).toMatchObject({ price: 190, priceSession: 'POST' });
+
+    await post('/__e2e/reset');
+    expect((await get('/stocks/AAPL')).json()).not.toHaveProperty('priceSession');
+  });
+
+  it('POST /__e2e/market-state starts the session it sets', async () => {
+    const { post, get } = await mockedApp();
+    const before = Date.now();
+    await post('/__e2e/market-state', { state: 'OVERNIGHT' });
+
+    const status = (await get('/market/status')).json<{ state: string; sessionStart: string }>();
+
+    expect(status.state).toBe('OVERNIGHT');
+    expect(Date.parse(status.sessionStart)).toBeGreaterThanOrEqual(before);
+  });
+
   it('POST /__e2e/market-state changes what /market/status reports', async () => {
     const { post, get } = await mockedApp();
     expect((await post('/__e2e/market-state', { state: 'CLOSED' })).statusCode).toBe(204);

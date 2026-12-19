@@ -18,6 +18,22 @@ describe('MockProvider.getQuote', () => {
     expect(q.priceAt).toBe(q.fetchedAt);
   });
 
+  it('names the session a price was printed in when a test says so, and when', async () => {
+    const p = new MockProvider();
+    expect((await p.getQuote('AAPL')).priceSession).toBeUndefined();
+
+    const before = new Date().toISOString();
+    p.setPrice('aapl', 150, 'REGULAR');
+    const printed = await p.getQuote('AAPL');
+
+    expect(printed).toMatchObject({ price: 150, priceSession: 'REGULAR' });
+    expect(printed.priceAt! >= before).toBe(true);
+    expect(printed.priceAt! <= printed.fetchedAt).toBe(true);
+
+    p.setPrice('AAPL', 151);
+    expect((await p.getQuote('AAPL')).priceSession).toBeUndefined();
+  });
+
   it('returns $100 for unknown symbols', async () => {
     const p = new MockProvider();
     const q = await p.getQuote('ZZZZ');

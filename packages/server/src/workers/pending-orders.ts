@@ -16,7 +16,7 @@ import type { ConfigReader } from '../config/runtime-config.js';
 import { hasSessionPrice, isTradingOpen, sessionPolicy, type FillOptions } from '../services/trading-hours.js';
 import { startIntervalWorker, type IntervalWorker } from './interval-worker.js';
 import { meters } from '../observability/telemetry.js';
-import type { MarketState } from '@markettrader/shared';
+import type { MarketStatusResult } from '@markettrader/shared';
 
 /**
  * One tick of the pending-orders worker. Does, in order:
@@ -85,20 +85,17 @@ export async function runPendingOrdersTick(deps: {
     logger?.error({ err: f.error, tradeId: f.tradeId }, 'expired order could not be cancelled; left open');
   }
 
-  let state: MarketState | null = null;
+  let status: MarketStatusResult | null = null;
   try {
-    state = (await marketStatusProvider.getStatus()).state;
+    status = await marketStatusProvider.getStatus();
   } catch {
     // If we can't determine market state, fall through to "closed" semantics
     // for steps 2 and 3 — better than firing stops on stale data.
   }
-  const openState = state != null && isTradingOpen(state, sessionPolicy(deps.config)) ? state : null;
+  const open = status != null && isTradingOpen(status.state, sessionPolicy(deps.config)) ? status : null;
   // Outside regular hours a symbol only fills once it has traded in the open
   // session; until then its rows stay put and the next tick asks again.
-  const tickAt = new Date();
-  const fill: FillOptions | null = openState && {
-    canFill: (quote) => hasSessionPrice(quote, openState, tickAt),
-  };
+  const fill: FillOptions | null = open && { canFill: (quote) => hasSessionPrice(quote, open) };
 
   // Admins and LIMITS_ENABLED=false have no open-order cap, so the symbol set
   // is unbounded without this ceiling (CLAUDE.md, "Bound the poller's fan-out").

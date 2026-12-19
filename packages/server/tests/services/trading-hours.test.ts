@@ -13,8 +13,8 @@ function est(year: number, monthIdx: number, day: number, h: number, m: number):
 const iso = (d: Date) => d.toISOString();
 
 // Tuesday 2026-12-08, two days after the 23/5 launch.
-const TUE_1800 = est(2026, 11, 8, 18, 0);
-const TUE_2200 = est(2026, 11, 8, 22, 0);
+const TUE_1600 = est(2026, 11, 8, 16, 0);
+const TUE_2100 = est(2026, 11, 8, 21, 0);
 
 describe('isTradingOpen', () => {
   const REGULAR_ONLY = { includeExtended: false, includeOvernight: false };
@@ -65,54 +65,56 @@ describe('sessionPolicy', () => {
 });
 
 describe('hasSessionPrice', () => {
+  const afterHours = { state: 'POST' as const, sessionStart: iso(TUE_1600) };
+  const night = { state: 'OVERNIGHT' as const, sessionStart: iso(TUE_2100) };
+
   it('accepts any quote during the regular session', () => {
-    expect(hasSessionPrice({}, 'REGULAR', est(2026, 11, 8, 11, 0))).toBe(true);
+    expect(hasSessionPrice({}, { state: 'REGULAR' })).toBe(true);
   });
 
   it('accepts a price printed in the current after-hours session', () => {
     const quote = { priceAt: iso(est(2026, 11, 8, 17, 30)), priceSession: 'POST' as const };
-    expect(hasSessionPrice(quote, 'POST', TUE_1800)).toBe(true);
+    expect(hasSessionPrice(quote, afterHours)).toBe(true);
   });
 
   it('refuses the regular close even though it is stamped after 16:00', () => {
     const quote = { priceAt: iso(est(2026, 11, 8, 16, 4)), priceSession: 'REGULAR' as const };
-    expect(hasSessionPrice(quote, 'POST', TUE_1800)).toBe(false);
+    expect(hasSessionPrice(quote, afterHours)).toBe(false);
   });
 
   it("refuses yesterday's after-hours print", () => {
     const quote = { priceAt: iso(est(2026, 11, 7, 19, 59)), priceSession: 'POST' as const };
-    expect(hasSessionPrice(quote, 'POST', TUE_1800)).toBe(false);
+    expect(hasSessionPrice(quote, afterHours)).toBe(false);
   });
 
   it('refuses a quote that does not say when its price was printed', () => {
-    expect(hasSessionPrice({ priceSession: 'POST' }, 'POST', TUE_1800)).toBe(false);
-    expect(hasSessionPrice({}, 'POST', TUE_1800)).toBe(false);
+    expect(hasSessionPrice({ priceSession: 'POST' }, afterHours)).toBe(false);
+    expect(hasSessionPrice({}, afterHours)).toBe(false);
   });
 
   it('goes by the print time alone when the provider names no session', () => {
-    expect(hasSessionPrice({ priceAt: iso(est(2026, 11, 8, 17, 30)) }, 'POST', TUE_1800)).toBe(true);
-    expect(hasSessionPrice({ priceAt: iso(est(2026, 11, 8, 15, 30)) }, 'POST', TUE_1800)).toBe(false);
+    expect(hasSessionPrice({ priceAt: iso(est(2026, 11, 8, 17, 30)) }, afterHours)).toBe(true);
+    expect(hasSessionPrice({ priceAt: iso(est(2026, 11, 8, 15, 30)) }, afterHours)).toBe(false);
   });
 
   it('accepts a night print during the night session, not the 19:59 after-hours print', () => {
-    const night = { priceAt: iso(est(2026, 11, 8, 21, 30)), priceSession: 'OVERNIGHT' as const };
+    const tonight = { priceAt: iso(est(2026, 11, 8, 21, 30)), priceSession: 'OVERNIGHT' as const };
     const evening = { priceAt: iso(est(2026, 11, 8, 19, 59)), priceSession: 'POST' as const };
-    expect(hasSessionPrice(night, 'OVERNIGHT', TUE_2200)).toBe(true);
-    expect(hasSessionPrice(evening, 'OVERNIGHT', TUE_2200)).toBe(false);
+    expect(hasSessionPrice(tonight, night)).toBe(true);
+    expect(hasSessionPrice(evening, night)).toBe(false);
   });
 
-  it('refuses when the schedule has no session open, whatever the reported state', () => {
-    const saturday = est(2026, 11, 12, 8, 0);
-    const quote = { priceAt: iso(est(2026, 11, 12, 7, 30)), priceSession: 'PRE' as const };
-    expect(hasSessionPrice(quote, 'PRE', saturday)).toBe(false);
+  it('refuses every quote when the status does not say when its session began', () => {
+    const quote = { priceAt: iso(est(2026, 11, 8, 17, 30)), priceSession: 'POST' as const };
+    expect(hasSessionPrice(quote, { state: 'POST' })).toBe(false);
   });
 
   it('on a half-day, takes an after-hours print but not the early close', () => {
-    // Upstream reports POST from 13:00 while the schedule still has the regular session open.
-    const now = est(2026, 11, 8, 13, 5);
+    // Upstream reports POST from 13:00; the schedule's window still began at 09:30.
+    const halfDay = { state: 'POST' as const, sessionStart: iso(est(2026, 11, 8, 9, 30)) };
     const post = { priceAt: iso(est(2026, 11, 8, 13, 4)), priceSession: 'POST' as const };
     const close = { priceAt: iso(est(2026, 11, 8, 13, 0)), priceSession: 'REGULAR' as const };
-    expect(hasSessionPrice(post, 'POST', now)).toBe(true);
-    expect(hasSessionPrice(close, 'POST', now)).toBe(false);
+    expect(hasSessionPrice(post, halfDay)).toBe(true);
+    expect(hasSessionPrice(close, halfDay)).toBe(false);
   });
 });

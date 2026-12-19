@@ -7,7 +7,7 @@ import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { StockProviderError, TradeError } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
-import type { MarketState } from '@markettrader/shared';
+import type { MarketStatusResult } from '@markettrader/shared';
 import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { nextSessionClose } from '../services/market-calendar.js';
 import { hasSessionPrice, isTradingOpen, sessionPolicy } from '../services/trading-hours.js';
@@ -304,18 +304,17 @@ export function tradingRoutes(
         // backwards compatibility. `disabled` rejects out-of-hours; `pending`
         // queues the order for settlement at next market open.
         const marketHoursMode = config.get('MARKET_HOURS_MODE');
-        const now = new Date();
-        let marketState: MarketState | null = null;
+        let marketStatus: MarketStatusResult | null = null;
         let closedCode: 'MARKET_CLOSED' | 'NO_SESSION_PRICE' | null = null;
         if (marketHoursMode !== 'instant') {
           try {
-            marketState = (await marketStatusProvider.getStatus()).state;
+            marketStatus = await marketStatusProvider.getStatus();
           } catch {
             // Unknown means closed, as it does for the pending-orders worker:
             // an order placed during a market-status outage is queued and
             // settles at the next confirmed open, never filled on a guess.
           }
-          if (marketState === null || !isTradingOpen(marketState, sessionPolicy(config))) {
+          if (marketStatus === null || !isTradingOpen(marketStatus.state, sessionPolicy(config))) {
             closedCode = 'MARKET_CLOSED';
             if (marketHoursMode === 'disabled') {
               return reply.status(409).send({
@@ -346,7 +345,7 @@ export function tradingRoutes(
 
         // An open extended session still needs a price printed in it: outside
         // regular hours the provider's last price may be the 16:00 close.
-        if (marketState !== null && !closedCode && !hasSessionPrice(quote, marketState, now)) {
+        if (marketStatus !== null && !closedCode && !hasSessionPrice(quote, marketStatus)) {
           closedCode = 'NO_SESSION_PRICE';
           if (marketHoursMode === 'disabled') {
             return reply.status(409).send({

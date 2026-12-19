@@ -13,10 +13,12 @@ import type { MarketStatusProvider } from './interface.js';
 export class StaticMarketStatus implements MarketStatusProvider {
   async getStatus(): Promise<MarketStatusResult> {
     const now = new Date();
+    const window = sessionWindowAt(now);
     return {
-      state: sessionWindowAt(now).state,
+      state: window.state,
       asOf: now.toISOString(),
       source: 'static',
+      ...(window.state !== 'CLOSED' && { sessionStart: window.start.toISOString() }),
     };
   }
 }

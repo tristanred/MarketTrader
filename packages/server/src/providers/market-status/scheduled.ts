@@ -13,12 +13,15 @@ const DAY_ORDER: Partial<Record<MarketState, number>> = {
   POSTPOST: 4,
 };
 
+const TRADING_SESSIONS: ReadonlySet<MarketState> = new Set(['OVERNIGHT', 'PRE', 'REGULAR', 'POST']);
+
 /**
  * Puts the 23/5 clock schedule in front of an upstream {@link MarketStatusProvider}.
  * The schedule answers for the night session and for closed hours, which no
  * upstream reports reliably. Inside the 04:00–20:00 ET trading day the upstream
  * decides, so half-days and unscheduled closures still come through — unless it
- * fails, or still reports a session the clock has already ended.
+ * fails, or still reports a session the clock has already ended. Every answer
+ * that names a trading session carries the instant the schedule says it began.
  */
 export class ScheduledMarketStatus implements MarketStatusProvider {
   constructor(
@@ -28,10 +31,12 @@ export class ScheduledMarketStatus implements MarketStatusProvider {
 
   async getStatus(): Promise<MarketStatusResult> {
     const now = this.now();
+    const window = sessionWindowAt(now);
     const scheduled: MarketStatusResult = {
-      state: sessionWindowAt(now).state,
+      state: window.state,
       asOf: now.toISOString(),
       source: 'static',
+      ...(window.state !== 'CLOSED' && { sessionStart: window.start.toISOString() }),
     };
     if (scheduled.state === 'OVERNIGHT' || scheduled.state === 'CLOSED') return scheduled;
 
@@ -50,6 +55,13 @@ export class ScheduledMarketStatus implements MarketStatusProvider {
     if (upstreamOrder !== undefined && scheduledOrder !== undefined && upstreamOrder < scheduledOrder) {
       return scheduled;
     }
-    return upstream;
+    // No upstream reports when its session began, so the schedule's window
+    // start stands in. On a half-day that is the regular open for a session
+    // that began at 13:00; the quote's own `priceSession` covers the gap.
+    return {
+      ...upstream,
+      ...(scheduled.sessionStart !== undefined &&
+        TRADING_SESSIONS.has(upstream.state) && { sessionStart: scheduled.sessionStart }),
+    };
   }
 }

@@ -32,7 +32,12 @@ describe('ScheduledMarketStatus', () => {
 
     const status = await statusAt(now, upstream);
 
-    expect(status).toEqual({ state: 'OVERNIGHT', asOf: now.toISOString(), source: 'static' });
+    expect(status).toEqual({
+      state: 'OVERNIGHT',
+      asOf: now.toISOString(),
+      source: 'static',
+      sessionStart: est(2026, 11, 8, 21, 0).toISOString(),
+    });
     expect(upstream.calls).toBe(0);
   });
 
@@ -51,6 +56,7 @@ describe('ScheduledMarketStatus', () => {
       state: 'REGULAR',
       asOf: '2026-12-08T15:00:00.000Z',
       source: 'yahoo',
+      sessionStart: est(2026, 11, 8, 9, 30).toISOString(),
     });
   });
 
@@ -58,10 +64,17 @@ describe('ScheduledMarketStatus', () => {
     expect((await statusAt(est(2026, 11, 8, 13, 5), new FakeUpstream('POST'))).state).toBe('POST');
   });
 
-  it('keeps an unscheduled upstream closure', async () => {
-    expect((await statusAt(est(2026, 11, 8, 11, 0), new FakeUpstream('CLOSED'))).state).toBe(
-      'CLOSED',
-    );
+  it('keeps an unscheduled upstream closure, which has no session start', async () => {
+    const status = await statusAt(est(2026, 11, 8, 11, 0), new FakeUpstream('CLOSED'));
+
+    expect(status.state).toBe('CLOSED');
+    expect(status.sessionStart).toBeUndefined();
+  });
+
+  it('says no session began while the schedule is closed', async () => {
+    const status = await statusAt(est(2026, 11, 8, 20, 30), new FakeUpstream('POST'));
+
+    expect(status.sessionStart).toBeUndefined();
   });
 
   it('opens each session on the clock while upstream still reports the one before', async () => {
@@ -87,6 +100,7 @@ describe('ScheduledMarketStatus', () => {
       state: 'POST',
       asOf: now.toISOString(),
       source: 'static',
+      sessionStart: est(2026, 11, 8, 16, 0).toISOString(),
     });
   });
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { createTestApp, createTestAppWithDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
@@ -194,14 +194,11 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
   let marketStatus: MockMarketStatusProvider;
 
   beforeEach(async () => {
-    // Tuesday 2026-12-08 08:00 ET: the gate checks the quote against the clock's
-    // pre-market window, so the clock has to be inside one.
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-12-08T13:00:00Z'));
+    marketStatus = new MockMarketStatusProvider();
+    // Pre-market began a minute ago, and the quote below is printed after that.
+    marketStatus.setResult({ state: 'PRE', sessionStart: new Date(Date.now() - 60_000).toISOString() });
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 100 });
-    marketStatus = new MockMarketStatusProvider();
-    marketStatus.setResult({ state: 'PRE' });
     ({ app, config } = await createTestAppWithDb(provider, marketStatus, {
       runtimeConfig: RuntimeConfig.fromEnvironment({
         MARKET_HOURS_MODE: 'disabled',
@@ -214,7 +211,6 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
 
   afterEach(async () => {
     await app.close();
-    vi.useRealTimers();
   });
 
   it('allows trade during PRE when extended hours are enabled', async () => {
@@ -240,8 +236,8 @@ describe('MARKET_HOURS_INCLUDE_EXTENDED gates PRE/POST', () => {
 });
 
 describe('MARKET_HOURS_INCLUDE_OVERNIGHT gates the night session', () => {
-  // Tuesday 2026-12-08 22:00 ET: the night session, two days after the 23/5 launch.
-  const NOW = new Date('2026-12-09T03:00:00Z');
+  // Tuesday 2026-12-08: the night session opened at 21:00 ET.
+  const NIGHT_OPEN = '2026-12-09T02:00:00.000Z';
   const NIGHT_PRINT = {
     price: 107,
     priceAt: '2026-12-09T02:45:00.000Z',
@@ -260,11 +256,9 @@ describe('MARKET_HOURS_INCLUDE_OVERNIGHT gates the night session', () => {
   let provider: MockStockProvider;
 
   beforeEach(async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(NOW);
     provider = new MockStockProvider();
     const marketStatus = new MockMarketStatusProvider();
-    marketStatus.setResult({ state: 'OVERNIGHT' });
+    marketStatus.setResult({ state: 'OVERNIGHT', sessionStart: NIGHT_OPEN });
     ({ app, config } = await createTestAppWithDb(provider, marketStatus, {
       runtimeConfig: RuntimeConfig.fromEnvironment({
         MARKET_HOURS_MODE: 'pending',
@@ -278,7 +272,6 @@ describe('MARKET_HOURS_INCLUDE_OVERNIGHT gates the night session', () => {
 
   afterEach(async () => {
     await app.close();
-    vi.useRealTimers();
   });
 
   const buy = () =>
@@ -313,8 +306,8 @@ describe('MARKET_HOURS_INCLUDE_OVERNIGHT gates the night session', () => {
 });
 
 describe('extended-hours fills need a price printed in the open session', () => {
-  // Tuesday 2026-12-08 19:50 ET: late after-hours, two days after the 23/5 launch.
-  const NOW = new Date('2026-12-09T00:50:00Z');
+  // Tuesday 2026-12-08: after-hours opened at 16:00 ET.
+  const AFTER_HOURS_OPEN = '2026-12-08T21:00:00.000Z';
   const AFTER_HOURS_PRINT = {
     price: 105,
     priceAt: '2026-12-09T00:30:00.000Z',
@@ -335,11 +328,9 @@ describe('extended-hours fills need a price printed in the open session', () => 
   let marketStatus: MockMarketStatusProvider;
 
   beforeEach(async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(NOW);
     provider = new MockStockProvider();
     marketStatus = new MockMarketStatusProvider();
-    marketStatus.setResult({ state: 'POST' });
+    marketStatus.setResult({ state: 'POST', sessionStart: AFTER_HOURS_OPEN });
     ({ app, config } = await createTestAppWithDb(provider, marketStatus, {
       runtimeConfig: RuntimeConfig.fromEnvironment({
         MARKET_HOURS_MODE: 'pending',
@@ -352,7 +343,6 @@ describe('extended-hours fills need a price printed in the open session', () => 
 
   afterEach(async () => {
     await app.close();
-    vi.useRealTimers();
   });
 
   const buy = () =>

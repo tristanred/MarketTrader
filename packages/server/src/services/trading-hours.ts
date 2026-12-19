@@ -1,6 +1,6 @@
-import type { MarketState, StockQuote } from '@markettrader/shared';
+import type { MarketState, MarketStatusResult, StockQuote } from '@markettrader/shared';
 import type { ConfigReader } from '../config/runtime-config.js';
-import { sessionWindowAt, type SessionPolicy } from './market-calendar.js';
+import type { SessionPolicy } from './market-calendar.js';
 
 export type { SessionPolicy };
 
@@ -34,21 +34,19 @@ export interface FillOptions {
 }
 
 /**
- * Whether `quote` can fill an order while the market is in `state`. The regular
- * session takes any quote. Any other session needs a price printed in it:
- * of that session when the provider names one, and no older than the session's
- * start on the schedule. Without this, an extended-hours fill would use the
- * last regular close — a price a player can already see is out of date.
+ * Whether `quote` can fill an order under `status`. The regular session takes
+ * any quote. Any other session needs a price printed in it: of that session
+ * when the provider names one, and no older than the session's start. Without
+ * this, an extended-hours fill would use the last regular close — a price a
+ * player can already see is out of date. A status that does not say when its
+ * session began cannot prove a price is from it, so nothing fills.
  */
 export function hasSessionPrice(
   quote: Pick<StockQuote, 'priceAt' | 'priceSession'>,
-  state: MarketState,
-  now: Date = new Date(),
+  status: Pick<MarketStatusResult, 'state' | 'sessionStart'>,
 ): boolean {
-  if (state === 'REGULAR') return true;
-  if (quote.priceSession !== undefined && quote.priceSession !== state) return false;
-  if (quote.priceAt === undefined) return false;
-  const window = sessionWindowAt(now);
-  if (window.state === 'CLOSED') return false;
-  return Date.parse(quote.priceAt) >= window.start.getTime();
+  if (status.state === 'REGULAR') return true;
+  if (quote.priceSession !== undefined && quote.priceSession !== status.state) return false;
+  if (quote.priceAt === undefined || status.sessionStart === undefined) return false;
+  return Date.parse(quote.priceAt) >= Date.parse(status.sessionStart);
 }

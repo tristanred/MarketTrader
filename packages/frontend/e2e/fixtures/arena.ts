@@ -29,13 +29,18 @@ export function openOrderRow(page: Page, symbol: string): Locator {
   return panel(page, /^Open Orders/).getByRole('row').filter({ hasText: symbol });
 }
 
+/** The arena's quote panel while `symbol` is the selected quote. */
+export function quotePanel(page: Page, symbol: string): Locator {
+  return panel(page, `Quote · ${symbol}`);
+}
+
 /** Opens the search overlay from the arena and picks `symbol`, making it the selected quote. */
 export async function selectSymbol(page: Page, symbol: string): Promise<void> {
   await page.getByRole('searchbox', { name: 'Symbol search' }).first().click();
   const overlay = page.getByRole('dialog', { name: 'Search symbol' });
   await overlay.getByRole('searchbox').fill(symbol);
   await overlay.getByRole('button', { name: new RegExp(`^${symbol}\\b`) }).click();
-  await expect(panel(page, `Quote · ${symbol}`)).toBeVisible();
+  await expect(quotePanel(page, symbol)).toBeVisible();
 }
 
 export type OrderTypeLabel = 'Market' | 'Limit' | 'Stop' | 'Stop limit' | 'Bracket';

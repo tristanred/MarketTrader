@@ -90,6 +90,89 @@ export function isRegularSessionOpen(now: Date = new Date()): boolean {
   return isTradingDay(p) && minutes >= 9 * 60 + 30 && minutes < 16 * 60;
 }
 
+/** A session the schedule considers tradable, and the instant it began. */
+export interface OpenSessionWindow {
+  state: 'OVERNIGHT' | 'PRE' | 'REGULAR' | 'POST';
+  start: Date;
+}
+
+/** Where `now` falls in the 23/5 week. See {@link sessionWindowAt}. */
+export type SessionWindow = OpenSessionWindow | { state: 'CLOSED' };
+
+/**
+ * The session `now` falls in under the 23/5 schedule (ET): night 21:00–04:00,
+ * pre-market 04:00–09:30, regular 09:30–16:00, after-hours 16:00–20:00, closed
+ * for the 20:00–21:00 pause, weekends and NYSE holidays. A night session
+ * belongs to the day it leads into, so it only runs when that day is a trading
+ * day: Sunday evening opens the week, Friday evening does not. The schedule is
+ * the one in force since 23/5 trading began on 2026-12-06; it is asked about
+ * the present, never about a date before that.
+ *
+ * Half-day early closes are not modeled, as elsewhere in this module.
+ */
+export function sessionWindowAt(now: Date = new Date()): SessionWindow {
+  const today = nyParts(now);
+  const minutes = today.hour * 60 + today.minute;
+
+  if (minutes >= 21 * 60) {
+    return isTradingDay(nextDayParts(today))
+      ? { state: 'OVERNIGHT', start: nyDateAt(today, 21, 0) }
+      : { state: 'CLOSED' };
+  }
+  if (!isTradingDay(today)) return { state: 'CLOSED' };
+  if (minutes < 4 * 60) {
+    return { state: 'OVERNIGHT', start: nyDateAt(previousDayParts(today), 21, 0) };
+  }
+  if (minutes < 9 * 60 + 30) return { state: 'PRE', start: nyDateAt(today, 4, 0) };
+  if (minutes < 16 * 60) return { state: 'REGULAR', start: nyDateAt(today, 9, 30) };
+  if (minutes < 20 * 60) return { state: 'POST', start: nyDateAt(today, 16, 0) };
+  return { state: 'CLOSED' };
+}
+
+/** Which sessions beyond the regular one count as open for trading. */
+export interface SessionPolicy {
+  /** Pre-market and after-hours (`MARKET_HOURS_INCLUDE_EXTENDED`). */
+  includeExtended: boolean;
+  /** The night session (`MARKET_HOURS_INCLUDE_OVERNIGHT`); ignored unless `includeExtended`. */
+  includeOvernight: boolean;
+}
+
+/**
+ * The window a one-day chart covers under `policy`: the most recent trading
+ * day, up to `now` while it is in progress. Regular-only, that is
+ * {@link mostRecentTradingSession}. With extended hours it is 04:00–20:00 ET,
+ * and with the night session it starts at 21:00 ET the evening before and
+ * rolls to the next day when that day's night session opens.
+ */
+export function tradingDayWindow(now: Date, policy: SessionPolicy): TradingSession {
+  if (!policy.includeExtended) return mostRecentTradingSession(now);
+
+  const today = nyParts(now);
+  const minutes = today.hour * 60 + today.minute;
+  const withNight = policy.includeOvernight;
+  const dayStart = (day: NyParts): Date =>
+    withNight ? nyDateAt(previousDayParts(day), 21, 0) : nyDateAt(day, 4, 0);
+
+  if (withNight && sessionWindowAt(now).state === 'OVERNIGHT' && minutes >= 21 * 60) {
+    const tomorrow = nextDayParts(today);
+    return { start: dayStart(tomorrow), end: now, isoDate: isoDate(tomorrow) };
+  }
+
+  const inProgress = isTradingDay(today) && minutes >= (withNight ? 0 : 4 * 60);
+  let day = today;
+  if (!inProgress) {
+    // 14 days covers the longest NYSE holiday gap, as in `mostRecentTradingSession`.
+    day = previousDayParts(today);
+    for (let i = 0; i < 14 && !isTradingDay(day); i += 1) day = previousDayParts(day);
+  }
+  const close = nyDateAt(day, 20, 0);
+  return {
+    start: dayStart(day),
+    end: inProgress && now.getTime() < close.getTime() ? now : close,
+    isoDate: isoDate(day),
+  };
+}
+
 interface NyParts {
   year: number;
   /** 1-indexed month, matching humans (and the `Date` constructor wants 0-indexed). */

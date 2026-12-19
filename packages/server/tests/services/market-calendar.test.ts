@@ -3,6 +3,8 @@ import {
   isRegularSessionOpen,
   lastCompletedTradingSession,
   mostRecentTradingSession,
+  sessionWindowAt,
+  tradingDayWindow,
 } from '../../src/services/market-calendar.js';
 
 /**
@@ -118,5 +120,139 @@ describe('session boundaries', () => {
     const open = new Date(Date.UTC(2026, 4, 19, 13, 30, 0));
     expect(isRegularSessionOpen(open)).toBe(true);
     expect(lastCompletedTradingSession(open).isoDate).toBe('2026-05-18');
+  });
+});
+
+/** A UTC instant for an ET wall-clock time on a winter (EST, UTC-5) date. */
+function est(year: number, monthIdx: number, day: number, h: number, m: number): Date {
+  return new Date(Date.UTC(year, monthIdx, day, h + 5, m));
+}
+
+describe('tradingDayWindow', () => {
+  const REGULAR_ONLY = { includeExtended: false, includeOvernight: false };
+  const EXTENDED = { includeExtended: true, includeOvernight: false };
+  const ALL = { includeExtended: true, includeOvernight: true };
+
+  // Tuesday 2026-12-08.
+  it('is the regular session when extended hours do not count', () => {
+    const now = est(2026, 11, 8, 18, 0);
+    expect(tradingDayWindow(now, REGULAR_ONLY)).toEqual(mostRecentTradingSession(now));
+    expect(tradingDayWindow(now, { includeExtended: false, includeOvernight: true })).toEqual(
+      mostRecentTradingSession(now),
+    );
+  });
+
+  it('runs from 04:00 to now while an extended day is in progress', () => {
+    const now = est(2026, 11, 8, 18, 0);
+    expect(tradingDayWindow(now, EXTENDED)).toEqual({
+      start: est(2026, 11, 8, 4, 0),
+      end: now,
+      isoDate: '2026-12-08',
+    });
+  });
+
+  it('is the whole previous 04:00–20:00 day before 04:00 and at the weekend', () => {
+    const monday = { start: est(2026, 11, 7, 4, 0), end: est(2026, 11, 7, 20, 0), isoDate: '2026-12-07' };
+    expect(tradingDayWindow(est(2026, 11, 8, 3, 0), EXTENDED)).toEqual(monday);
+
+    expect(tradingDayWindow(est(2026, 11, 12, 12, 0), EXTENDED)).toEqual({
+      start: est(2026, 11, 11, 4, 0),
+      end: est(2026, 11, 11, 20, 0),
+      isoDate: '2026-12-11',
+    });
+  });
+
+  it('ends at 20:00 once the extended day is over', () => {
+    expect(tradingDayWindow(est(2026, 11, 8, 20, 30), EXTENDED).end).toEqual(est(2026, 11, 8, 20, 0));
+  });
+
+  it('starts at 21:00 the evening before when the night session counts', () => {
+    const fromMondayNight = est(2026, 11, 7, 21, 0);
+    for (const now of [est(2026, 11, 8, 3, 0), est(2026, 11, 8, 12, 0)]) {
+      expect(tradingDayWindow(now, ALL)).toEqual({
+        start: fromMondayNight,
+        end: now,
+        isoDate: '2026-12-08',
+      });
+    }
+  });
+
+  it("moves to the next day's window when its night session opens", () => {
+    const now = est(2026, 11, 8, 22, 0);
+    expect(tradingDayWindow(now, ALL)).toEqual({
+      start: est(2026, 11, 8, 21, 0),
+      end: now,
+      isoDate: '2026-12-09',
+    });
+  });
+
+  it('stays on Friday after 21:00, when no night session follows', () => {
+    expect(tradingDayWindow(est(2026, 11, 11, 21, 30), ALL)).toEqual({
+      start: est(2026, 11, 10, 21, 0),
+      end: est(2026, 11, 11, 20, 0),
+      isoDate: '2026-12-11',
+    });
+  });
+
+  it("starts a Monday at Sunday's 21:00 night open", () => {
+    expect(tradingDayWindow(est(2026, 11, 7, 10, 0), ALL).start).toEqual(est(2026, 11, 6, 21, 0));
+  });
+});
+
+describe('sessionWindowAt (23/5 schedule)', () => {
+  const state = (d: Date) => sessionWindowAt(d).state;
+  const start = (d: Date) => {
+    const w = sessionWindowAt(d);
+    return w.state === 'CLOSED' ? null : w.start.toISOString();
+  };
+
+  it('opens the week with a night session on Sunday at 21:00 ET', () => {
+    // 2026-12-06 is a Sunday.
+    expect(state(est(2026, 11, 6, 20, 59))).toBe('CLOSED');
+    expect(state(est(2026, 11, 6, 21, 0))).toBe('OVERNIGHT');
+    expect(start(est(2026, 11, 6, 23, 30))).toBe(est(2026, 11, 6, 21, 0).toISOString());
+  });
+
+  it('runs the night session until 04:00 ET, anchored to the previous evening', () => {
+    expect(state(est(2026, 11, 7, 3, 59))).toBe('OVERNIGHT');
+    expect(start(est(2026, 11, 7, 3, 59))).toBe(est(2026, 11, 6, 21, 0).toISOString());
+    expect(state(est(2026, 11, 7, 4, 0))).toBe('PRE');
+    expect(start(est(2026, 11, 7, 4, 0))).toBe(est(2026, 11, 7, 4, 0).toISOString());
+  });
+
+  it('walks pre-market, regular and after-hours through a weekday', () => {
+    expect(state(est(2026, 11, 7, 9, 29))).toBe('PRE');
+    expect(state(est(2026, 11, 7, 9, 30))).toBe('REGULAR');
+    expect(start(est(2026, 11, 7, 12, 0))).toBe(est(2026, 11, 7, 9, 30).toISOString());
+    expect(state(est(2026, 11, 7, 16, 0))).toBe('POST');
+    expect(start(est(2026, 11, 7, 19, 59))).toBe(est(2026, 11, 7, 16, 0).toISOString());
+  });
+
+  it('pauses for an hour between 20:00 and 21:00 ET', () => {
+    expect(state(est(2026, 11, 8, 20, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 8, 20, 59))).toBe('CLOSED');
+    expect(state(est(2026, 11, 8, 21, 0))).toBe('OVERNIGHT');
+  });
+
+  it('closes the week on Friday at 20:00 ET and stays closed through the weekend', () => {
+    expect(state(est(2026, 11, 11, 19, 59))).toBe('POST');
+    expect(state(est(2026, 11, 11, 20, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 11, 22, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 12, 10, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 13, 10, 0))).toBe('CLOSED');
+  });
+
+  it('runs no night session into a holiday, nor any session on it', () => {
+    // Christmas 2026 is a Friday.
+    expect(state(est(2026, 11, 24, 21, 30))).toBe('CLOSED');
+    expect(state(est(2026, 11, 25, 2, 0))).toBe('CLOSED');
+    expect(state(est(2026, 11, 25, 10, 0))).toBe('CLOSED');
+  });
+
+  it('anchors a summer night session to 21:00 EDT', () => {
+    // Monday 2027-06-14 22:00 EDT = 02:00 UTC on the 15th.
+    const night = new Date(Date.UTC(2027, 5, 15, 2, 0));
+    expect(state(night)).toBe('OVERNIGHT');
+    expect(start(night)).toBe('2027-06-15T01:00:00.000Z');
   });
 });

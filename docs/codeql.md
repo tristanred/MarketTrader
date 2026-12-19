@@ -92,7 +92,7 @@ results. Re-run the whole pack and update this table when a change moves a count
 |---|---|---|
 | `unbounded-metric-attribute` | Metric attribute values come from a closed set | 1: `tradesRejected` `reason` from the error string |
 | `decimal-column-without-number` | Postgres decimal reads go through `Number()` before math, comparisons, responses, events or audit rows | 7, all in admin routes |
-| `unguarded-quote-price` | Providers return only prices checked to be positive | 2: Yahoo `getQuote`/`getQuotes` |
+| `unguarded-quote-price` | Providers return only prices checked to be positive | Holds |
 | `executed-at-from-request` | `executedAt` never comes from request input | Holds |
 
 ### ws-auth

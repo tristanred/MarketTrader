@@ -13,10 +13,10 @@ import {
 import type { OrderAnnouncer, OrderOutcome } from '../services/order-announcer.js';
 import type { GameLifecycle } from '../services/game-lifecycle.js';
 import type { ConfigReader } from '../config/runtime-config.js';
-import { isTradingOpen } from '../services/trading-hours.js';
+import { hasSessionPrice, isTradingOpen, sessionPolicy, type FillOptions } from '../services/trading-hours.js';
 import { startIntervalWorker, type IntervalWorker } from './interval-worker.js';
 import { meters } from '../observability/telemetry.js';
-import type { MarketState } from '@markettrader/shared';
+import type { MarketStatusResult } from '@markettrader/shared';
 
 /**
  * One tick of the pending-orders worker. Does, in order:
@@ -29,7 +29,9 @@ import type { MarketState } from '@markettrader/shared';
  *     the next tick regardless of whether the market is currently open).
  *  2. Sweep open orders ({@link sweepOpenOrders}): settle pending orders, then
  *     fill triggered working ones (gated on market open — we don't fire stops
- *     on stale data when the market is closed).
+ *     on stale data when the market is closed). Outside the regular session
+ *     it skips any symbol with no price printed in the open session
+ *     ({@link hasSessionPrice}).
  *  3. Hand every outcome to `announcer` in one batch. Its follow-on work (the
  *     leaderboard refresh) is not awaited; the announcer's own close, after the
  *     worker stops, waits for it.
@@ -83,15 +85,17 @@ export async function runPendingOrdersTick(deps: {
     logger?.error({ err: f.error, tradeId: f.tradeId }, 'expired order could not be cancelled; left open');
   }
 
-  let state: MarketState | null = null;
+  let status: MarketStatusResult | null = null;
   try {
-    state = (await marketStatusProvider.getStatus()).state;
+    status = await marketStatusProvider.getStatus();
   } catch {
     // If we can't determine market state, fall through to "closed" semantics
     // for steps 2 and 3 — better than firing stops on stale data.
   }
-  const marketOpen =
-    state != null && isTradingOpen(state, deps.config.get('MARKET_HOURS_INCLUDE_EXTENDED'));
+  const open = status != null && isTradingOpen(status.state, sessionPolicy(deps.config)) ? status : null;
+  // Outside regular hours a symbol only fills once it has traded in the open
+  // session; until then its rows stay put and the next tick asks again.
+  const fill: FillOptions | null = open && { canFill: (quote) => hasSessionPrice(quote, open) };
 
   // Admins and LIMITS_ENABLED=false have no open-order cap, so the symbol set
   // is unbounded without this ceiling (CLAUDE.md, "Bound the poller's fan-out").
@@ -99,7 +103,7 @@ export async function runPendingOrdersTick(deps: {
     maxSymbols: deps.config.get('PRICE_POLLER_MAX_SYMBOLS'),
     rotation: deps.sweepRotation ?? new SweepRotation(),
   };
-  const outcomes = marketOpen ? await sweepOpenOrders(db, provider, fanOut) : [];
+  const outcomes = fill ? await sweepOpenOrders(db, provider, fanOut, fill) : [];
 
   // Before the early return below: an order that cannot settle or fill must
   // be reported even when nothing is listening for broadcasts.

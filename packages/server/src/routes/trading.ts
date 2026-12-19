@@ -7,17 +7,17 @@ import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
 import { StockProviderError, TradeError } from '../providers/index.js';
 import type { MarketStatusProvider } from '../providers/market-status/index.js';
-import type { MarketState } from '@markettrader/shared';
+import type { MarketStatusResult } from '@markettrader/shared';
 import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { nextSessionClose } from '../services/market-calendar.js';
-import { isTradingOpen } from '../services/trading-hours.js';
+import { hasSessionPrice, isTradingOpen, sessionPolicy } from '../services/trading-hours.js';
 import { executeTrade } from '../services/trade.js';
 import { loadPlayerPortfolio } from '../services/portfolio.js';
 import { reservePendingTrade, listPendingTrades } from '../services/pending-trade.js';
 import { bracketExitIssues, placeWorkingOrder, listWorkingOrders } from '../services/working-order.js';
 import { cancelledOrders, cancelOpenOrder, OpenOrderNotFoundError } from '../services/order-lifecycle.js';
 import type { OrderType, TimeInForce } from '@markettrader/shared';
-import type { PlayerPortfolio, TradeDirection } from '@markettrader/shared';
+import type { PendingWait, PlayerPortfolio, TradeDirection } from '@markettrader/shared';
 import type { OrderAnnouncer } from '../services/order-announcer.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import type { Limits } from '../limits/index.js';
@@ -304,56 +304,23 @@ export function tradingRoutes(
         // backwards compatibility. `disabled` rejects out-of-hours; `pending`
         // queues the order for settlement at next market open.
         const marketHoursMode = config.get('MARKET_HOURS_MODE');
+        let marketStatus: MarketStatusResult | null = null;
+        let closedCode: 'MARKET_CLOSED' | 'NO_SESSION_PRICE' | null = null;
         if (marketHoursMode !== 'instant') {
-          let marketState: MarketState | null = null;
           try {
-            const ms = await marketStatusProvider.getStatus();
-            marketState = ms.state;
+            marketStatus = await marketStatusProvider.getStatus();
           } catch {
             // Unknown means closed, as it does for the pending-orders worker:
             // an order placed during a market-status outage is queued and
             // settles at the next confirmed open, never filled on a guess.
           }
-
-          if (
-            marketState === null ||
-            !isTradingOpen(marketState, config.get('MARKET_HOURS_INCLUDE_EXTENDED'))
-          ) {
+          if (marketStatus === null || !isTradingOpen(marketStatus.state, sessionPolicy(config))) {
+            closedCode = 'MARKET_CLOSED';
             if (marketHoursMode === 'disabled') {
               return reply.status(409).send({
-                code: 'MARKET_CLOSED',
+                code: closedCode,
                 message: 'Market is closed and pending orders are disabled on this server.',
               });
-            }
-            // MARKET_HOURS_MODE === 'pending': reserve and queue.
-            let reservedQuote;
-            try {
-              reservedQuote = await provider.getQuote(symbol);
-            } catch (err) {
-              if (err instanceof StockProviderError) {
-                if (err.code === 'SYMBOL_NOT_FOUND') {
-                  return reply.status(404).send({ error: err.message });
-                }
-                return reply.status(502).send({ error: err.message });
-              }
-              throw err;
-            }
-            try {
-              const pending = await reservePendingTrade(db, {
-                gamePlayerId: gamePlayer.id,
-                symbol,
-                direction: direction as TradeDirection,
-                quantity,
-                reservedPrice: reservedQuote.price,
-                openOrderLimit,
-              });
-              await announcer.announce({ kind: 'placed', gamePlayerId: gamePlayer.id, orders: [pending] });
-              return reply.status(202).send({ pending });
-            } catch (err) {
-              if (err instanceof TradeError) {
-                return reply.status(422).send({ code: err.code, message: err.message });
-              }
-              throw err;
             }
           }
         }
@@ -374,6 +341,39 @@ export function tradingRoutes(
             return reply.status(502).send({ error: err.message });
           }
           throw err;
+        }
+
+        // An open extended session still needs a price printed in it: outside
+        // regular hours the provider's last price may be the 16:00 close.
+        if (marketStatus !== null && !closedCode && !hasSessionPrice(quote, marketStatus)) {
+          closedCode = 'NO_SESSION_PRICE';
+          if (marketHoursMode === 'disabled') {
+            return reply.status(409).send({
+              code: closedCode,
+              message: `${symbol} has not traded in the current session and pending orders are disabled on this server.`,
+            });
+          }
+        }
+        if (closedCode) {
+          // MARKET_HOURS_MODE === 'pending': reserve and queue.
+          try {
+            const pending = await reservePendingTrade(db, {
+              gamePlayerId: gamePlayer.id,
+              symbol,
+              direction: direction as TradeDirection,
+              quantity,
+              reservedPrice: quote.price,
+              openOrderLimit,
+            });
+            await announcer.announce({ kind: 'placed', gamePlayerId: gamePlayer.id, orders: [pending] });
+            const waitingFor: PendingWait = closedCode === 'NO_SESSION_PRICE' ? 'session_price' : 'market_open';
+            return reply.status(202).send({ pending, waitingFor });
+          } catch (err) {
+            if (err instanceof TradeError) {
+              return reply.status(422).send({ code: err.code, message: err.message });
+            }
+            throw err;
+          }
         }
 
         // Stale-price gate. CachedProvider sets `stale:true` when it fell back

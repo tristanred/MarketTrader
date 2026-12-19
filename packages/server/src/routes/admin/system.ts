@@ -59,6 +59,10 @@ export function adminSystemRoutes(db: Db, systemSettings: SystemSettingsService)
               price,
               change: change ?? 0,
               changePercent: changePercent ?? 0,
+              // An admin's price was never printed in any session, so drop the
+              // provenance of the quote it overwrites.
+              priceAt: null,
+              priceSession: null,
               fetchedAt: new Date().toISOString(),
             },
           });

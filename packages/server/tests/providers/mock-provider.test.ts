@@ -12,6 +12,29 @@ describe('MockProvider.getQuote', () => {
     expect(Number.isNaN(Date.parse(q.fetchedAt))).toBe(false);
   });
 
+  it('stamps the price as printed now, so it can fill in any open session', async () => {
+    const p = new MockProvider();
+    const q = await p.getQuote('AAPL');
+    expect(q.priceAt).toBe(q.fetchedAt);
+  });
+
+  it('names the session a price was printed in when a test says so, and when', async () => {
+    const p = new MockProvider();
+    expect((await p.getQuote('AAPL')).priceSession).toBeUndefined();
+
+    const before = new Date().toISOString();
+    p.setPrice('aapl', 150, 'REGULAR');
+    const printed = await p.getQuote('AAPL');
+
+    expect(printed).toMatchObject({ price: 150, priceSession: 'REGULAR' });
+    expect(printed.priceAt! >= before).toBe(true);
+    expect(printed.priceAt! <= printed.fetchedAt).toBe(true);
+    expect(await p.getDetails('AAPL')).toMatchObject({ price: 150, priceSession: 'REGULAR', priceAt: printed.priceAt });
+
+    p.setPrice('AAPL', 151);
+    expect((await p.getQuote('AAPL')).priceSession).toBeUndefined();
+  });
+
   it('returns $100 for unknown symbols', async () => {
     const p = new MockProvider();
     const q = await p.getQuote('ZZZZ');

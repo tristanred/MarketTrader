@@ -73,7 +73,7 @@ Every signal carries the ADR-014 build stamp as resource attributes — `service
 |---|---|---|
 | `markettrader.trades.executed` | Counter | `side`, `mode` (`immediate`/`resting`). `resting` is every fill of an order that waited: triggered limit/stop/bracket orders, admin force-executes, and — since v1.5.0 — market-closed orders settling at the open, which were not counted before |
 | `markettrader.trade.duration` | Histogram (ms) | `side` |
-| `markettrader.trades.rejected` | Counter | `reason` (e.g. `INSUFFICIENT_FUNDS`, `MARKET_CLOSED`) |
+| `markettrader.trades.rejected` | Counter | `reason` (e.g. `INSUFFICIENT_FUNDS`, `MARKET_CLOSED`, `NO_SESSION_PRICE` — an extended session is open but the symbol has not traded in it) |
 | `markettrader.provider.requests` | Counter | `provider`, `operation`, `outcome` (`ok`/`error`/`rate_limited`) |
 | `markettrader.provider.duration` | Histogram (ms) | `provider`, `operation` |
 | `markettrader.quote_cache.lookups` | Counter | `result` (`hit`/`miss`/`stale`) |

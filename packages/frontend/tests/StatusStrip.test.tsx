@@ -6,7 +6,7 @@ import { StatusStrip } from '@/components/shell/StatusStrip';
 import { INDICES_QUERY_KEY, INDICES_UNAVAILABLE_QUERY_KEY } from '@/hooks/useIndicesSocket';
 import { SelectedSymbolProvider } from '@/contexts/SelectedSymbolContext';
 import { useConnectionStore } from '@/stores/connectionStore';
-import type { IndexQuote } from '@markettrader/shared';
+import type { IndexQuote, MarketStatusResponse } from '@markettrader/shared';
 import type React from 'react';
 
 function wrap(ui: React.ReactElement) {
@@ -37,6 +37,39 @@ describe('StatusStrip', () => {
     expect(screen.getByText(/MARKET (OPEN|CLOSED)/)).toBeInTheDocument();
     expect(screen.getByText(/\d{2}:\d{2}:\d{2}/)).toBeInTheDocument();
     expect(screen.getByText('LIVE')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['REGULAR', true, 'MARKET OPEN'],
+    ['PRE', true, 'PRE-MARKET'],
+    ['POST', true, 'AFTER HOURS'],
+    ['OVERNIGHT', true, 'NIGHT SESSION'],
+    ['CLOSED', false, 'MARKET CLOSED'],
+  ] as const)('labels the %s session and lights the dot when trading is open', (state, tradingOpen, label) => {
+    const { qc, ui } = wrap(<StatusStrip />);
+    qc.setQueryData<MarketStatusResponse>(['market', 'status'], {
+      state,
+      tradingOpen,
+      asOf: '2026-05-15T18:23:08Z',
+      source: 'static',
+    });
+    render(ui);
+
+    const pill = screen.getByText(label);
+    expect(pill.querySelector('.animate-pulse-dot') !== null).toBe(tradingOpen);
+  });
+
+  it('names the session but leaves the dot off when it does not count as open', () => {
+    const { qc, ui } = wrap(<StatusStrip />);
+    qc.setQueryData<MarketStatusResponse>(['market', 'status'], {
+      state: 'POST',
+      tradingOpen: false,
+      asOf: '2026-05-15T21:23:08Z',
+      source: 'static',
+    });
+    render(ui);
+
+    expect(screen.getByText('AFTER HOURS').querySelector('.animate-pulse-dot')).toBeNull();
   });
 
   it('renders index quotes from the React Query cache', () => {

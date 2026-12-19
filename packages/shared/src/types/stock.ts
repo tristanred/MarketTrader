@@ -1,21 +1,45 @@
 /**
- * The trading session the quote was captured in, as reported by the upstream
- * provider. `REGULAR` is 9:30–16:00 ET on US markets; `PRE`/`POST` are extended
- * hours; `CLOSED` covers nights/weekends/holidays. Used by the chart to decide
- * whether to extend the price line — outside `REGULAR`, providers echo the last
- * close indefinitely and the line should freeze.
+ * A US trading session, in ET: `OVERNIGHT` 21:00–04:00 (the 23/5 night session,
+ * which belongs to the trading day it leads into), `PRE` 04:00–09:30, `REGULAR`
+ * 09:30–16:00, `POST` 16:00–20:00. `CLOSED` covers the 20:00–21:00 pause,
+ * weekends and holidays. `PREPRE` and `POSTPOST` are Yahoo's own names for the
+ * hours outside its pre/post sessions; treat them as closed.
  */
-export type MarketState = 'PRE' | 'REGULAR' | 'POST' | 'POSTPOST' | 'PREPRE' | 'CLOSED';
+export type MarketState =
+  | 'OVERNIGHT'
+  | 'PRE'
+  | 'REGULAR'
+  | 'POST'
+  | 'POSTPOST'
+  | 'PREPRE'
+  | 'CLOSED';
+
+/** A session a price can be printed in — every {@link MarketState} that trades. */
+export type PriceSession = 'OVERNIGHT' | 'PRE' | 'REGULAR' | 'POST';
 
 /** Real-time stock quote as returned by the active {@link StockProvider}. */
 export interface StockQuote {
   symbol: string;
-  /** Latest market price in USD. */
+  /**
+   * The price the game trades and values at, in USD: the regular-session price,
+   * or the newest pre-market / after-hours / night print when the server counts
+   * extended hours as open. {@link priceSession} says which.
+   */
   price: number;
-  /** Absolute price change since previous close (may be 0 for some providers). */
+  /**
+   * Regular-session change since the previous close (may be 0 for some
+   * providers). Stays on the regular session even when `price` does not.
+   */
   change: number;
-  /** Percentage change since previous close (may be 0 for some providers). */
+  /** Regular-session percentage change since the previous close. See {@link change}. */
   changePercent: number;
+  /**
+   * ISO 8601 time `price` last traded upstream. Undefined when the provider does
+   * not report it; outside regular hours such a quote cannot fill an order.
+   */
+  priceAt?: string;
+  /** Session `price` was printed in, when the provider can tell. */
+  priceSession?: PriceSession;
   /** ISO 8601 timestamp of when this quote was fetched from the provider. */
   fetchedAt: string;
   /**
@@ -103,10 +127,21 @@ export interface StockDetails {
   symbol: string;
   /** Latest price in USD. Same semantics as {@link StockQuote.price}. */
   price?: number;
-  /** Absolute price change since previous close. */
+  /** Regular-session price change since previous close. */
   change?: number;
-  /** Percentage change since previous close. */
+  /** Regular-session percentage change since previous close. */
   changePercent?: number;
+  /** When `price` last traded upstream. See {@link StockQuote.priceAt}. */
+  priceAt?: string;
+  /** Session `price` was printed in. See {@link StockQuote.priceSession}. */
+  priceSession?: PriceSession;
+  /**
+   * Change of `price` since the most recent regular close, in USD. Set only when
+   * `price` is not a regular-session price.
+   */
+  sessionChange?: number;
+  /** Percentage form of {@link sessionChange}. */
+  sessionChangePercent?: number;
   /** Previous regular-session close in USD. */
   previousClose?: number;
   /** Today's cumulative regular-session volume, in shares. */
@@ -126,16 +161,32 @@ export interface StockDetails {
 }
 
 /**
- * Response body for GET /market/status. The chart uses `state === 'REGULAR'`
- * to decide whether to extend the price line with live WebSocket ticks; the
- * other fields are informational.
+ * What a market status provider reports: the session that is running now.
+ * Clients receive it as {@link MarketStatusResponse}.
  */
 export interface MarketStatusResult {
   state: MarketState;
-  /** ISO 8601 timestamp the upstream reported (or our own clock for the static provider). */
+  /** ISO 8601 timestamp the upstream reported (or our own clock when the schedule answered). */
   asOf: string;
   /** ISO 8601 timestamp of the next session transition, if the source knows it. */
   nextChangeAt?: string;
-  /** Which implementation produced this status — for diagnostics. */
+  /**
+   * ISO 8601 instant the running session began, when `state` is a session that
+   * trades and the source knows its start. A fill outside the regular session
+   * needs a price no older than this; without it there is none to fill at.
+   */
+  sessionStart?: string;
+  /** Which implementation produced this status (`static` = the clock schedule) — for diagnostics. */
   source: 'yahoo' | 'alpaca' | 'static' | 'mock';
+}
+
+/** Response body for GET /market/status. */
+export interface MarketStatusResponse extends MarketStatusResult {
+  /**
+   * Whether `state` counts as open for trading under the server's session
+   * policy (extended hours, night session). Says nothing about what happens to
+   * an order placed while it is false — that is `MARKET_HOURS_MODE` — nor
+   * whether a given stock has a price to fill at in this session.
+   */
+  tradingOpen: boolean;
 }

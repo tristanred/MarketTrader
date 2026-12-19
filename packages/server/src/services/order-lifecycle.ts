@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
-import type { OrderType, Trade, TradeDirection } from '@markettrader/shared';
+import type { OrderType, StockQuote, Trade, TradeDirection } from '@markettrader/shared';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import type { StockProvider } from '../providers/index.js';
@@ -8,6 +8,7 @@ import type { HoldingsTx } from './holdings.js';
 import { releaseOrderHold } from './order-reservation.js';
 import { orderIsOpen, type OpenOrderStatus } from './open-order.js';
 import { fillOpenOrder, type ExecuteTradeResult, type OpenOrderFillResult } from './trade.js';
+import type { FillOptions } from './trading-hours.js';
 
 /** Most single-symbol quote requests in flight when the provider has no batch path. */
 const MAX_CONCURRENT_QUOTES = 8;
@@ -312,6 +313,9 @@ export type SweepOutcome =
  * One quote per symbol, through the provider's batch path. With `fanOut`, at
  * most `maxSymbols` symbols per sweep and the rest on the following ones (their
  * orders wait, as they do when a quote fails); without it, every symbol.
+ * A quote `options.canFill` refuses counts as no quote: outside the regular
+ * session the worker passes the session-price check, so an order waits until
+ * its symbol has traded in the session that is open.
  *
  * Outcomes are in processing order: every pending order before every working one.
  * One order never blocks another: an unexpected error becomes a `failed` outcome.
@@ -320,6 +324,7 @@ export async function sweepOpenOrders(
   db: Db,
   provider: StockProvider,
   fanOut?: SweepFanOut,
+  options: FillOptions = {},
 ): Promise<SweepOutcome[]> {
   const { games, gamePlayers, trades } = schema;
   const open = await db
@@ -344,7 +349,11 @@ export async function sweepOpenOrders(
   const eligible = rows.filter((row) => row.parentTradeId == null || armed.has(row.parentTradeId));
 
   const symbols = [...new Set(eligible.map((row) => row.symbol))];
-  const quotes = await quoteSymbols(provider, fanOut ? fanOut.rotation.take(symbols, fanOut.maxSymbols) : symbols);
+  const quotes = await quoteSymbols(
+    provider,
+    fanOut ? fanOut.rotation.take(symbols, fanOut.maxSymbols) : symbols,
+    options.canFill,
+  );
   const outcomes: SweepOutcome[] = [];
 
   for (const row of eligible) {
@@ -440,14 +449,21 @@ async function filledParents(db: Db, rows: TradeRow[]): Promise<Set<string>> {
  * Current price per symbol, through the provider's batch path, which keys each
  * quote by the symbol asked for. A provider with no batch path is asked one
  * symbol at a time, at most {@link MAX_CONCURRENT_QUOTES} in flight. A symbol
- * with no usable quote is left out, and its orders wait for the next sweep.
+ * with no usable quote — none came back, or `canFill` refused it — is left
+ * out, and its orders wait for the next sweep.
  */
-async function quoteSymbols(provider: StockProvider, symbols: string[]): Promise<Map<string, number>> {
+async function quoteSymbols(
+  provider: StockProvider,
+  symbols: string[],
+  canFill: (quote: StockQuote) => boolean = () => true,
+): Promise<Map<string, number>> {
   const prices = new Map<string, number>();
   if (symbols.length === 0) return prices;
   if (provider.getQuotes) {
     try {
-      for (const [symbol, quote] of await provider.getQuotes(symbols)) prices.set(symbol, quote.price);
+      for (const [symbol, quote] of await provider.getQuotes(symbols)) {
+        if (canFill(quote)) prices.set(symbol, quote.price);
+      }
     } catch {
       // Best-effort like a single failed quote: every order waits for the next sweep.
     }
@@ -458,13 +474,13 @@ async function quoteSymbols(provider: StockProvider, symbols: string[]): Promise
     const settled = await Promise.all(
       chunk.map(async (symbol) => {
         try {
-          return [symbol, (await provider.getQuote(symbol)).price] as const;
+          return [symbol, await provider.getQuote(symbol)] as const;
         } catch {
           return null;
         }
       }),
     );
-    for (const entry of settled) if (entry) prices.set(entry[0], entry[1]);
+    for (const entry of settled) if (entry && canFill(entry[1])) prices.set(entry[0], entry[1].price);
   }
   return prices;
 }

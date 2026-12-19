@@ -4,6 +4,7 @@ import type {
   DiscoverItem,
   MarketMoverKind,
   MarketState,
+  PriceSession,
   StockDetails,
   StockHistoryBar,
   StockHistoryRange,
@@ -11,6 +12,11 @@ import type {
   StockSearchResult,
 } from '@markettrader/shared';
 
+/**
+ * The values yahoo-finance2's schema accepts for `marketState`. Keep it a mirror
+ * of that enum, not of {@link MarketState}: a value missing here is what tells
+ * `recoverUnknownMarketState` that validation failed for this reason.
+ */
 const MARKET_STATES = new Set<MarketState>([
   'PRE',
   'PREPRE',
@@ -27,7 +33,8 @@ function asMarketState(raw: unknown): MarketState | undefined {
 import type { StockFundamentals, StockProvider } from './interface.js';
 import { StockProviderError } from './interface.js';
 import type { ConfigReader } from '../config/runtime-config.js';
-import { mostRecentTradingSession } from '../services/market-calendar.js';
+import { sessionWindowAt, tradingDayWindow } from '../services/market-calendar.js';
+import { sessionPolicy, type SessionPolicy } from '../services/trading-hours.js';
 import { isTradableSymbol } from '../services/symbol.js';
 
 const SCREENER_IDS = {
@@ -81,6 +88,98 @@ const RANGE_PARAMS: Record<
   '1y': { lookbackDays: 366, interval: '1d' },
 };
 
+/** The slice of a logger {@link YahooProvider} uses. */
+export interface YahooProviderLogger {
+  warn(obj: Record<string, unknown>, msg: string): void;
+}
+
+type QuoteField = NonNullable<
+  NonNullable<Parameters<InstanceType<typeof YahooFinance>['quote']>[1]>['fields']
+>[number];
+
+/**
+ * What the quote hot path asks Yahoo for. The pre/post prices come with their
+ * own print times; without naming them Yahoo returns only the current session's.
+ */
+const QUOTE_FIELDS = [
+  'symbol',
+  'regularMarketPrice',
+  'regularMarketTime',
+  'regularMarketChange',
+  'regularMarketChangePercent',
+  'regularMarketVolume',
+  'regularMarketOpen',
+  'regularMarketDayHigh',
+  'regularMarketDayLow',
+  'preMarketPrice',
+  'preMarketTime',
+  'preMarketChange',
+  'preMarketChangePercent',
+  'postMarketPrice',
+  'postMarketTime',
+  'postMarketChange',
+  'postMarketChangePercent',
+  'marketState',
+] as const satisfies readonly QuoteField[];
+
+const EXTENDED_PRINTS = [
+  { prefix: 'preMarket', session: 'PRE' },
+  { prefix: 'postMarket', session: 'POST' },
+] as const;
+
+/** The price a quote row is taken at, and where it came from. */
+interface SessionPrice {
+  /** `NaN` when the row carries no numeric regular price; callers must guard it. */
+  price: number;
+  priceAt?: string;
+  priceSession: PriceSession;
+  /** Yahoo's own change for a pre/post print: since the last regular close. */
+  sessionChange?: number;
+  sessionChangePercent?: number;
+}
+
+/**
+ * Picks the price a Yahoo quote row trades at: the regular-session price, or —
+ * when the policy counts extended hours — a pre/post print that is newer. Yahoo
+ * reuses its post-market fields for night prints, so a print inside a night
+ * session is `OVERNIGHT` whatever field carried it, and is skipped unless the
+ * policy counts the night session: that option must switch night prices off
+ * for valuation too, not only for fills.
+ */
+function selectSessionPrice(row: Record<string, unknown>, policy: SessionPolicy): SessionPrice {
+  const regularAt = toIso(row.regularMarketTime);
+  let best: SessionPrice = {
+    price: toNum(row.regularMarketPrice) ?? Number.NaN,
+    priceSession: 'REGULAR',
+    ...(regularAt && { priceAt: regularAt }),
+  };
+  // Without the regular print's time there is nothing to rank an extended print against.
+  if (!policy.includeExtended || !regularAt) return best;
+
+  let bestMs = Date.parse(regularAt);
+  for (const { prefix, session } of EXTENDED_PRINTS) {
+    const price = toNum(row[`${prefix}Price`]);
+    const at = toIso(row[`${prefix}Time`]);
+    if (price === undefined || price <= 0 || !at) continue;
+    const atMs = Date.parse(at);
+    if (atMs <= bestMs) continue;
+    const overnight = sessionWindowAt(new Date(atMs)).state === 'OVERNIGHT';
+    if (overnight && !policy.includeOvernight) continue;
+
+    const sessionChange = toNum(row[`${prefix}Change`]);
+    const sessionChangePercent = toNum(row[`${prefix}ChangePercent`]);
+    bestMs = atMs;
+    best = {
+      price,
+      priceAt: at,
+      priceSession: overnight ? 'OVERNIGHT' : session,
+      ...(sessionChange !== undefined && { sessionChange }),
+      ...(sessionChangePercent !== undefined && { sessionChangePercent }),
+    };
+  }
+  return best;
+}
+
 function is429(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const m = err.message.toLowerCase();
@@ -97,7 +196,8 @@ function is429(err: unknown): boolean {
  *
  * Scoped to display- and analysis-only calls (`searchSymbols`, `getMarketMovers`,
  * `getFundamentals`) deliberately: recovering an unvalidated `getQuote` payload
- * could feed a subtly-wrong price into trade execution (business rule #1).
+ * could feed a subtly-wrong price into trade execution (business rule #1). The
+ * one exception on the quote path is {@link YahooProvider.recoverUnknownMarketState}.
  */
 function recoverYahooValidationResult(err: unknown): unknown {
   if (
@@ -126,12 +226,79 @@ function recoverYahooValidationResult(err: unknown): unknown {
 export class YahooProvider implements StockProvider {
   private readonly client: InstanceType<typeof YahooFinance>;
   private rateLimitedUntil = 0;
+  private readonly warnedMarketStates = new Set<string>();
 
-  constructor(private readonly config: ConfigReader) {
+  constructor(
+    private readonly config: ConfigReader,
+    private readonly logger?: YahooProviderLogger,
+  ) {
     this.client = new YahooFinance({
       validation: { logErrors: false },
       suppressNotices: ['yahooSurvey'],
     });
+  }
+
+  /**
+   * The raw rows of a quote call that failed validation while carrying a
+   * `marketState` the library's schema does not list, or `undefined` for any
+   * other failure. The schema pins that field to an enum, so a session name
+   * Yahoo adds (23/5 trading) would otherwise fail every quote for as long as
+   * it is reported. Rows come back unvalidated: callers must check each field
+   * they read. Each unknown value is logged once.
+   */
+  private recoverUnknownMarketState(err: unknown): Record<string, unknown>[] | undefined {
+    const result = recoverYahooValidationResult(err);
+    const rows = (Array.isArray(result) ? result : [result]).filter(
+      (row): row is Record<string, unknown> => row !== null && typeof row === 'object',
+    );
+    const unknownStates = new Set<string>();
+    for (const row of rows) {
+      const state = row.marketState;
+      if (typeof state === 'string' && !(MARKET_STATES as Set<string>).has(state)) {
+        unknownStates.add(state);
+      }
+    }
+    if (unknownStates.size === 0) return undefined;
+
+    for (const marketState of unknownStates) {
+      if (this.warnedMarketStates.has(marketState)) continue;
+      this.warnedMarketStates.add(marketState);
+      this.logger?.warn(
+        { marketState },
+        'Yahoo reported an unknown marketState; quotes are served without schema validation',
+      );
+    }
+    return rows;
+  }
+
+  /**
+   * One symbol's quote row for {@link getQuote} and {@link getDetails}; `fields`
+   * narrows what Yahoo returns. Throws `RATE_LIMITED` on a 429, `SYMBOL_NOT_FOUND`
+   * when the row has no price, and `PROVIDER_ERROR` otherwise. The price itself
+   * is unchecked: a recovered row is unvalidated, so callers guard what they read.
+   */
+  private async fetchQuoteRow(
+    symbol: string,
+    fields?: readonly QuoteField[],
+  ): Promise<Record<string, unknown>> {
+    let result: unknown;
+    try {
+      result = fields
+        ? await this.client.quote(symbol, { fields: [...fields] })
+        : await this.client.quote(symbol);
+    } catch (err) {
+      if (is429(err)) this.trip429();
+      const rows = this.recoverUnknownMarketState(err);
+      if (!rows) throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
+      result = rows;
+    }
+
+    // `quote()` may return undefined or an array when given a single string in some edge cases.
+    const row: unknown = Array.isArray(result) ? result[0] : result;
+    if (!row || typeof row !== 'object' || !('regularMarketPrice' in row) || row.regularMarketPrice == null) {
+      throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
+    }
+    return row as Record<string, unknown>;
   }
 
   private throwIfRateLimited(): void {
@@ -154,32 +321,25 @@ export class YahooProvider implements StockProvider {
   async getQuote(symbol: string): Promise<StockQuote> {
     this.throwIfRateLimited();
 
-    let result: Awaited<ReturnType<typeof this.client.quote>>;
-    try {
-      result = await this.client.quote(symbol);
-    } catch (err) {
-      if (is429(err)) this.trip429();
-      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
+    const r = await this.fetchQuoteRow(symbol, QUOTE_FIELDS);
+    const selected = selectSessionPrice(r, sessionPolicy(this.config));
+    const price = selected.price;
+    if (!Number.isFinite(price) || price <= 0) {
+      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance returned no usable price for ${symbol}`);
     }
-
-    // `quote()` may return undefined or an array when given a single string in some edge cases.
-    const row = Array.isArray(result) ? result[0] : result;
-    if (!row || typeof row !== 'object' || !('regularMarketPrice' in row) || row.regularMarketPrice == null) {
-      throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
-    }
-
-    const marketState = asMarketState((row as { marketState?: unknown }).marketState);
-    const r = row as Record<string, unknown>;
+    const marketState = asMarketState(r.marketState);
     const volume = r.regularMarketVolume;
     const open = r.regularMarketOpen;
     const high = r.regularMarketDayHigh;
     const low = r.regularMarketDayLow;
     return {
-      symbol: typeof row.symbol === 'string' ? row.symbol : symbol,
-      price: row.regularMarketPrice as number,
-      change: (row.regularMarketChange as number | undefined) ?? 0,
-      changePercent: (row.regularMarketChangePercent as number | undefined) ?? 0,
+      symbol: typeof r.symbol === 'string' ? r.symbol : symbol,
+      price,
+      change: toNum(r.regularMarketChange) ?? 0,
+      changePercent: toNum(r.regularMarketChangePercent) ?? 0,
       fetchedAt: new Date().toISOString(),
+      priceSession: selected.priceSession,
+      ...(selected.priceAt && { priceAt: selected.priceAt }),
       ...(marketState && { marketState }),
       ...(typeof volume === 'number' && { volume }),
       ...(typeof open === 'number' && { open }),
@@ -199,34 +359,30 @@ export class YahooProvider implements StockProvider {
     try {
       // Validated batch (same trade-safety discipline as getQuote — these rows
       // are written into the shared price cache). `return: 'map'` keys by symbol.
-      rows = await this.client.quote(
-        unique,
-        {
-          return: 'map',
-          fields: [
-            'symbol',
-            'regularMarketPrice',
-            'regularMarketChange',
-            'regularMarketChangePercent',
-            'regularMarketVolume',
-            'regularMarketOpen',
-            'regularMarketDayHigh',
-            'regularMarketDayLow',
-            'marketState',
-          ],
-        },
-      );
+      rows = await this.client.quote(unique, { return: 'map', fields: [...QUOTE_FIELDS] });
     } catch (err) {
       if (is429(err)) this.trip429();
-      throw new StockProviderError('PROVIDER_ERROR', 'Yahoo Finance batch quote failed');
+      const recoveredRows = this.recoverUnknownMarketState(err);
+      if (!recoveredRows) {
+        throw new StockProviderError('PROVIDER_ERROR', 'Yahoo Finance batch quote failed');
+      }
+      // The error carries the rows as an array whatever `return` asked for.
+      rows = new Map();
+      for (const row of recoveredRows) {
+        if (typeof row.symbol === 'string') rows.set(row.symbol, row);
+      }
     }
 
+    const policy = sessionPolicy(this.config);
     const fetchedAt = new Date().toISOString();
     for (const [sym, raw] of rows) {
       if (!raw || typeof raw !== 'object') continue;
       const row = raw as Record<string, unknown>;
       // Skip rows without a usable price — no partial quotes in the cache.
       if (row.regularMarketPrice == null) continue;
+      const selected = selectSessionPrice(row, policy);
+      const price = selected.price;
+      if (!Number.isFinite(price) || price <= 0) continue;
       const marketState = asMarketState(row.marketState);
       const volume = row.regularMarketVolume;
       const open = row.regularMarketOpen;
@@ -234,10 +390,12 @@ export class YahooProvider implements StockProvider {
       const low = row.regularMarketDayLow;
       out.set(sym, {
         symbol: typeof row.symbol === 'string' ? row.symbol : sym,
-        price: row.regularMarketPrice as number,
-        change: (row.regularMarketChange as number | undefined) ?? 0,
-        changePercent: (row.regularMarketChangePercent as number | undefined) ?? 0,
+        price,
+        change: toNum(row.regularMarketChange) ?? 0,
+        changePercent: toNum(row.regularMarketChangePercent) ?? 0,
         fetchedAt,
+        priceSession: selected.priceSession,
+        ...(selected.priceAt && { priceAt: selected.priceAt }),
         ...(marketState && { marketState }),
         ...(typeof volume === 'number' && { volume }),
         ...(typeof open === 'number' && { open }),
@@ -251,20 +409,11 @@ export class YahooProvider implements StockProvider {
   async getDetails(symbol: string): Promise<StockDetails> {
     this.throwIfRateLimited();
 
-    let result: Awaited<ReturnType<typeof this.client.quote>>;
-    try {
-      result = await this.client.quote(symbol);
-    } catch (err) {
-      if (is429(err)) this.trip429();
-      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance error for ${symbol}`);
+    const r = await this.fetchQuoteRow(symbol);
+    const selected = selectSessionPrice(r, sessionPolicy(this.config));
+    if (!Number.isFinite(selected.price) || selected.price <= 0) {
+      throw new StockProviderError('PROVIDER_ERROR', `Yahoo Finance returned no usable price for ${symbol}`);
     }
-
-    const row = Array.isArray(result) ? result[0] : result;
-    if (!row || typeof row !== 'object' || !('regularMarketPrice' in row) || row.regularMarketPrice == null) {
-      throw new StockProviderError('SYMBOL_NOT_FOUND', `Symbol not found: ${symbol}`);
-    }
-
-    const r = row as Record<string, unknown>;
     const marketState = asMarketState(r.marketState);
     const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined);
     const str = (v: unknown): string | undefined =>
@@ -272,11 +421,17 @@ export class YahooProvider implements StockProvider {
 
     const details: StockDetails = {
       symbol: str(r.symbol) ?? symbol,
-      price: r.regularMarketPrice as number,
+      price: selected.price,
       change: num(r.regularMarketChange) ?? 0,
       changePercent: num(r.regularMarketChangePercent) ?? 0,
       fetchedAt: new Date().toISOString(),
+      priceSession: selected.priceSession,
     };
+    if (selected.priceAt !== undefined) details.priceAt = selected.priceAt;
+    if (selected.sessionChange !== undefined) details.sessionChange = selected.sessionChange;
+    if (selected.sessionChangePercent !== undefined) {
+      details.sessionChangePercent = selected.sessionChangePercent;
+    }
     const previousClose = num(r.regularMarketPreviousClose);
     if (previousClose !== undefined) details.previousClose = previousClose;
     const dayVolume = num(r.regularMarketVolume);
@@ -329,13 +484,15 @@ export class YahooProvider implements StockProvider {
     const { lookbackDays, interval } = RANGE_PARAMS[range];
 
     // For the intraday "1D" range, anchor the window to the most recent
-    // NYSE regular session instead of "now − 1 day". Without this, weekend
-    // and pre-market viewers get an empty chart — Yahoo returns no bars
-    // when the requested window covers no trading minutes.
+    // trading day instead of "now − 1 day". Without this, weekend and
+    // closed-hours viewers get an empty chart — Yahoo returns no bars
+    // when the requested window covers no trading minutes. The day is as
+    // wide as the sessions that count as open, so the chart shows the
+    // prints orders fill at.
     let period1: Date;
     let period2: Date | undefined;
     if (range === '1d') {
-      const session = mostRecentTradingSession();
+      const session = tradingDayWindow(new Date(), sessionPolicy(this.config));
       period1 = session.start;
       period2 = session.end;
     } else {

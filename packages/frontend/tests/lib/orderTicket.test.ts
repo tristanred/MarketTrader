@@ -610,6 +610,26 @@ describe('describeOutcome', () => {
     ).toEqual({ title: 'Sell 3 AAPL queued for the open', description: 'Fills at the next market open.' });
   });
 
+  it('says a queued order waits for the stock to trade when a session is open', () => {
+    const pending = {
+      id: 'p',
+      gamePlayerId: 'gp',
+      symbol: 'AAPL',
+      direction: 'buy',
+      quantity: 3,
+      reservedPrice: 101,
+      reservedCash: 303,
+      placedAt: '2026-05-14T00:00:00Z',
+    } as const;
+    expect(describeOutcome({ kind: 'pending', pending, waitingFor: 'session_price' }, order)).toEqual({
+      title: 'Buy 3 AAPL queued',
+      description: '$303.00 held ($101.00 a share). AAPL has not traded in this session yet. Fills when it does.',
+    });
+    expect(describeOutcome({ kind: 'pending', pending, waitingFor: 'market_open' }, order).title).toBe(
+      'Buy 3 AAPL queued for the open',
+    );
+  });
+
   it('states a fill at the price and quantity the server filled, stale or not', () => {
     const fill = {
       id: 't',

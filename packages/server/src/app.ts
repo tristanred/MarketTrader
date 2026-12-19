@@ -32,10 +32,7 @@ import { systemSettingsRoutes } from './routes/system-settings.js';
 import type { StockProvider } from './providers/index.js';
 import { CachedProvider, createProvider } from './providers/index.js';
 import type { MarketStatusProvider } from './providers/market-status/index.js';
-import {
-  CachedMarketStatus,
-  createMarketStatusProvider,
-} from './providers/market-status/index.js';
+import { createMarketStatusProvider, onSchedule } from './providers/market-status/index.js';
 import { env } from './env.js';
 import { GameClientRegistry } from './ws/registry.js';
 import { GlobalClientRegistry } from './ws/global-registry.js';
@@ -121,13 +118,13 @@ export async function buildApp(
     llmClient = createLlmClient(),
     ...fastifyOpts
   } = opts;
-  const upstreamProvider = injectedProvider ?? createProvider(runtimeConfig);
+  const app = Fastify(fastifyOpts);
+  const upstreamProvider = injectedProvider ?? createProvider(runtimeConfig, app.log);
   const provider = injectedProvider ?? new CachedProvider(db, upstreamProvider, runtimeConfig);
   const upstreamMarketStatus = injectedMarketStatus ?? createMarketStatusProvider(provider);
   const marketStatusProvider =
     injectedMarketStatus ??
-    new CachedMarketStatus(upstreamMarketStatus, () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'));
-  const app = Fastify(fastifyOpts);
+    onSchedule(upstreamMarketStatus, () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'));
 
   // @fastify/websocket MUST be registered before any routes
   await registerWebsocket(app);

@@ -121,12 +121,12 @@ describe('POST /games/:id/trades — MARKET_HOURS_MODE=pending', () => {
     const portfolio = portfolioRes.json<{
       cashBalance: number;
       totalValue: number;
-      reservedValue: number;
+      reservedCash: number;
     }>();
     expect(portfolio.cashBalance).toBe(9700);
     // The 300 reserved cash should be added back so totalValue still equals
     // the starting balance — a queued buy must not look like a loss.
-    expect(portfolio.reservedValue).toBe(300);
+    expect(portfolio.reservedCash).toBe(300);
     expect(portfolio.totalValue).toBe(10000);
   });
 
@@ -391,18 +391,14 @@ describe('extended-hours fills need a price printed in the open session', () => 
     expect(res.json<{ code: string }>().code).toBe('NO_SESSION_PRICE');
   });
 
-  it('goes by the schedule when the market status lookup fails', async () => {
+  it('treats a market status it cannot read as closed, whatever the price', async () => {
     config.set('MARKET_HOURS_MODE', 'disabled');
     marketStatus.setError('PROVIDER_ERROR');
     provider.setQuote('AAPL', AFTER_HOURS_PRINT);
 
-    expect((await buy()).statusCode).toBe(201);
+    const res = await buy();
 
-    // 20:01 ET: the evening pause, no session on the schedule. (Kept within the
-    // access token's 15 minutes.)
-    vi.setSystemTime(new Date('2026-12-09T01:01:00Z'));
-    const closed = await buy();
-    expect(closed.statusCode).toBe(409);
-    expect(closed.json<{ code: string }>().code).toBe('MARKET_CLOSED');
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ code: string }>().code).toBe('MARKET_CLOSED');
   });
 });

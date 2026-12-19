@@ -11,7 +11,6 @@ export type DomainEvent =
   | GameStartedEvent
   | GameEndedEvent
   | PlayerJoinedEvent
-  | EngineTickEvent
   | PositionClosedEvent
   | HoldingsChangedEvent
   | AchievementUnlockedEvent
@@ -91,16 +90,6 @@ export interface PlayerJoinedEvent {
   joinSource: JoinSource;
 }
 
-/**
- * Fired at a fixed interval (default 60s) so time-based achievements can
- * advance even without external activity. Handlers should be cheap because
- * this fires for every game in the system.
- */
-export interface EngineTickEvent {
-  type: 'engine.tick';
-  at: string;
-}
-
 /** Helper: narrow a DomainEvent by its `type` tag. */
 export type DomainEventOf<T extends DomainEventType> = Extract<DomainEvent, { type: T }>;
 
@@ -123,6 +112,12 @@ export interface PositionClosedEvent {
   holdDurationMs: number;
   /** True when this sell brought the holding to 0. */
   fullyClosed: boolean;
+  /**
+   * Worst unrealized P&L fraction the position recorded while held, read in the
+   * sell's transaction — a full close deletes the marks row before this event
+   * is published. Null when the position had no marks.
+   */
+  troughPnlPct: number | null;
   closedAt: string;
 }
 

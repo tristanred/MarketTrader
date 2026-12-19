@@ -258,3 +258,95 @@ describe('recordSnapshotsForActiveGames', () => {
     expect(fromEnded).toHaveLength(0);
   });
 });
+
+describe('recordSnapshot – open bracket order', () => {
+  it('records a bracketed position once, not once per open leg', async () => {
+    const db = await createTestDb();
+    const [user] = await db
+      .insert(schema.users)
+      .values({ username: 'snap-bracket', passwordHash: 'x' })
+      .returning({ id: schema.users.id });
+    if (!user) throw new Error('user insert failed');
+    const [game] = await db
+      .insert(schema.games)
+      .values({
+        name: 'Snapshot Bracket',
+        startDate: '2026-01-01T00:00:00.000Z',
+        endDate: '2027-01-01T00:00:00.000Z',
+        startingBalance: 10000,
+        status: 'active',
+        createdBy: user.id,
+      })
+      .returning({ id: schema.games.id });
+    if (!game) throw new Error('game insert failed');
+    const [gp] = await db
+      .insert(schema.gamePlayers)
+      .values({ gameId: game.id, userId: user.id, cashBalance: 9000 })
+      .returning({ id: schema.gamePlayers.id });
+    if (!gp) throw new Error('game player insert failed');
+
+    // The state a filled long bracket leaves behind: the shares are in
+    // `portfolios`, and both exit legs rest as working sells for the same 10.
+    await db.insert(schema.portfolios).values({
+      gamePlayerId: gp.id,
+      symbol: 'SNPB',
+      quantity: 10,
+      avgCostBasis: 100,
+    });
+    const [entry] = await db
+      .insert(schema.trades)
+      .values({
+        gamePlayerId: gp.id,
+        symbol: 'SNPB',
+        direction: 'buy',
+        quantity: 10,
+        status: 'executed',
+        bracketRole: 'entry',
+        price: 100,
+      })
+      .returning({ id: schema.trades.id });
+    if (!entry) throw new Error('entry insert failed');
+    await db.insert(schema.trades).values([
+      {
+        gamePlayerId: gp.id,
+        symbol: 'SNPB',
+        direction: 'sell',
+        quantity: 10,
+        status: 'working',
+        orderType: 'limit',
+        limitPrice: 120,
+        parentTradeId: entry.id,
+        bracketRole: 'take_profit',
+      },
+      {
+        gamePlayerId: gp.id,
+        symbol: 'SNPB',
+        direction: 'sell',
+        quantity: 10,
+        status: 'working',
+        orderType: 'stop',
+        stopPrice: 90,
+        parentTradeId: entry.id,
+        bracketRole: 'stop_loss',
+      },
+    ]);
+    await db
+      .insert(schema.stockPriceCache)
+      .values({ symbol: 'SNPB', price: 101, change: 0, changePercent: 0 });
+
+    const entries = await recordSnapshot(db, game.id);
+    expect(entries[0]?.totalValue).toBe(9000 + 10 * 101);
+
+    const [snapshot] = await db
+      .select({ totalValue: schema.portfolioSnapshots.totalValue })
+      .from(schema.portfolioSnapshots)
+      .where(eq(schema.portfolioSnapshots.gamePlayerId, gp.id));
+    expect(Number(snapshot?.totalValue)).toBe(9000 + 10 * 101);
+
+    const [stats] = await db
+      .select({ peak: schema.gamePlayerStats.peakPortfolioValue })
+      .from(schema.gamePlayerStats)
+      .where(eq(schema.gamePlayerStats.gamePlayerId, gp.id));
+    expect(Number(stats?.peak)).toBe(9000 + 10 * 101);
+  });
+});

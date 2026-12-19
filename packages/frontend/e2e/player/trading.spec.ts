@@ -2,7 +2,7 @@ import { test, expect } from '../fixtures/base';
 import { priceOf } from '../fixtures/mock-prices';
 
 test.describe('Player trading', () => {
-  test('UI: buy AAPL → appears in portfolio', async ({
+  test('UI: a position bought earlier is in the holdings rail when the page loads', async ({
     playerPage,
     makeGame,
     apiClient,
@@ -15,9 +15,8 @@ test.describe('Player trading', () => {
     await apiClient.post(`/games/${game.id}/join`, {
       headers: { Authorization: `Bearer ${playerUser.accessToken}` },
     });
-    // Buy via API — the arena UI no longer exposes Trade/Portfolio tabs;
-    // the test still exercises the live UI by asserting the holdings rail
-    // picks up the new position after navigation.
+    // Buying through the dialog is covered in trade-dialog.spec.ts; this is
+    // the page reading a position that already exists.
     const buy = await apiClient.post(`/games/${game.id}/trades`, {
       headers: { Authorization: `Bearer ${playerUser.accessToken}` },
       data: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
@@ -28,6 +27,72 @@ test.describe('Player trading', () => {
     await expect(
       playerPage.getByRole('button', { name: /^AAPL, \d+% of holdings/ }),
     ).toBeVisible({ timeout: 15_000 });
+  });
+
+  test('UI: a stop sell on a whole position leaves it listed, at its cost, marked as in orders', async ({
+    playerPage,
+    makeGame,
+    apiClient,
+    playerUser,
+    adminUser,
+  }) => {
+    void adminUser;
+    const game = await makeGame({ allowStopOrders: true, allowGTC: true });
+    const auth ={ Authorization: `Bearer ${playerUser.accessToken}` };
+    await apiClient.post(`/games/${game.id}/join`, { headers: auth });
+    const buy = await apiClient.post(`/games/${game.id}/trades`, {
+      headers: auth,
+      data: { symbol: 'AAPL', direction: 'buy', quantity: 10 },
+    });
+    expect(buy.ok(), `buy failed: ${await buy.text()}`).toBeTruthy();
+
+    // Far below the mock price, so the stop rests for the whole test.
+    const stop = await apiClient.post(`/games/${game.id}/trades`, {
+      headers: auth,
+      data: {
+        symbol: 'AAPL',
+        direction: 'sell',
+        quantity: 10,
+        orderType: 'stop',
+        timeInForce: 'gtc',
+        stopPrice: priceOf('AAPL') - 50,
+      },
+    });
+    expect(stop.status(), `stop failed: ${await stop.text()}`).toBe(202);
+    const stopId = (await stop.json()).orders[0].id as string;
+
+    const holdingOf = async () => {
+      const res = await apiClient.get(`/games/${game.id}/portfolio`, { headers: auth });
+      const body = (await res.json()) as {
+        holdings: Array<{ symbol: string; quantity: number; reservedQuantity: number; avgCostBasis: number }>;
+      };
+      return body.holdings.find((h) => h.symbol === 'AAPL');
+    };
+    expect(await holdingOf()).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 10,
+      avgCostBasis: priceOf('AAPL'),
+    });
+
+    // The position used to vanish from the rail the moment the stop was placed.
+    await playerPage.goto(`/games/${game.id}`);
+    const row = playerPage.getByRole('button', { name: /^AAPL, \d+% of holdings/ });
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await expect(row).toHaveAccessibleName(/10 shares in open orders/);
+    await expect(row).toContainText('10 in orders');
+
+    const cancel = await apiClient.delete(`/games/${game.id}/trades/${stopId}`, { headers: auth });
+    expect(cancel.ok(), `cancel failed: ${await cancel.text()}`).toBeTruthy();
+
+    // Cancelling used to hand the shares back at the stop price.
+    expect(await holdingOf()).toMatchObject({
+      quantity: 10,
+      reservedQuantity: 0,
+      avgCostBasis: priceOf('AAPL'),
+    });
+    await playerPage.reload();
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await expect(row).not.toContainText('in orders');
   });
 
   test('API: buy then sell, net flat', async ({
@@ -112,13 +177,6 @@ test.describe('Player trading', () => {
         limitPrice: priceOf('AAPL') - 50,
       },
     });
-    if (place.status() === 409 || place.status() === 400) {
-      const body = await place.json();
-      test.skip(
-        /LIMIT_ORDERS_DISABLED/.test(JSON.stringify(body)),
-        'limit orders disabled',
-      );
-    }
     expect(place.ok(), `place: ${await place.text()}`).toBeTruthy();
     const placed = await place.json();
     // POST returns 202 { orders: [WorkingOrder, ...] }

@@ -166,8 +166,22 @@
     {
       "idx": 23,
       "version": "7",
-      "when": 1796265779855,
-      "tag": "0023_puzzling_silver_surfer",
+      "when": 1796321286270,
+      "tag": "0023_reserved_quantity",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796321305875,
+      "tag": "0024_portfolios_reserved_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797654854992,
+      "tag": "0025_quote_price_session",
       "breakpoints": true
     }
   ]

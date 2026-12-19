@@ -39,6 +39,18 @@ describe('runDiscoverTick', () => {
     expect(await db.select().from(schema.discoverMarketMovers)).toHaveLength(4);
     expect((await db.select().from(schema.gameDiscoverPicks)).length).toBeGreaterThanOrEqual(1);
   });
+
+  it('asks its session gate, when given one, instead of the calendar', async () => {
+    const db = await createTestDb();
+    await db.delete(schema.discoverMarketMovers);
+    const tick = (isSessionOpen: () => boolean) =>
+      runDiscoverTick({ db, provider: new MockProvider(), now: () => AFTER_CLOSE, isSessionOpen });
+
+    await tick(() => true);
+    expect(await db.select().from(schema.discoverMarketMovers)).toHaveLength(0);
+    await tick(() => false);
+    expect(await db.select().from(schema.discoverMarketMovers)).toHaveLength(4);
+  });
 });
 
 describe('startDiscoverWorker', () => {

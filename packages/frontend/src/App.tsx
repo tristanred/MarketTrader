@@ -1,6 +1,6 @@
 import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { queryClient } from '@/lib/queryClient';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
 import { AppShell } from '@/components/AppShell';
@@ -11,6 +11,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { useAuthStore } from '@/stores/authStore';
 import { captureException } from '@/lib/posthog';
+import { returnPathFrom } from '@/lib/returnPath';
 
 // Catches errors from lazy-loaded route chunks (e.g. failed network during
 // a deploy) so the user sees a recoverable reload prompt instead of a blank
@@ -121,7 +122,10 @@ function RouteLoader() {
 
 function PublicOnly({ children }: { children: React.ReactNode }) {
   const token = useAuthStore((s) => s.token);
-  return token ? <Navigate to="/" replace /> : <>{children}</>;
+  const location = useLocation();
+  // Signing in sets the token while the auth page is still mounted, so this
+  // redirect races the page's own: both have to name the same destination.
+  return token ? <Navigate to={returnPathFrom(location.state)} replace /> : <>{children}</>;
 }
 
 function App() {

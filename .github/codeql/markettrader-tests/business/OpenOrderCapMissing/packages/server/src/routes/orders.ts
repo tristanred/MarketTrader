@@ -1,6 +1,5 @@
-import { eq } from 'drizzle-orm';
 import { schema } from '../db/index.js';
-import { MAX_OPEN_ORDERS_PER_PLAYER } from '../services/orders.js';
+import { assertOpenOrderCapacity } from '../limits/quota-counts.js';
 
 const { trades } = schema;
 
@@ -9,8 +8,7 @@ export function orderRoutes(db: any) {
     // NEGATIVE: this handler checks the cap.
     app.post('/orders/capped', {}, async (request: any) => {
       await db.transaction(async (tx: any) => {
-        const open = await tx.select().from(trades).where(eq(trades.gamePlayerId, request.body.id));
-        if (open.length >= MAX_OPEN_ORDERS_PER_PLAYER) throw new Error('too many');
+        await assertOpenOrderCapacity(tx, request.body.id, 1, request.openOrderLimit);
         await tx.insert(trades).values({ gamePlayerId: request.body.id, status: 'working' });
       });
     });

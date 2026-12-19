@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { createTestApp } from '../helpers/app.js';
+import { createTestApp, createTestAppWithDb, type createTestDb } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';
+import { schema } from '../../src/db/index.js';
 
 async function registerUser(app: FastifyInstance, username: string) {
   const res = await app.inject({
@@ -114,23 +115,24 @@ describe('POST /games/:id/trades — limit order', () => {
     const body = res.json<{
       cashBalance: number;
       totalValue: number;
-      reservedValue: number;
+      reservedCash: number;
     }>();
-    expect(body.reservedValue).toBe(450);
-    // cashBalance + reservedValue === starting balance (no holdings yet).
-    expect(body.cashBalance + body.reservedValue).toBe(body.totalValue);
+    expect(body.reservedCash).toBe(450);
+    // cashBalance + reservedCash === starting balance (no holdings yet).
+    expect(body.cashBalance + body.reservedCash).toBe(body.totalValue);
   });
 });
 
 describe('POST /games/:id/trades — bracket order', () => {
   let app: FastifyInstance;
+  let db: Awaited<ReturnType<typeof createTestDb>>;
   let token: string;
   let gameId: string;
 
   beforeAll(async () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 100 });
-    app = await createTestApp(provider);
+    ({ app, db } = await createTestAppWithDb(provider));
     ({ token } = await registerUser(app, 'adv-bracket'));
     gameId = await createGame(app, token);
   });
@@ -158,6 +160,38 @@ describe('POST /games/:id/trades — bracket order', () => {
     expect(body.orders).toHaveLength(3);
     const roles = body.orders.map((o) => o.bracketRole).sort();
     expect(roles).toEqual(['entry', 'stop_loss', 'take_profit']);
+  });
+
+  it('leaves portfolio and leaderboard value unchanged by the resting bracket', async () => {
+    // The bracket above reserved 10 * 100 for its entry. Its two exit legs are
+    // open sells for shares that are not bought yet, so they must add nothing.
+    // The leaderboard prices from the cache only, so it needs a row to have
+    // anything to (wrongly) add.
+    await db
+      .insert(schema.stockPriceCache)
+      .values({ symbol: 'AAPL', price: 100, change: 0, changePercent: 0 })
+      .onConflictDoUpdate({ target: schema.stockPriceCache.symbol, set: { price: 100 } });
+
+    const portfolio = await app.inject({
+      method: 'GET',
+      url: `/games/${gameId}/portfolio`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(portfolio.statusCode).toBe(200);
+    const body = portfolio.json<{ cashBalance: number; totalValue: number; reservedCash: number }>();
+    expect(body.cashBalance).toBe(99000);
+    expect(body.reservedCash).toBe(1000);
+    expect(body.totalValue).toBe(100000);
+
+    const game = await app.inject({
+      method: 'GET',
+      url: `/games/${gameId}`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(game.statusCode).toBe(200);
+    const { leaderboard } = game.json<{ leaderboard: Array<{ totalValue: number }> }>();
+    expect(leaderboard).toHaveLength(1);
+    expect(leaderboard[0]?.totalValue).toBe(100000);
   });
 });
 
@@ -284,5 +318,79 @@ describe('per-game order-type gates', () => {
     });
     expect(res.statusCode).toBe(409);
     expect(res.json<{ code: string }>().code).toBe('BRACKET_ORDERS_DISABLED');
+  });
+});
+
+describe('a stop sell on a whole position', () => {
+  let app: FastifyInstance;
+  let token: string;
+  let gameId: string;
+  let stopId: string;
+
+  type Portfolio = {
+    cashBalance: number;
+    totalValue: number;
+    reservedCash: number;
+    holdings: Array<{ symbol: string; quantity: number; reservedQuantity: number; avgCostBasis: number }>;
+  };
+
+  const auth = () => ({ Authorization: `Bearer ${token}` });
+  const portfolio = async () =>
+    (await app.inject({ method: 'GET', url: `/games/${gameId}/portfolio`, headers: auth() })).json<Portfolio>();
+  const trade = (payload: Record<string, unknown>) =>
+    app.inject({ method: 'POST', url: `/games/${gameId}/trades`, headers: auth(), payload });
+
+  beforeAll(async () => {
+    const provider = new MockStockProvider();
+    provider.setQuote('WHOL', { price: 100 });
+    app = await createTestApp(provider);
+    ({ token } = await registerUser(app, 'adv-whole-stop'));
+    gameId = await createGame(app, token);
+    const bought = await trade({ symbol: 'WHOL', direction: 'buy', quantity: 10 });
+    expect(bought.statusCode).toBe(201);
+  });
+
+  afterAll(async () => app.close());
+
+  it('keeps the position listed, at its cost, marked as held by the order', async () => {
+    const res = await trade({
+      symbol: 'WHOL',
+      direction: 'sell',
+      quantity: 10,
+      orderType: 'stop',
+      timeInForce: 'gtc',
+      stopPrice: 80,
+    });
+    expect(res.statusCode).toBe(202);
+    stopId = res.json<{ orders: Array<{ id: string }> }>().orders[0]!.id;
+
+    const p = await portfolio();
+    expect(p.holdings).toEqual([
+      expect.objectContaining({ symbol: 'WHOL', quantity: 10, reservedQuantity: 10, avgCostBasis: 100 }),
+    ]);
+    // Counted once: the shares are in the holding, so nothing is added for the order.
+    expect(p.reservedCash).toBe(0);
+    expect(p.totalValue).toBe(100000);
+  });
+
+  it('refuses to sell the same shares at market', async () => {
+    const res = await trade({ symbol: 'WHOL', direction: 'sell', quantity: 1 });
+    expect(res.statusCode).toBe(422);
+    expect(res.json<{ code: string }>().code).toBe('INSUFFICIENT_SHARES');
+  });
+
+  it('cancelling the stop frees the shares and leaves the cost basis alone', async () => {
+    const res = await app.inject({
+      method: 'DELETE',
+      url: `/games/${gameId}/trades/${stopId}`,
+      headers: auth(),
+    });
+    expect(res.statusCode).toBeLessThan(300);
+
+    const p = await portfolio();
+    expect(p.holdings).toEqual([
+      expect.objectContaining({ symbol: 'WHOL', quantity: 10, reservedQuantity: 0, avgCostBasis: 100 }),
+    ]);
+    expect(p.totalValue).toBe(100000);
   });
 });

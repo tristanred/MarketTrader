@@ -1,14 +1,14 @@
 import type { WebSocket } from 'ws';
+import type { FastifyBaseLogger } from 'fastify';
+import { startIntervalWorker, type IntervalWorker } from '../workers/interval-worker.js';
 
 const OPEN = 1;
 
 export interface WsHeartbeatOptions {
   /** Ping period. Must stay below the shortest idle timeout on the path. */
   intervalMs?: number;
-}
-
-export interface WsHeartbeatHandle {
-  stop(): void;
+  /** Receives a round that threw (e.g. while enumerating sockets); the next round still runs. */
+  logger?: Pick<FastifyBaseLogger, 'error'>;
 }
 
 /**
@@ -23,17 +23,18 @@ export interface WsHeartbeatHandle {
  * forever, receiving broadcasts nobody reads.
  *
  * Browsers answer ping frames automatically, so nothing is required of the
- * client.
+ * client. Rounds run on {@link startIntervalWorker}, so the returned handle's
+ * `stop()` is awaitable like every other background loop's.
  */
 export function startWsHeartbeat(
   sockets: () => Iterable<WebSocket>,
   options: WsHeartbeatOptions = {},
-): WsHeartbeatHandle {
+): IntervalWorker {
   const intervalMs = options.intervalMs ?? 30_000;
   const tracked = new WeakSet<WebSocket>();
   const alive = new WeakSet<WebSocket>();
 
-  const timer = setInterval(() => {
+  const round = (): void => {
     for (const socket of sockets()) {
       if (socket.readyState !== OPEN) continue;
 
@@ -58,11 +59,12 @@ export function startWsHeartbeat(
         // socket closed between the readyState check and the send
       }
     }
-  }, intervalMs);
-
-  return {
-    stop(): void {
-      clearInterval(timer);
-    },
   };
+
+  return startIntervalWorker(
+    'ws-heartbeat',
+    async () => round(),
+    intervalMs,
+    (err) => options.logger?.error({ err }, 'ws heartbeat round failed'),
+  );
 }

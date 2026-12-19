@@ -1,5 +1,5 @@
 import type { WebSocket } from 'ws';
-import type { WsServerEvent, StockQuote, WsPriceUpdateEvent } from '@markettrader/shared';
+import type { WsGameWideEvent, WsServerEvent, StockQuote, WsPriceUpdateEvent } from '@markettrader/shared';
 import { meters } from '../observability/telemetry.js';
 
 /**
@@ -74,8 +74,12 @@ export class GameClientRegistry {
     for (const clients of this.games.values()) yield* clients.keys();
   }
 
-  /** Broadcast a server event to every OPEN socket in a game. */
-  broadcast(gameId: string, event: WsServerEvent): void {
+  /**
+   * Broadcast an event to every OPEN socket in a game. Typed to
+   * {@link WsGameWideEvent} so a private event cannot reach a rival by mistake:
+   * those go through {@link sendToPlayer}.
+   */
+  broadcast(gameId: string, event: WsGameWideEvent): void {
     const clients = this.games.get(gameId);
     if (!clients) return;
     const payload = JSON.stringify(event);
@@ -83,6 +87,35 @@ export class GameClientRegistry {
       if (socket.readyState === 1 /* OPEN */) {
         try { socket.send(payload); } catch { /* socket closed between check and send */ }
       }
+    }
+  }
+
+  /**
+   * Sends an event to the OPEN sockets `userId` holds in one game, and to no
+   * other socket. Everything about one player's orders goes this way.
+   */
+  sendToPlayer(gameId: string, userId: string, event: WsServerEvent): void {
+    const clients = this.games.get(gameId);
+    if (!clients) return;
+    let payload: string | undefined;
+    for (const [socket, entry] of clients) {
+      if (entry.playerId !== userId || socket.readyState !== 1 /* OPEN */) continue;
+      payload ??= JSON.stringify(event);
+      try { socket.send(payload); } catch { /* socket closed between check and send */ }
+    }
+  }
+
+  /**
+   * Closes the live sockets `userId` holds in one game, and no other. Each
+   * leaves the registry through its session's own `close` listener; until then
+   * it is CLOSING, which every send here skips.
+   */
+  closePlayer(gameId: string, userId: string, code: number, reason: string): void {
+    const clients = this.games.get(gameId);
+    if (!clients) return;
+    for (const [socket, entry] of clients) {
+      if (entry.playerId !== userId || !isLive(socket)) continue;
+      try { socket.close(code, reason); } catch { /* already closing */ }
     }
   }
 

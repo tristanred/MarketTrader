@@ -140,6 +140,9 @@ describe('computeLeaderboard', () => {
     expect(alice).toBeDefined();
     // 9500 cash + 300 pending reservation + 200 working reservation = 10000.
     expect(alice!.totalValue).toBe(10000);
+    // The cash column counts it too: an open order's price and size are private,
+    // and a cash figure that drops by its reservation would publish them.
+    expect(alice!.cashBalance).toBe(10000);
   });
 
   it('does not count another game\'s open orders in this game\'s leaderboard', async () => {

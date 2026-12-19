@@ -189,15 +189,13 @@ describe('reservePendingTrade against a concurrently-changed balance', () => {
       .insert(schema.portfolios)
       .values({ gamePlayerId, symbol: 'MSFT', quantity: 10, avgCostBasis: 50 });
 
+    const holding = and(
+      eq(schema.portfolios.gamePlayerId, gamePlayerId),
+      eq(schema.portfolios.symbol, 'MSFT'),
+    );
+    // The sibling's reservation, committed between this order's check and its write.
     commitBeforeNextTransaction(db, async () => {
-      await db
-        .delete(schema.portfolios)
-        .where(
-          and(
-            eq(schema.portfolios.gamePlayerId, gamePlayerId),
-            eq(schema.portfolios.symbol, 'MSFT'),
-          ),
-        );
+      await db.update(schema.portfolios).set({ reservedQuantity: 10 }).where(holding);
     });
 
     await expect(
@@ -210,6 +208,33 @@ describe('reservePendingTrade against a concurrently-changed balance', () => {
       }),
     ).rejects.toBeInstanceOf(TradeError);
 
-    expect(await qtyOf(db, gamePlayerId, 'MSFT')).toBe(0);
+    // The same ten shares are reserved once, not twice, and none went anywhere.
+    const [row] = await db
+      .select({ quantity: schema.portfolios.quantity, reserved: schema.portfolios.reservedQuantity })
+      .from(schema.portfolios)
+      .where(holding);
+    expect(row).toEqual({ quantity: 10, reserved: 10 });
+    const orders = await db.select().from(schema.trades).where(eq(schema.trades.gamePlayerId, gamePlayerId));
+    expect(orders).toHaveLength(0);
+  });
+
+  it('cannot sell at market the shares an open order holds', async () => {
+    const { db, gamePlayerId } = await seed();
+    await db
+      .insert(schema.portfolios)
+      .values({ gamePlayerId, symbol: 'HELD', quantity: 10, reservedQuantity: 7, avgCostBasis: 50 });
+
+    await expect(
+      executeTrade(db, { gamePlayerId, symbol: 'HELD', direction: 'sell', quantity: 4, price: 100 }),
+    ).rejects.toMatchObject({ code: 'INSUFFICIENT_SHARES' });
+    expect(await cashOf(db, gamePlayerId)).toBe(10000);
+
+    // The three that no order holds can still be sold.
+    await executeTrade(db, { gamePlayerId, symbol: 'HELD', direction: 'sell', quantity: 3, price: 100 });
+    const [row] = await db
+      .select({ quantity: schema.portfolios.quantity, reserved: schema.portfolios.reservedQuantity })
+      .from(schema.portfolios)
+      .where(and(eq(schema.portfolios.gamePlayerId, gamePlayerId), eq(schema.portfolios.symbol, 'HELD')));
+    expect(row).toEqual({ quantity: 7, reserved: 7 });
   });
 });

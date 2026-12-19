@@ -3,6 +3,8 @@ import { env, posthogEnabled, telemetryEnabled, validateProductionEnv } from './
 import { runMigrations } from './db/migrate.js';
 import { closeDb, db } from './db/index.js';
 import { bootstrapAdmin } from './db/seed-admin.js';
+import { backfillReservedQuantity, describeBackfillReport } from './db/backfill-reserved-quantity.js';
+import { findReservationDrift } from './services/order-reservation.js';
 import { initTelemetry, resourceAttributes, shutdownTelemetry } from './observability/otel.js';
 import { traceContextMixin } from './observability/log-correlation.js';
 import { logExportTargets } from './observability/log-transports.js';
@@ -68,13 +70,39 @@ const loggerOptions =
         },
       };
 
+/**
+ * `node dist/index.js --migrate-only` brings the database to this build's shape
+ * (schema migrations, then data conversions), prints what it did, and exits
+ * without serving. For releases whose conversion is run by hand with the app
+ * stopped — see docs/deployment.md.
+ */
+const migrateOnly = process.argv.includes('--migrate-only');
+
 if (env.NODE_ENV === 'production') {
   validateProductionEnv();
 }
-initTelemetry();
+if (!migrateOnly) initTelemetry();
 
 try {
   await runMigrations();
+  // Before buildApp(): the workers it starts read `portfolios.reserved_quantity`,
+  // which is only true once every open sell order has been converted to it. A
+  // database that cannot be converted must not be served, so a failure here
+  // stops the boot.
+  const conversion = await backfillReservedQuantity(db);
+  if (migrateOnly) {
+    const drift = await findReservationDrift(db);
+    console.log(['migrations: applied', ...describeBackfillReport(conversion)].join('\n'));
+    console.log(
+      drift.length === 0
+        ? 'reservation check: ok'
+        : `reservation check: ${drift.length} holding(s) disagree with their open sell orders\n${JSON.stringify(drift, null, 2)}`,
+    );
+    await closeDb();
+    process.exit(drift.length === 0 ? 0 : 1);
+  }
+  if (!conversion.alreadyApplied) console.log(describeBackfillReport(conversion).join('\n'));
+
   // Before listen(): a fresh database must not accept requests while it still
   // has no administrator.
   await bootstrapAdmin(db);

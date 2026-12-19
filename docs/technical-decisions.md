@@ -494,7 +494,117 @@ Request-scoped failures (`TIMEOUT`, `TRUNCATED`, `INVALID_OUTPUT`, `REFUSED`, `U
 
 ---
 
-## ADR-020: 23/5 Trading — One Clock Schedule, Session Prices, and a Fill Gate
+## ADR-020: Shares in an Open Sell Order Stay in the Holding (`reserved_quantity`)
+
+**Date:** 2026-12-03
+**Status:** Accepted
+
+**Decision:** `portfolios.quantity` means shares **owned**. A new column, `reserved_quantity`, counts how many of them open sell orders hold; available to sell is the difference. A sell that rests (a working limit/stop sell, a market-closed sell, a short bracket's sell entry) raises `reserved_quantity` at placement, lowers it again on cancel or expiry, and takes the shares out of both counts when it fills. The row is deleted only when `quantity` reaches 0. Every write to the table is in `services/holdings.ts`.
+
+**Reason:** Until v1.5.0 a resting sell physically removed its shares from `portfolios` at placement and deleted the row at zero. One choice produced a family of defects:
+
+- The position vanished from the holdings list, the position card, the chart's cost line, the trade dialog and live prices while the order was open.
+- Cost basis and open date were destroyed. Cancelling handed the shares back at the order's trigger price; a fill recorded zero realized P&L, no close stats and no `position.closed`, so a stop-loss never counted as a loss.
+- Valuation had to add the missing shares back, at a price it had to find somewhere. That add-back is where bracket legs were counted twice (fixed in v1.4.1) — a bug the model invites and the next person would write again.
+- Two admin cancel routes never returned a sell's shares; three admin edit routes rewrote holdings with no idea some shares were promised to orders.
+
+Keeping the shares in the holding removes the add-back, keeps cost basis and open date where every fill can read them, and makes "what do I own" one row.
+
+**How it is held together:**
+- **A database CHECK**, `0 ≤ reserved_quantity ≤ quantity`, on both dialects. SQLite adds it by table rebuild (generated migration).
+- **Guarded relative writes.** Each helper is one `UPDATE … WHERE <guard on the row's own columns> RETURNING`, inside the caller's transaction, so it is correct under Postgres READ COMMITTED as well as SQLite's single writer. Sell helpers return cost basis, open date and the position's recorded trough from that statement.
+- **The existing write order is kept** (cash, then holding, then the trade row's status flip) in both fill and cancel, so the two paths still take their row locks in the same order. A reservation guard that fails re-reads the order: no longer open means an ordinary lost race; still open means the data is wrong.
+- **Wrong data is reported, not repaired.** `HoldingInvariantError` is thrown, the worker isolates it per order and logs at error level, and the order stays open. No clamp, no "recreate the row" fallback (that fallback minted shares).
+- **One fill path.** `fillOpenOrder` derives what an order reserved from its own row; trigger fills, market-closed settles and admin force-executes all use it. The separate settle implementation, which only moved cash, is gone.
+- **CodeQL.** `portfolios-write-outside-holdings` confines writes to the module; `valuation-adds-back-open-sells` flags any valuation that adds quantity × price for open orders; `absolute-balance-write` covers `reservedQuantity`.
+
+**Existing data is converted once, in application code.** `backfillReservedQuantity` runs after migrations and before the app is built (workers start inside `buildApp`). For each position with open reserving sells it replays the player's executed trades under the new meaning, requires the result to equal the stored row plus the open orders' shares, then writes the rebuilt row. It is one transaction and records a marker (`system_settings`, `data_migration.reserved_quantity`). A position that does not reconcile aborts the whole conversion and the process — there is no approximate path. `node dist/index.js --migrate-only` runs migrations and the conversion, prints the report and a reservation check, and exits non-zero on drift.
+
+**Alternatives considered:**
+- **Snapshot cost basis and open date onto the order row** — rejected. It repairs realized P&L only. The position still disappears, valuation still needs an add-back, and a partial fill or an add-on buy while the order rests makes the snapshot stale.
+- **A separate `reservations` table** — rejected. The trades rows already are the reservations; a second table is a second copy to keep in step. A counter on the holding, checked against the orders, is the smaller invariant.
+- **Compute reserved shares on read (sum the open sells every time)** — rejected. Every availability check would need the sum inside its transaction and a lock on the holding to be race-free; the counter gives the guard a column to test in the same `UPDATE`.
+- **A SQL data migration** — rejected. Rebuilding average cost needs an ordered replay of trades with a reconciliation check, which is not expressible in a migration that must also run unchanged on two dialects, and migration files here are generated, never hand-written.
+- **Convert lazily, per position, on first touch** — rejected. Both models would be live at once and every read path would need to know which one a row is in.
+
+**Consequences:**
+- **This release is not rollback-compatible.** Older code reads `quantity` as "shares not in orders" and would count reserved shares as sellable and add open sells back on top. Rolling back needs the documented undo SQL (or the pre-conversion backup) with the app stopped. `docs/deployment.md` → *Releases that convert data*.
+- **Behaviour players will see.** Positions under a stop stay listed at their real cost; cancelling no longer rewrites cost basis; stop, pending and bracket-leg sells count toward realized P&L, streaks and the `position.closed` achievements from now on (earlier fills keep their zeros); `cash-is-king` no longer fires while the last shares sit in an order.
+- **Admins** cannot remove shares that open orders hold until those orders are cancelled.
+- **Postgres is exercised only by reasoning.** The suite runs on SQLite; the CHECK migration and the guarded writes are written for both dialects but CI does not run them on Postgres.
+
+**Revisit when:** partial fills are introduced (a fill then takes part of an order's reservation, and the invariant needs a "remaining quantity" on the order), or short selling is allowed (reserved shares of a position the player does not own).
+
+**See also:** `docs/design.md` → Holdings and open sell orders; `docs/deployment.md` → Releases that convert data.
+
+---
+
+## ADR-021: Mock Backends and `/__e2e` Control Routes for the End-to-End Suite
+
+**Date:** 2026-12-14
+**Status:** Accepted
+
+**Decision:** Each of the three things the server gets from outside has a `mock` value on its selector: `STOCK_PROVIDER=mock` (already existed), `MARKET_STATUS_PROVIDER=mock` and `LLM_PROVIDER=mock`. An app built on any of them registers `routes/mock-control.ts`, a small admin-only group under `/__e2e` that sets a price, sets the trading session, queues LLM outcomes, and resets all three. `validateProductionEnv` refuses every `mock` value, so a production process has neither the mocks nor the routes.
+
+**Reason:** The Playwright suite runs the real server, but it could only reach one state of the world: prices fixed for the whole run, the session decided by the wall clock, and stock analysis off. That left whole families of behaviour untestable in a browser — a limit order filling when the price crosses it, an order placed while closed settling at the open, a price or leaderboard changing over the WebSocket, the Analyze button and its result. Everything else a spec needs to vary (market-hours mode, limits) is already a live option an admin can set through `/admin/config`.
+
+**How it is held together:**
+- **The routes follow the instances, not a flag.** `findMockBackends` looks at the providers the app was actually built on; a control exists only for a backend that is a mock. There is no "test mode" switch that could be on while real backends are in use.
+- **Production cannot have one.** The refusal is on the provider values themselves, and it names every offending variable in one boot error.
+- **Admin-only anyway.** The routes take `requireAdmin`, so on a developer machine running `STOCK_PROVIDER=mock` they are not open to an anonymous caller. They are hidden from the OpenAPI document.
+- **One scripted LLM.** The server suite's `FakeLlmClient` and the e2e client are the same class (`providers/llm/scripted.ts`), so the two cannot drift.
+- **Caches are not bypassed.** The mocks sit under the same `CachedProvider` and `CachedMarketStatus` as real backends; the e2e server runs with near-zero `STOCK_CACHE_TTL_MS` and `MARKET_STATUS_CACHE_TTL_MS` so a change is visible at once.
+
+**Alternatives considered:**
+- **Env-only switches and one server per mode** — rejected. Prices still could not move mid-test, and each mode costs a second server boot per run.
+- **Stubbing the network in the browser (`page.route`)** — rejected for these cases. It tests the UI against invented responses, so the trigger worker, the settler, the poller and the WebSocket fan-out — the parts most likely to break — would not run.
+- **Writing prices and orders into the SQLite file from the test** — rejected. It bypasses the provider and the workers in the same way, and couples specs to the schema.
+- **A general "test mode" flag** — rejected. One flag that changes several behaviours is exactly what must never be on in production; per-backend mocks are refused individually and cannot be half-on.
+
+**Consequences:**
+- `LLM_PROVIDER=mock` turns stock analysis **on** without a key. The e2e server therefore always has the feature on; the off state is covered by the server and component suites.
+- `MockMarketStatus` starts in `REGULAR`, so the e2e run no longer depends on the time of day it is started.
+- The Discover worker is the one consumer that reads the NYSE calendar directly (it files market movers under a session date). While the mock market session is running, its capture gate asks the mock instead of the calendar; the session date still comes from the calendar. Without this the Discover spec failed whenever the suite ran during regular trading hours, which the first CI run did.
+- A new external dependency needs a mock and a control here before its behaviour can be covered end to end.
+
+**Revisit when:** specs need to run in parallel (the mocks are process-global, so the suite is serial), or a backend needs richer scripting than "the next value is X".
+
+**See also:** `docs/design.md` → End-to-end tests.
+
+---
+
+## ADR-022: One Writer for Cash, and One Module for What an Open Order Holds
+
+**Date:** 2026-12-11
+**Status:** Accepted
+
+**Decision:** `game_players.cash_balance` is updated only in `services/cash.ts`, the counterpart of `services/holdings.ts` (ADR-020). `debitCash` and `creditCash` are relative writes inside the caller's transaction; the debit is guarded on the balance covering it. The two absolute writes have their own names and purposes: `resetGameCash` for a game reset (which deletes the players' trades and holdings in the same transaction) and `setCashBalance` for the admin's chosen balance. A new seat's starting balance is part of the `INSERT` that creates it. What an open order holds — cash for a buy, shares for a sell — moves through four operations in `services/order-reservation.ts`: `reserveForOrder` at placement, `releaseOrderHold` on cancel or expiry, `settleFill` on a fill, and `reverseFill` for an admin reversal. Each reads what the order holds from its stored row.
+
+**Reason:** Shares had one writer; cash did not. Placement, cancel, settle, fill and the admin routes each did their own balance arithmetic, and each order path paired its cash and share writes by hand. Two defects came out of that, both in the admin price edit:
+- It read the balance outside its transaction and wrote it back as an absolute value, so a cash change that committed in between was lost (a 500 credit vanished: 9,100 where 9,600 was right).
+- Its write was unguarded, so it could move cash for a trade a reversal had just cancelled. The reversal had the mirror image: guarded on the status only, it could refund a price an edit had just replaced. Both writes are now guarded on the status *and* the price their amount was computed from, and a lost race answers 409 `race_lost`.
+
+A third came from the order paths computing a reservation in JavaScript and storing it separately: on Postgres `reserved_cash` is rounded to the cent, so a debit of the unrounded figure and a refund of the stored one could differ by a cent. Reserving from the inserted row removes that.
+
+**How it is held together:**
+- **Lock order.** Placement, cancel, expiry, fills and the admin trade edits take the player's cash row, then the holding, then an existing `trades` row (the order's status flip, a reversal, a price edit). A new order's insert comes first, but no other transaction can see that row until commit; the foreign-key lock it takes on the player row does not conflict with a balance update (reasoned, not tested on Postgres). The fill path writes `game_player_stats` after the cash row, so the cash row serializes it per player. `GameLifecycle.reset` was the exception at first (it deleted trades and holdings before resetting the cash, and could deadlock with a concurrent fill on Postgres); it now resets the cash first, then deletes the holdings and the trades, in the same order.
+- **CodeQL.** `cash-write-outside-cash-module` confines updates of `cashBalance` to the module; `absolute-balance-write` allowlists only `setCashBalance` and `resetGameCash` there.
+- **A test-only replay.** `expectCashInvariant` (`tests/helpers/invariants.ts`) rebuilds each player's balance from the starting cash, executed trades and open buys after the order and admin tests. It is not a production check: an admin cash edit writes a balance no trade explains.
+
+**Alternatives considered:**
+- **Keep the balance writes where they were and add the CodeQL guard only** — rejected. The rule would hold, but every order path would still pair cash and shares by hand.
+- **A `CHECK (cash_balance >= 0)`** — deferred. It needs a schema change whose SQLite migration rebuilds `game_players`. The guarded debit already refuses an overdraft in the same statement.
+
+**Consequences:**
+- An admin price edit or reversal that loses a race is refused with 409 `race_lost` instead of applying on stale numbers.
+- An admin buy price edit also re-derives the holding's average cost, by replaying the position's trades (`repriceBuyInHolding`). When the holding is not what its trades replay to (shares an admin granted or removed, or a cost an older model wrote), the edit is refused with 409 `holding_history_mismatch`.
+- Statistics, achievements, and the average cost after a reversal are still not re-derived (`docs/design.md` → Known Gaps).
+
+**See also:** ADR-020; `docs/design.md` → Cash and what an open order holds.
+
+---
+
+## ADR-023: 23/5 Trading — One Clock Schedule, Session Prices, and a Fill Gate
 
 **Date:** 2026-12-02
 **Status:** Accepted

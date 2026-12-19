@@ -16,6 +16,7 @@ async function fireClose(
     realizedPnlPct,
     holdDurationMs: 1000,
     fullyClosed: true,
+    troughPnlPct: null,
     closedAt: new Date().toISOString(),
   });
 }

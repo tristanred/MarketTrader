@@ -3,6 +3,7 @@ import type { ConfigCategory, ConfigKind } from '@markettrader/shared';
 import type { env, liveBootConfig } from '../env.js';
 import { validateCidrList } from '../limits/cidr.js';
 import {
+  VALID_LLM_PROVIDERS,
   VALID_MARKET_HOURS_MODES,
   VALID_MARKET_STATUS_PROVIDERS,
   VALID_NODE_ENVS,
@@ -179,6 +180,11 @@ export const CONFIG_REGISTRY = {
     description: 'OpenRouter API key. Unset turns stock analysis off and hides the Analyze button.',
     restartReason: LLM_BOOT,
   },
+  LLM_PROVIDER: {
+    category: 'analysis', kind: 'enum', options: VALID_LLM_PROVIDERS, mutability: 'restart',
+    description: 'LLM transport. mock is a scripted in-process client for the e2e suite, refused in production.',
+    restartReason: LLM_BOOT,
+  },
   ANALYSIS_MODEL: {
     category: 'analysis', kind: 'string', mutability: 'live', validate: validateModelSlug,
     description: 'OpenRouter model id. Part of the cache key: a change starts a fresh cache.',
@@ -251,7 +257,7 @@ export const CONFIG_REGISTRY = {
   // ── limits ──────────────────────────────────────────────────────────────
   PRICE_POLLER_MAX_SYMBOLS: {
     category: 'limits', kind: 'integer', mutability: 'live', min: 1, max: 5_000,
-    description: 'Most symbols one price-poller tick may fetch. Watchlist symbols are dropped first.',
+    description: 'Most symbols one price-poller tick, or one order sweep, may fetch. The poller drops watchlist symbols first; the sweep takes the rest on later ticks.',
   },
   WATCHLIST_MAX_ITEMS: {
     category: 'limits', kind: 'integer', mutability: 'live', min: 1, max: 500,
@@ -369,7 +375,7 @@ export const CONFIG_REGISTRY = {
   WS_REVALIDATE_INTERVAL_MS: {
     category: 'websocket', kind: 'integer', unit: 'ms', mutability: 'restart',
     description: 'How often live sockets are re-checked for expired tokens and revoked access.',
-    restartReason: 'Each WebSocket route arms its sweep timer once at registration.',
+    restartReason: 'Read once, when each WebSocket route registers its sweep job.',
   },
 
   // ── observability ───────────────────────────────────────────────────────

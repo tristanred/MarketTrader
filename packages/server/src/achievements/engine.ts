@@ -10,14 +10,13 @@ import type { AchievementContext, AnyAchievementDefinition } from './define.js';
 import { meters } from '../observability/telemetry.js';
 
 /**
- * Resolves a `gameId` from any {@link DomainEvent}. The `engine.tick` event
- * has no game scope and is handled separately by definitions that opt into it.
+ * Resolves a `gameId` from any {@link DomainEvent}. `analysis.generated` has no
+ * game scope, so its handlers get no per-game enable check.
  * The switch is exhaustive so adding a new {@link DomainEvent} variant without
  * a case here is a TypeScript error.
  */
 function gameIdOf(event: DomainEvent): string | null {
   switch (event.type) {
-    case 'engine.tick':
     case 'analysis.generated':
       return null;
     case 'game.created':
@@ -201,9 +200,8 @@ export class AchievementEngine {
     for (const def of handlers) {
       try {
         if (gameId !== null) {
-          // engine.tick is the only event without a game scope; skip the
-          // per-game enable check for it. Definitions that listen to ticks
-          // are responsible for iterating games themselves via `ctx.db`.
+          // An event without a game scope skips the per-game enable check;
+          // a definition that listens to one resolves scope itself via `ctx.db`.
           const enabled = await this.isEnabled(gameId, def.key);
           if (!enabled) continue;
         }
@@ -220,8 +218,8 @@ export class AchievementEngine {
   }
 
   private makeContext(def: AnyAchievementDefinition, gameId: string | null): AchievementContext {
-    // engine.tick handlers receive an empty string for gameId; they should
-    // resolve scope per-row via ctx.db. Per-game events get the real id.
+    // Handlers of an event without a game scope receive an empty string for
+    // gameId and resolve scope per-row via ctx.db. Per-game events get the real id.
     const scopedGameId = gameId ?? '';
     return {
       gameId: scopedGameId,
@@ -256,7 +254,7 @@ export class AchievementEngine {
     if (!gameId) {
       this.logger?.warn(
         { achievementKey: def.key, op },
-        'achievement helper called without a gameId (engine.tick handler must resolve scope itself)',
+        'achievement helper called without a gameId (a handler of an unscoped event must resolve scope itself)',
       );
       return;
     }

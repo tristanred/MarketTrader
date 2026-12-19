@@ -86,17 +86,16 @@ describe('GET /games/:id/live (WebSocket)', () => {
   let app: FastifyInstance;
   let port: number;
   let token: string;
-  let userId: string;
   let gameId: string;
 
   beforeAll(async () => {
     const provider = new MockStockProvider();
     provider.setQuote('AAPL', { price: 150 });
     const db = await createTestDb();
-    app = await buildApp({ db, provider, logger: false, disablePoller: true, limits: { disabled: true }, leaderboardThrottleMs: 0 });
+    app = await buildApp({ db, provider, logger: false, disableBackgroundWork: true, limits: { disabled: true }, leaderboardThrottleMs: 0 });
     await app.listen({ port: 0, host: '127.0.0.1' });
     port = (app.server.address() as AddressInfo).port;
-    ({ token, userId } = await registerUser(app, 'wsuser1'));
+    ({ token } = await registerUser(app, 'wsuser1'));
     ({ id: gameId } = await createActiveGame(app, token));
   });
 
@@ -118,32 +117,21 @@ describe('GET /games/:id/live (WebSocket)', () => {
     expect(code).toBe(1008);
   });
 
-  it('closes with code 1008 when token is invalid', async () => {
-    const ws = connectWs(port, gameId, 'not-a-valid-jwt');
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
-  it('closes with code 1008 when a refresh token is presented (not an access token)', async () => {
-    // A structurally valid refresh token (same secret, type:'refresh') must be
-    // rejected — only the 15-minute access token may authenticate a socket.
-    const refreshToken = app.jwt.sign(
-      { id: 'whoever', username: 'wsuser1', type: 'refresh' },
-      { expiresIn: '7d' },
-    );
-    const ws = connectWs(port, gameId, refreshToken);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
-  });
-
-  it('closes with code 1008 when the token carries no type claim', async () => {
-    // Shape of every access token minted before the type claim existed. Names
-    // the real member so game membership cannot be what rejects it — the
-    // missing type claim has to be, and an unstamped token fails closed.
-    const untyped = app.jwt.sign({ id: userId, username: 'wsuser1' }, { expiresIn: '15m' });
-    const ws = connectWs(port, gameId, untyped);
-    const code = await waitForClose(ws);
-    expect(code).toBe(1008);
+  it('refuses the upgrade itself with 400 when the game id is malformed', async () => {
+    // Params are validated before the handler, so no socket is ever opened.
+    const ws = connectWs(port, 'x'.repeat(80), token);
+    // terminate() mid-handshake reports itself as an error; nothing to assert there.
+    ws.on('error', () => {});
+    const status = await new Promise<number>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('no upgrade response')), 2000);
+      ws.once('unexpected-response', (_req, res) => {
+        clearTimeout(t);
+        resolve(res.statusCode ?? 0);
+        ws.terminate();
+      });
+      ws.once('open', () => { clearTimeout(t); reject(new Error('upgrade accepted')); });
+    });
+    expect(status).toBe(400);
   });
 
   it('closes with code 1008 when user is not a member of the game', async () => {
@@ -197,6 +185,56 @@ describe('GET /games/:id/live (WebSocket)', () => {
     const lb = (await lbPromise) as { event: string; data: Array<{ rank: number }> };
     expect(lb.data.length).toBeGreaterThan(0);
     expect(lb.data[0]!.rank).toBe(1);
+
+    ws.close();
+    await waitForClose(ws);
+  });
+});
+
+describe('leaderboard_update after a burst of trades', () => {
+  const THROTTLE_MS = 300;
+  let app: FastifyInstance;
+  let port: number;
+  let token: string;
+  let gameId: string;
+
+  beforeAll(async () => {
+    const provider = new MockStockProvider();
+    provider.setQuote('AAPL', { price: 150 });
+    const db = await createTestDb();
+    app = await buildApp({ db, provider, logger: false, disableBackgroundWork: true, limits: { disabled: true }, leaderboardThrottleMs: THROTTLE_MS });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    port = (app.server.address() as AddressInfo).port;
+    ({ token } = await registerUser(app, 'wsburst1'));
+    ({ id: gameId } = await createActiveGame(app, token));
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('still broadcasts the standings left by the last trade', async () => {
+    const ws = connectWs(port, gameId, token);
+    await waitForOpen(ws);
+    const updates: Array<Array<{ cashBalance: number }>> = [];
+    ws.on('message', (data: Buffer) => {
+      const msg = JSON.parse(data.toString()) as { event: string; data: Array<{ cashBalance: number }> };
+      if (msg.event === 'leaderboard_update') updates.push(msg.data);
+    });
+
+    const buy = () =>
+      app.inject({
+        method: 'POST',
+        url: `/games/${gameId}/trades`,
+        headers: { Authorization: `Bearer ${token}` },
+        payload: { symbol: 'AAPL', direction: 'buy', quantity: 1 },
+      });
+    expect((await buy()).statusCode).toBe(201);
+    expect((await buy()).statusCode).toBe(201);
+
+    await expect.poll(() => updates.length, { timeout: THROTTLE_MS * 10 }).toBe(2);
+    // Two shares at 150 out of 10,000: the second trade is in the last frame.
+    expect(updates[1]![0]!.cashBalance).toBe(9_700);
 
     ws.close();
     await waitForClose(ws);

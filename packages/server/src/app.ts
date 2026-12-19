@@ -32,7 +32,7 @@ import { systemSettingsRoutes } from './routes/system-settings.js';
 import type { StockProvider } from './providers/index.js';
 import { CachedProvider, createProvider } from './providers/index.js';
 import type { MarketStatusProvider } from './providers/market-status/index.js';
-import { createMarketStatusProvider } from './providers/market-status/index.js';
+import { createMarketStatusProvider, onSchedule } from './providers/market-status/index.js';
 import { env } from './env.js';
 import { GameClientRegistry } from './ws/registry.js';
 import { GlobalClientRegistry } from './ws/global-registry.js';
@@ -46,13 +46,17 @@ import { startPortfolioSnapshotWorker } from './workers/portfolio-snapshot.js';
 import { startDiscoverWorker } from './workers/discover.js';
 import { startUsageRollupWorker } from './workers/usage-rollup.js';
 import { startAnalysisPruneWorker } from './workers/stock-analysis-prune.js';
+import { BackgroundWork } from './workers/background-work.js';
 import { stockAnalysisRoutes } from './routes/stock-analysis.js';
+import { findMockBackends, mockControlRoutes } from './routes/mock-control.js';
 import { StockAnalysisService } from './services/stock-analysis/service.js';
 import { createLlmClient } from './providers/llm/factory.js';
 import type { LlmClient } from './providers/llm/interface.js';
 import { attachErrorCapture } from './observability/error-capture.js';
 import { registerOtel } from './plugins/otel.js';
 import { EventBus } from './events/bus.js';
+import { GameLifecycle } from './services/game-lifecycle.js';
+import { OrderAnnouncer } from './services/order-announcer.js';
 import { AchievementEngine } from './achievements/engine.js';
 import { registerAnalytics } from './observability/analytics.js';
 import { getPostHog, type AnalyticsClient } from './observability/posthog.js';
@@ -62,12 +66,22 @@ import { FailedLoginTracker, type FailedLoginOptions } from './services/failed-l
 import { adminAchievementsRoutes } from './routes/admin/achievements.js';
 import { RuntimeConfig } from './config/runtime-config.js';
 
+declare module 'fastify' {
+  interface FastifyInstance {
+    /** The app's background loops; {@link BackgroundWork.running} says which are live. */
+    backgroundWork: BackgroundWork;
+    /** The app's one {@link OrderAnnouncer}; a test awaits its `settled()` rather than sleeping. */
+    orderAnnouncer: OrderAnnouncer;
+  }
+}
+
 export async function buildApp(
   opts: FastifyServerOptions & {
     db?: Db;
     provider?: StockProvider;
     marketStatusProvider?: MarketStatusProvider;
-    disablePoller?: boolean;
+    /** Starts no background work except jobs registered with `runsWhenDisabled` (see {@link BackgroundWork}). Tests only. */
+    disableBackgroundWork?: boolean;
     /** When true, registers the rate-limit plugin with no real ceiling. Tests only. */
     disableRateLimit?: boolean;
     /** Pass `{ disabled: true }` in tests; thresholds come from `runtimeConfig`. */
@@ -92,7 +106,7 @@ export async function buildApp(
     db = globalDb,
     provider: injectedProvider,
     marketStatusProvider: injectedMarketStatus,
-    disablePoller = false,
+    disableBackgroundWork = false,
     disableRateLimit = false,
     loginThrottle,
     leaderboardThrottleMs,
@@ -105,11 +119,12 @@ export async function buildApp(
     ...fastifyOpts
   } = opts;
   const app = Fastify(fastifyOpts);
-  const provider =
-    injectedProvider ?? new CachedProvider(db, createProvider(runtimeConfig, app.log), runtimeConfig);
+  const upstreamProvider = injectedProvider ?? createProvider(runtimeConfig, app.log);
+  const provider = injectedProvider ?? new CachedProvider(db, upstreamProvider, runtimeConfig);
+  const upstreamMarketStatus = injectedMarketStatus ?? createMarketStatusProvider(provider);
   const marketStatusProvider =
     injectedMarketStatus ??
-    createMarketStatusProvider(provider, () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'));
+    onSchedule(upstreamMarketStatus, () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'));
 
   // @fastify/websocket MUST be registered before any routes
   await registerWebsocket(app);
@@ -157,6 +172,15 @@ export async function buildApp(
     );
   }
 
+  // Decorated before any route plugin so one can register its own loop through
+  // app.backgroundWork; nothing starts until background.start() below, which is
+  // after the overrides above have loaded. Stopped from one onClose hook, added
+  // after every other one in this function: Fastify runs onClose hooks
+  // last-added first, so every loop has finished before the analysis service
+  // stops and the bus drains.
+  const background = new BackgroundWork({ enabled: !disableBackgroundWork, logger: app.log });
+  app.decorate('backgroundWork', background);
+
   // After overrides load, so the first resolved limit already reflects them.
   const limits = createLimits({
     db,
@@ -186,17 +210,27 @@ export async function buildApp(
     achievementEngine.stop();
   });
 
+  const announcer = new OrderAnnouncer({
+    db,
+    provider,
+    registry,
+    bus,
+    logger: app.log,
+    ...(leaderboardThrottleMs !== undefined && { leaderboardThrottleMs }),
+  });
+  app.decorate('orderAnnouncer', announcer);
+  const lifecycle = new GameLifecycle({ db, bus, config: runtimeConfig, logger: app.log, announcer });
+
   const stopAnalytics = registerAnalytics(bus, db, analytics);
   app.addHook('onClose', async () => {
     stopAnalytics();
   });
-
-  const indicesBroadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry);
-  if (!disablePoller) {
-    await indicesBroadcaster.start();
-  }
+  // Workers, routes and services emit without awaiting, so a handler's database
+  // work can outlive whatever emitted it. Added after the two subscriber hooks
+  // above, so it runs before them: their handlers finish while still subscribed,
+  // and before the caller closes the database.
   app.addHook('onClose', async () => {
-    indicesBroadcaster.stop();
+    await bus.drain();
   });
 
   // Fan ticker-tape config changes out to every connected /ws/live client so
@@ -211,8 +245,8 @@ export async function buildApp(
   await app.register(healthRoutes);
   await app.register(versionRoutes);
   await app.register(authRoutes(db, new FailedLoginTracker(runtimeConfig, loginThrottle), limits));
-  await app.register(gameRoutes(db, limits, bus));
-  await app.register(publicGamesRoutes(db));
+  await app.register(gameRoutes(db, limits, lifecycle));
+  await app.register(publicGamesRoutes(db, lifecycle));
   await app.register(stockRoutes(db, provider, runtimeConfig));
   const stockAnalysis = new StockAnalysisService({
     db,
@@ -228,7 +262,7 @@ export async function buildApp(
   });
   await app.register(stockAnalysisRoutes(stockAnalysis, runtimeConfig));
   await app.register(
-    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, registry, leaderboardThrottleMs, bus),
+    tradingRoutes(db, provider, marketStatusProvider, runtimeConfig, limits, lifecycle, announcer),
   );
   await app.register(marketStatusRoutes(marketStatusProvider, runtimeConfig));
   await app.register(watchlistRoutes(db, limits));
@@ -240,87 +274,93 @@ export async function buildApp(
     registry.countForUser(userId) + globalRegistry.countForUser(userId);
   await registerAdminGuard(app, db);
   await app.register(
-    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, bus, registry),
+    adminRoutes(db, provider, systemSettings, configOverrides, limits, countUserSockets, lifecycle, announcer),
   );
   await app.register(adminAchievementsRoutes(db, achievementEngine, systemSettings));
+  const mockBackends = findMockBackends(upstreamProvider, upstreamMarketStatus, llmClient);
+  if (mockBackends) await app.register(mockControlRoutes(mockBackends));
   const wsLimits = { limits, config: runtimeConfig, countUserSockets };
   await app.register(
-    liveRoute(db, registry, achievementEngine, env.WS_REVALIDATE_INTERVAL_MS, wsLimits),
+    liveRoute(db, registry, achievementEngine, wsLimits, env.WS_REVALIDATE_INTERVAL_MS),
   );
-  await app.register(globalLiveRoute(db, globalRegistry, env.WS_REVALIDATE_INTERVAL_MS, wsLimits));
+  await app.register(globalLiveRoute(db, globalRegistry, wsLimits, env.WS_REVALIDATE_INTERVAL_MS));
 
-  if (!disablePoller) {
-    // Keeps idle sockets from being reaped by an intermediary, and reaps peers
-    // that vanished without a close frame.
-    const heartbeat = startWsHeartbeat(
+  background.add('indices-broadcaster', async () => {
+    const broadcaster = new IndicesBroadcaster(provider, systemSettings, globalRegistry, { logger: app.log });
+    await broadcaster.start();
+    return broadcaster;
+  });
+
+  // Keeps idle sockets from being reaped by an intermediary, and reaps peers
+  // that vanished without a close frame.
+  background.add('ws-heartbeat', () =>
+    startWsHeartbeat(
       function* () {
         yield* registry.sockets();
         yield* globalRegistry.sockets();
       },
-      { intervalMs: env.WS_HEARTBEAT_INTERVAL_MS },
-    );
-    app.addHook('onClose', async () => {
-      heartbeat.stop();
-    });
+      { intervalMs: env.WS_HEARTBEAT_INTERVAL_MS, logger: app.log },
+    ),
+  );
 
-    const poller = startPricePoller(db, provider, registry, runtimeConfig, app.log);
-    app.addHook('onClose', async () => {
-      await poller.stop();
-    });
+  background.add('price-poller', () => startPricePoller(db, provider, registry, runtimeConfig, app.log));
 
-    // Runs in every mode, not only `pending`: the same tick fills resting
-    // limit/stop/bracket orders and expires day orders, and MARKET_HOURS_MODE
-    // can change at runtime, so pending rows may exist under any mode.
-    const pendingWorker = startPendingOrdersWorker({
+  // Runs in every mode, not only `pending`: the same tick fills resting
+  // limit/stop/bracket orders and expires day orders, and MARKET_HOURS_MODE
+  // can change at runtime, so pending rows may exist under any mode.
+  background.add('pending-orders', () =>
+    startPendingOrdersWorker({
       db,
       provider,
       marketStatusProvider,
-      registry,
-      bus,
+      announcer,
+      lifecycle,
       config: runtimeConfig,
       logger: app.log,
-    });
-    app.addHook('onClose', async () => {
-      await pendingWorker.stop();
-    });
+    }),
+  );
 
-    const snapshotWorker = startPortfolioSnapshotWorker({
+  background.add('portfolio-snapshot', () =>
+    startPortfolioSnapshotWorker({ db, bus, config: runtimeConfig, logger: app.log }),
+  );
+
+  const mockSession = mockBackends?.marketStatus;
+  background.add('discover', () =>
+    startDiscoverWorker({
       db,
-      bus,
+      provider,
       config: runtimeConfig,
       logger: app.log,
-    });
-    app.addHook('onClose', async () => {
-      await snapshotWorker.stop();
-    });
+      ...(mockSession && { isSessionOpen: () => mockSession.isRegularSession() }),
+    }),
+  );
 
-    const discoverWorker = startDiscoverWorker({ db, provider, config: runtimeConfig, logger: app.log });
-    app.addHook('onClose', async () => {
-      await discoverWorker.stop();
-    });
-
+  background.add('usage-rollup', () => {
     const tracker = limits.tracker;
     const usageWorker = startUsageRollupWorker({ db, tracker, config: runtimeConfig, logger: app.log });
-    app.addHook('onClose', async () => {
-      await usageWorker.stop();
-      // Counts gathered since the last tick; a graceful shutdown loses nothing.
-      await flushUsage(db, tracker.swap());
-    });
+    return {
+      stop: async () => {
+        await usageWorker.stop();
+        // Counts gathered since the last tick; a graceful shutdown loses nothing.
+        await flushUsage(db, tracker.swap());
+      },
+    };
+  });
 
-    const analysisPruneWorker = startAnalysisPruneWorker({ db, config: runtimeConfig, logger: app.log });
-    app.addHook('onClose', async () => {
-      await analysisPruneWorker.stop();
-    });
+  background.add('stock-analysis-prune', () =>
+    startAnalysisPruneWorker({ db, config: runtimeConfig, logger: app.log }),
+  );
 
-    // Engine tick: feeds time-based achievements without external triggers.
-    // Cheap because the bus skips event types nobody listens to.
-    const tickHandle = setInterval(() => {
-      void bus.emit({ type: 'engine.tick', at: new Date().toISOString() });
-    }, 60_000);
-    app.addHook('onClose', async () => {
-      clearInterval(tickHandle);
-    });
-  }
+  await background.start();
+  // Before background.stop's hook, so after it at close: a route's or the
+  // last tick's leaderboard refresh finishes before the bus drains and the
+  // database closes, and nothing is announced into a closed announcer.
+  app.addHook('onClose', async () => {
+    await announcer.close();
+  });
+  app.addHook('onClose', async () => {
+    await background.stop();
+  });
 
   attachErrorCapture(app, analytics);
 

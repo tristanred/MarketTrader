@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "34a97ab0-f275-4470-9224-aa5a2ab11178",
+  "id": "f2065982-cd7c-43cc-bae4-de4d3e4f5319",
   "prevId": "bff48ffc-f7db-4297-a96e-887a884616b6",
   "tables": {
     "achievement_progress": {
@@ -1271,6 +1271,14 @@
           "notNull": true,
           "autoincrement": false
         },
+        "reserved_quantity": {
+          "name": "reserved_quantity",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": 0
+        },
         "avg_cost_basis": {
           "name": "avg_cost_basis",
           "type": "real",
@@ -1601,20 +1609,6 @@
         "low": {
           "name": "low",
           "type": "real",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "price_at": {
-          "name": "price_at",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "price_session": {
-          "name": "price_session",
-          "type": "text",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false

@@ -1,6 +1,6 @@
 /**
  * @name Open order inserted without the per-player cap
- * @description Every insert of a 'working' or 'pending' trade must sit behind the MAX_OPEN_ORDERS_PER_PLAYER check, or a player can queue unbounded resting rows that the workers and price poller re-process every tick.
+ * @description Every insert of a 'working' or 'pending' trade must sit behind assertOpenOrderCapacity (limits/quota-counts.ts), which holds the player to the resolved `openOrders` limit, or a player can queue unbounded resting rows that the workers and price poller re-process every tick.
  * @kind problem
  * @problem.severity warning
  * @id markettrader/open-order-cap-missing
@@ -13,19 +13,25 @@ import javascript
 import lib.MarketTrader
 import business.BusinessLib
 
-/** Holds if `f` (or a function nested in it) reads `MAX_OPEN_ORDERS_PER_PLAYER`. */
-predicate readsCap(Function f) {
-  exists(VarAccess v | v.getName() = "MAX_OPEN_ORDERS_PER_PLAYER" | f = Business::enclosingContainer(v))
+/**
+ * Holds if `f` (or a function nested in it) calls `assertOpenOrderCapacity`,
+ * the one check of the per-player open-order limit. The limit itself comes
+ * from the resolver, so there is no constant whose read could be looked for.
+ */
+predicate checksCap(Function f) {
+  exists(CallExpr c | c.getCalleeName() = "assertOpenOrderCapacity" |
+    f = Business::enclosingContainer(c)
+  )
 }
 
 /** Holds if `f` enforces the cap itself or calls a function that does. */
 predicate enforcesCap(Function f) {
-  readsCap(f)
+  checksCap(f)
   or
   exists(DataFlow::CallNode c, Function callee |
     f = Business::enclosingContainer(c.asExpr()) and
     callee = c.getACallee() and
-    readsCap(callee)
+    checksCap(callee)
   )
 }
 
@@ -61,5 +67,5 @@ where
   not enforcesCap(f) and
   not guardedBySameFileCaller(f)
 select ins,
-  "This inserts a '" + status + "' trade, but $@ never checks MAX_OPEN_ORDERS_PER_PLAYER. Count the player's working+pending rows inside the same transaction and refuse past the cap, as placeWorkingOrder does.",
+  "This inserts a '" + status + "' trade, but $@ never calls assertOpenOrderCapacity. Call it inside the same transaction, with the resolver's openOrders limit, as placeWorkingOrder does.",
   f, Business::functionLabel(f)

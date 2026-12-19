@@ -1,12 +1,10 @@
 import { defineAchievement } from '../define.js';
-import { getMarks } from '../../services/position-high-water.js';
 
 /**
  * Boolean unlock: close a position green (realized pnl ≥ 0) after the
- * position's trough dropped to -20% or worse during the hold. Reads
- * position_high_water BEFORE the trade pipeline's onPositionClosed
- * deletes the row — verified in B3 by routing the delete through
- * trade-emit.ts AFTER awaiting the position.closed emit.
+ * position's trough dropped to -20% or worse during the hold. The trough
+ * travels on the event: the marks row of a fully closed position is already
+ * gone when this runs.
  */
 export default defineAchievement({
   key: 'diamond-plated-hands',
@@ -19,9 +17,7 @@ export default defineAchievement({
   events: ['position.closed'],
   async onEvent(event, ctx) {
     if (event.realizedPnlPct < 0) return;
-    const marks = await getMarks(ctx.db, event.gamePlayerId, event.symbol);
-    if (!marks) return;
-    if (marks.troughPnlPct <= -0.2) {
+    if (event.troughPnlPct != null && event.troughPnlPct <= -0.2) {
       await ctx.unlock(event.gamePlayerId);
     }
   },

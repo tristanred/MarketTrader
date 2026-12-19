@@ -11,6 +11,7 @@ export default [
       'packages/*/src/**/*.tsx',
       'packages/*/tests/**/*.ts',
       'packages/*/tests/**/*.tsx',
+      'packages/*/e2e/**/*.ts',
       'tools/*/src/**/*.ts',
     ],
     languageOptions: {

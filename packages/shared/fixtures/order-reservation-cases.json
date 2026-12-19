@@ -1,0 +1,263 @@
+{
+  "$comment": "What the server holds back when an order is placed, and so the largest quantity the trade ticket may offer. Read by packages/server/tests/routes/trading-reservation-sizing.test.ts (places each case against the real route) and packages/frontend/tests/lib/orderTicket.test.ts (evaluates each case with lib/orderTicket.ts). Nothing else keeps the two sides in step: change a rule on one side and that side's test fails here. Every case uses the quote and cash below unless it names its own cash. `bracketExits` is the same pair's table for a bracket's exits, and `stopPrices` for where a stop may rest.",
+  "quote": 100,
+  "cash": 10000,
+  "cases": [
+    {
+      "name": "a market buy is sized at the quote",
+      "order": { "direction": "buy", "orderType": "market" },
+      "unitPrice": 100,
+      "maxQuantity": 100
+    },
+    {
+      "name": "a market buy placed while the market is closed is reserved at the quote",
+      "marketClosed": true,
+      "order": { "direction": "buy", "orderType": "market" },
+      "unitPrice": 100,
+      "maxQuantity": 100
+    },
+    {
+      "name": "a limit buy above the quote is reserved at its limit",
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 125 },
+      "unitPrice": 125,
+      "maxQuantity": 80
+    },
+    {
+      "name": "a limit buy below the quote is reserved at its limit",
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 80 },
+      "unitPrice": 80,
+      "maxQuantity": 125
+    },
+    {
+      "name": "a limit buy whose price does not divide the cash rounds down",
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 30 },
+      "unitPrice": 30,
+      "maxQuantity": 333
+    },
+    {
+      "name": "a limit buy stops one share short where cash / price rounds up past what the cash covers",
+      "cash": 0.63,
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 0.07 },
+      "unitPrice": 0.07,
+      "maxQuantity": 8
+    },
+    {
+      "name": "a limit buy reaches the share the cash exactly covers where cash / price rounds down below it",
+      "cash": 0.29,
+      "order": { "direction": "buy", "orderType": "limit", "limitPrice": 0.01 },
+      "unitPrice": 0.01,
+      "maxQuantity": 29
+    },
+    {
+      "name": "a stop buy is reserved at its stop",
+      "order": { "direction": "buy", "orderType": "stop", "stopPrice": 125 },
+      "unitPrice": 125,
+      "maxQuantity": 80
+    },
+    {
+      "name": "a stop-limit buy is reserved at its limit, not its stop",
+      "order": { "direction": "buy", "orderType": "stop_limit", "stopPrice": 125, "limitPrice": 80 },
+      "unitPrice": 80,
+      "maxQuantity": 125
+    },
+    {
+      "name": "a bracket buy with an entry limit is reserved at that limit",
+      "order": {
+        "direction": "buy",
+        "orderType": "bracket",
+        "limitPrice": 125,
+        "takeProfitPrice": 150,
+        "stopLossPrice": 100
+      },
+      "unitPrice": 125,
+      "maxQuantity": 80
+    },
+    {
+      "name": "a bracket buy with a market entry is reserved at the quote",
+      "order": {
+        "direction": "buy",
+        "orderType": "bracket",
+        "takeProfitPrice": 150,
+        "stopLossPrice": 50
+      },
+      "unitPrice": 100,
+      "maxQuantity": 100
+    },
+    {
+      "name": "a limit sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "limit", "limitPrice": 125 },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a market sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "market" },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a market sell placed while the market is closed is capped by the shares no open order holds",
+      "marketClosed": true,
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "market" },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a stop sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "stop", "stopPrice": 80 },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a stop-limit sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": { "direction": "sell", "orderType": "stop_limit", "stopPrice": 80, "limitPrice": 79 },
+      "maxQuantity": 20
+    },
+    {
+      "name": "a bracket sell is capped by the shares no open order holds",
+      "shares": { "held": 50, "inOrders": 30 },
+      "order": {
+        "direction": "sell",
+        "orderType": "bracket",
+        "takeProfitPrice": 50,
+        "stopLossPrice": 150
+      },
+      "maxQuantity": 20
+    }
+  ],
+  "bracketExits": {
+    "$comment": "Which bracket exits are accepted, judged against the entry: its limit when it has one, otherwise the quote above. A buy needs take profit > entry > stop loss, a sell the reverse; an exit at the entry is refused. `refused` names the field the ticket flags and the server refuses (null: accepted). `status` is the server's answer: 400 when the entry limit is in the request (the route's Zod schema), 422 INVALID_ORDER when the entry is the quote (validateWorkingOrderShape). Read by the same two tests as `cases`; each places one share, a sell after buying ten.",
+    "cases": [
+      {
+        "name": "a buy bracket with exits either side of its entry limit is accepted",
+        "order": { "direction": "buy", "orderType": "bracket", "limitPrice": 125, "takeProfitPrice": 150, "stopLossPrice": 100 },
+        "refused": null
+      },
+      {
+        "name": "a buy bracket whose take profit is below its entry limit is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "limitPrice": 125, "takeProfitPrice": 120, "stopLossPrice": 100 },
+        "refused": "takeProfitPrice",
+        "status": 400
+      },
+      {
+        "name": "a buy bracket whose stop loss is above its entry limit is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "limitPrice": 125, "takeProfitPrice": 150, "stopLossPrice": 130 },
+        "refused": "stopLossPrice",
+        "status": 400
+      },
+      {
+        "name": "a buy bracket with exits either side of the quote is accepted",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 150, "stopLossPrice": 50 },
+        "refused": null
+      },
+      {
+        "name": "a buy bracket whose take profit is below the quote is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 95, "stopLossPrice": 50 },
+        "refused": "takeProfitPrice",
+        "status": 422
+      },
+      {
+        "name": "a buy bracket whose take profit is at the quote is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 100, "stopLossPrice": 50 },
+        "refused": "takeProfitPrice",
+        "status": 422
+      },
+      {
+        "name": "a buy bracket whose stop loss is above the quote is refused",
+        "order": { "direction": "buy", "orderType": "bracket", "takeProfitPrice": 150, "stopLossPrice": 105 },
+        "refused": "stopLossPrice",
+        "status": 422
+      },
+      {
+        "name": "a sell bracket with exits either side of the quote is accepted",
+        "order": { "direction": "sell", "orderType": "bracket", "takeProfitPrice": 50, "stopLossPrice": 150 },
+        "refused": null
+      },
+      {
+        "name": "a sell bracket whose take profit is above the quote is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "takeProfitPrice": 105, "stopLossPrice": 150 },
+        "refused": "takeProfitPrice",
+        "status": 422
+      },
+      {
+        "name": "a sell bracket whose stop loss is below the quote is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "takeProfitPrice": 50, "stopLossPrice": 95 },
+        "refused": "stopLossPrice",
+        "status": 422
+      },
+      {
+        "name": "a sell bracket with exits either side of its entry limit is accepted",
+        "order": { "direction": "sell", "orderType": "bracket", "limitPrice": 80, "takeProfitPrice": 70, "stopLossPrice": 90 },
+        "refused": null
+      },
+      {
+        "name": "a sell bracket whose take profit is above its entry limit is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "limitPrice": 80, "takeProfitPrice": 85, "stopLossPrice": 90 },
+        "refused": "takeProfitPrice",
+        "status": 400
+      },
+      {
+        "name": "a sell bracket whose stop loss is at its entry limit is refused",
+        "order": { "direction": "sell", "orderType": "bracket", "limitPrice": 80, "takeProfitPrice": 70, "stopLossPrice": 80 },
+        "refused": "stopLossPrice",
+        "status": 400
+      }
+    ]
+  },
+  "stopPrices": {
+    "$comment": "Where a stop or stop-limit may rest, judged against the quote above: a buy stop above it, a sell stop below it. One at or past the quote is already crossed and would fire on the next sweep, so the ticket flags `stopPrice` and the server refuses with 422 INVALID_ORDER (validateWorkingOrderShape). `refused` is true for those. Read by the same two tests as `cases`; each places one share, a sell after buying ten.",
+    "cases": [
+      {
+        "name": "a buy stop above the quote rests",
+        "order": { "direction": "buy", "orderType": "stop", "stopPrice": 125 },
+        "refused": false
+      },
+      {
+        "name": "a buy stop at the quote is refused",
+        "order": { "direction": "buy", "orderType": "stop", "stopPrice": 100 },
+        "refused": true
+      },
+      {
+        "name": "a buy stop below the quote is refused",
+        "order": { "direction": "buy", "orderType": "stop", "stopPrice": 80 },
+        "refused": true
+      },
+      {
+        "name": "a sell stop below the quote rests",
+        "order": { "direction": "sell", "orderType": "stop", "stopPrice": 80 },
+        "refused": false
+      },
+      {
+        "name": "a sell stop at the quote is refused",
+        "order": { "direction": "sell", "orderType": "stop", "stopPrice": 100 },
+        "refused": true
+      },
+      {
+        "name": "a sell stop above the quote is refused",
+        "order": { "direction": "sell", "orderType": "stop", "stopPrice": 125 },
+        "refused": true
+      },
+      {
+        "name": "a buy stop-limit whose stop is above the quote rests",
+        "order": { "direction": "buy", "orderType": "stop_limit", "stopPrice": 125, "limitPrice": 130 },
+        "refused": false
+      },
+      {
+        "name": "a buy stop-limit whose stop is below the quote is refused",
+        "order": { "direction": "buy", "orderType": "stop_limit", "stopPrice": 80, "limitPrice": 85 },
+        "refused": true
+      },
+      {
+        "name": "a sell stop-limit whose stop is below the quote rests",
+        "order": { "direction": "sell", "orderType": "stop_limit", "stopPrice": 80, "limitPrice": 75 },
+        "refused": false
+      },
+      {
+        "name": "a sell stop-limit whose stop is above the quote is refused",
+        "order": { "direction": "sell", "orderType": "stop_limit", "stopPrice": 125, "limitPrice": 120 },
+        "refused": true
+      }
+    ]
+  }
+}

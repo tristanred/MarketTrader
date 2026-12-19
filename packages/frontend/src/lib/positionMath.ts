@@ -1,7 +1,7 @@
 /**
  * Pure derivations for the Trade dialog's "Current → After" preview and
  * the segmented portfolio-allocation bar. All inputs come from
- * {@link PortfolioResponse} + the live or quoted display price.
+ * {@link PlayerPortfolio} + the live or quoted display price.
  */
 
 export interface PositionSnapshot {
@@ -19,7 +19,8 @@ export interface PositionSnapshot {
  * not the holding.
  *
  * For a buy that completely creates a new position, avgCost = price.
- * For a sell that closes the entire position, shares=0 and avgCost=0.
+ * For a sell that closes the entire position, shares=0 and avgCost=0. A sell's
+ * shares move whatever `price` is; a buy at a price ≤ 0 (unknown) moves nothing.
  */
 export function projectPositionAfter(
   current: PositionSnapshot,
@@ -27,11 +28,13 @@ export function projectPositionAfter(
   qty: number,
   price: number,
 ): PositionSnapshot {
-  if (qty <= 0 || price <= 0) {
+  if (qty <= 0) {
     return { shares: current.shares, avgCost: current.avgCost, value: current.shares * price };
   }
 
   if (direction === 'buy') {
+    // A buy with no known price cannot be placed, so nothing moves.
+    if (price <= 0) return { shares: current.shares, avgCost: current.avgCost, value: current.shares * price };
     const nextShares = current.shares + qty;
     const nextAvgCost =
       nextShares === 0

@@ -40,6 +40,12 @@ rest of the deployment configuration.
 - **Logs** — `{service_name="markettrader-server"}`. Every request log carries `trace_id`, so a
   log line pivots to its trace. `{service_name="markettrader-frontend"}` holds uncaught browser
   errors.
+- **A stuck order** — the settler logs `pending order failed to settle; left pending` or
+  `working order failed to fill; left working` at error level, with the `tradeId`, when one order
+  fails for a reason that is not an ordinary refusal. The order is left open and retried next
+  tick, so the line repeats every tick until it is dealt with. A `HoldingInvariantError` here
+  means a holding's `reserved_quantity` no longer matches its open sell orders: stop and look,
+  rather than cancel the order (`docs/design.md` → Holdings and open sell orders).
 
 ---
 
@@ -65,7 +71,7 @@ Every signal carries the ADR-014 build stamp as resource attributes — `service
 
 | Metric | Type | Attributes |
 |---|---|---|
-| `markettrader.trades.executed` | Counter | `side`, `mode` (`immediate`/`resting`) |
+| `markettrader.trades.executed` | Counter | `side`, `mode` (`immediate`/`resting`). `resting` is every fill of an order that waited: triggered limit/stop/bracket orders, admin force-executes, and — since v1.5.0 — market-closed orders settling at the open, which were not counted before |
 | `markettrader.trade.duration` | Histogram (ms) | `side` |
 | `markettrader.trades.rejected` | Counter | `reason` (e.g. `INSUFFICIENT_FUNDS`, `MARKET_CLOSED`, `NO_SESSION_PRICE` — an extended session is open but the symbol has not traded in it) |
 | `markettrader.provider.requests` | Counter | `provider`, `operation`, `outcome` (`ok`/`error`/`rate_limited`) |
@@ -142,10 +148,16 @@ preference.
   does not take the logs with it.
 - **Manual spans** — `trade.execute` (`services/trade.ts`), `provider.*`
   (`providers/cached-provider.ts`), `worker.tick` (`workers/interval-worker.ts`). Every
-  background loop routes through `startIntervalWorker`, so instrumenting it once covers the price
-  poller, the pending-orders settler, the portfolio-snapshot worker, the Discover worker
-  (`worker=discover`; its provider calls appear as `operation=getMarketMovers`), and the hourly
-  `worker=stock-analysis-prune`.
+  background loop routes through `startIntervalWorker` (registered with `BackgroundWork`, see
+  `CLAUDE.md` → Background Work), so instrumenting it once covers the price poller, the
+  pending-orders settler, the portfolio-snapshot worker, the Discover worker (`worker=discover`;
+  its provider calls appear as `operation=getMarketMovers`), the hourly
+  `worker=stock-analysis-prune`, `worker=usage-rollup`, the 5-second `worker=indices-broadcaster`
+  the WebSocket `worker=ws-heartbeat`, and the two revalidation sweeps (`worker=ws-revalidation`,
+  `worker=global-ws-revalidation`). A sweep catches and logs its own failure
+  (`… revalidation sweep failed`), so its ticks always record `outcome=ok`. A tick skipped because
+  the previous one is still running records nothing, so a slow upstream shows as long
+  `worker.duration` and fewer ticks, not as errors.
 - **Stock analysis** — two manual spans, both ended in `finally`:
   - `analysis.generate` (`services/stock-analysis/service.ts`), one per fresh generation, with
     `analysis.symbol`, `analysis.model` (the configured `ANALYSIS_MODEL`), `analysis.inputs`

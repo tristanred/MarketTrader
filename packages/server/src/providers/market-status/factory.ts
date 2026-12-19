@@ -2,14 +2,24 @@ import type { StockProvider } from '../interface.js';
 import { env } from '../../env.js';
 import { AlpacaMarketStatus } from './alpaca.js';
 import { CachedMarketStatus } from './cached.js';
+import { MockMarketStatus } from './mock.js';
 import { ScheduledMarketStatus } from './scheduled.js';
 import { StaticMarketStatus } from './static.js';
 import { YahooMarketStatus } from './yahoo.js';
 import type { MarketStatusProvider } from './interface.js';
 
-function createUpstream(
+/**
+ * Builds the upstream {@link MarketStatusProvider} named by `source`
+ * (`MARKET_STATUS_PROVIDER`), before {@link onSchedule} wraps it. The Yahoo impl
+ * reuses the already-built {@link StockProvider} so it rides the existing
+ * cache + rate-limit decorators.
+ *
+ * @throws {Error} if `source` is `alpaca` and the Alpaca key pair is
+ *   missing — fail fast at boot rather than 502 on the first clock request.
+ */
+export function createMarketStatusProvider(
   stockProvider: StockProvider,
-  source: typeof env.MARKET_STATUS_PROVIDER,
+  source: typeof env.MARKET_STATUS_PROVIDER = env.MARKET_STATUS_PROVIDER,
 ): MarketStatusProvider {
   switch (source) {
     case 'alpaca':
@@ -21,6 +31,8 @@ function createUpstream(
       return new AlpacaMarketStatus(env.ALPACA_API_KEY_ID, env.ALPACA_API_SECRET_KEY);
     case 'yahoo':
       return new YahooMarketStatus(stockProvider);
+    case 'mock':
+      return new MockMarketStatus();
     case 'static':
     default:
       return new StaticMarketStatus();
@@ -28,22 +40,17 @@ function createUpstream(
 }
 
 /**
- * Builds the app's {@link MarketStatusProvider}: the upstream named by `source`
- * (`MARKET_STATUS_PROVIDER`), cached for `cacheTtlMs`, behind the clock schedule.
- * The Yahoo impl reuses the already-built {@link StockProvider} so it rides
- * the existing cache + rate-limit decorators.
- *
- * @throws {Error} if `source` is `alpaca` and the Alpaca key pair is
- *   missing — fail fast at boot rather than 502 on the first clock request.
+ * The status the app serves: `upstream` cached for `cacheTtlMs`, behind the
+ * clock schedule. A {@link MockMarketStatus} is cached only — its session is
+ * what a test set, whatever the clock says.
  */
-export function createMarketStatusProvider(
-  stockProvider: StockProvider,
+export function onSchedule(
+  upstream: MarketStatusProvider,
   cacheTtlMs: number | (() => number),
-  source: typeof env.MARKET_STATUS_PROVIDER = env.MARKET_STATUS_PROVIDER,
 ): MarketStatusProvider {
+  const cached = new CachedMarketStatus(upstream, cacheTtlMs);
+  if (upstream instanceof MockMarketStatus) return cached;
   // The schedule sits outside the cache: a session boundary is a clock fact,
   // and a cached upstream answer must not carry the old session across it.
-  return new ScheduledMarketStatus(
-    new CachedMarketStatus(createUpstream(stockProvider, source), cacheTtlMs),
-  );
+  return new ScheduledMarketStatus(cached);
 }

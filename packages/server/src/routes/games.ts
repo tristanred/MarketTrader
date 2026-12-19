@@ -5,25 +5,13 @@ import { eq, and, count } from 'drizzle-orm';
 import type { Db } from '../db/index.js';
 import { schema } from '../db/index.js';
 import { isUniqueConstraintError } from '../db/errors.js';
-import { recomputeGameStatus, recomputeMany } from '../services/game-status.js';
+import type { GameLifecycle } from '../services/game-lifecycle.js';
 import { generateInviteCode } from '../services/invite-code.js';
 import { computeLeaderboard } from '../services/leaderboard.js';
 import { getLeaderboardHistory } from '../services/leaderboard-history.js';
-import type { EventBus } from '../events/bus.js';
 import { checkGameBounds } from '../services/game-bounds.js';
 import type { Limits } from '../limits/index.js';
-import { LIMIT_CATALOGUE } from '../limits/catalogue.js';
 import { rateLimitFor } from '../limits/rate.js';
-import {
-  countActiveGamesJoined,
-  countActiveGamesOwned,
-  countGamesCreatedSince,
-  countGamesJoinedSince,
-  oldestGameCreatedSince,
-  oldestJoinSince,
-  windowStart,
-} from '../limits/quota-counts.js';
-import { secondsUntilWindowFrees } from '../limits/enforce.js';
 
 const browseQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).optional().default(20),
@@ -69,13 +57,8 @@ const createGameSchema = z
  * so `POST /games` runs these too.
  */
 async function enforceSeatLimits(db: Db, limits: Limits, request: FastifyRequest, userId: string): Promise<void> {
-  const now = Date.now();
-  await limits.enforcer.enforce(request, 'activeGamesJoined', () => countActiveGamesJoined(db, userId));
-  const since = windowStart('gamesJoined', now);
-  await limits.enforcer.enforce(request, 'gamesJoined', () => countGamesJoinedSince(db, userId, since), {
-    retryAfter: async () =>
-      secondsUntilWindowFrees(await oldestJoinSince(db, userId, since), LIMIT_CATALOGUE.gamesJoined.windowMs!, now),
-  });
+  await limits.enforcer.enforceCount(request, 'activeGamesJoined', db, { userId });
+  await limits.enforcer.enforceCount(request, 'gamesJoined', db, { userId });
 }
 
 /**
@@ -85,12 +68,12 @@ async function enforceSeatLimits(db: Db, limits: Limits, request: FastifyRequest
  * - `POST /games/:id/join` — join an existing game (rejected if ended, or full per `GAME_MAX_PLAYERS`).
  * - `GET  /games/:id`    — fetch game details + leaderboard (membership required).
  *
- * All routes recompute game status on the fly so `pending`/`active`/`ended`
- * reflects real time rather than the stored snapshot.
- * `limits` enforces the per-user game creation and join caps; `limits.config`
- * supplies the live game bounds.
+ * Creating and joining go through `lifecycle`, which owns the seat, the events
+ * and the status; routes that report a status bring it up to date through it
+ * first. `limits` enforces the per-user game creation and join caps, checked
+ * here before the lifecycle inserts; `limits.config` supplies the live bounds.
  */
-export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
+export function gameRoutes(db: Db, limits: Limits, lifecycle: GameLifecycle) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
     const { games, gamePlayers, users } = schema;
@@ -124,7 +107,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
         .innerJoin(games, eq(gamePlayers.gameId, games.id))
         .where(eq(gamePlayers.userId, userId));
 
-      const statusMap = await recomputeMany(db, rows);
+      const statusMap = await lifecycle.recomputeStatuses(rows);
 
       return reply.status(200).send(
         rows.map(g => ({
@@ -161,87 +144,36 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
       const boundsError = checkGameBounds({ startDate, endDate, startingBalance }, limits.config);
       if (boundsError) return reply.status(400).send({ error: boundsError });
 
-      // Checked before any insert, outside a transaction: the insert loop below
+      // Checked before any insert, outside a transaction: create's insert loop
       // retries on a unique-constraint error, which would abort a Postgres
       // transaction. The only overshoot this allows is one user racing
       // their own concurrent creates.
-      const now = Date.now();
-      await limits.enforcer.enforce(request, 'activeGamesOwned', () => countActiveGamesOwned(db, userId));
-      const createdSince = windowStart('gamesCreated', now);
-      await limits.enforcer.enforce(
-        request,
-        'gamesCreated',
-        () => countGamesCreatedSince(db, userId, createdSince),
-        {
-          retryAfter: async () =>
-            secondsUntilWindowFrees(
-              await oldestGameCreatedSince(db, userId, createdSince),
-              LIMIT_CATALOGUE.gamesCreated.windowMs!,
-              now,
-            ),
-        },
-      );
+      await limits.enforcer.enforceCount(request, 'activeGamesOwned', db, { userId });
+      await limits.enforcer.enforceCount(request, 'gamesCreated', db, { userId });
       await enforceSeatLimits(db, limits, request, userId);
 
-      // The unique index on invite_code makes a collision a hard failure
-      // rather than silent data corruption, so retry on the astronomically
-      // unlikely duplicate instead of surfacing a 500.
-      let game: typeof games.$inferSelect | undefined;
-      for (let attempt = 0; attempt < 5 && !game; attempt++) {
-        try {
-          [game] = await db
-            .insert(games)
-            .values({
-              name,
-              startDate,
-              endDate,
-              startingBalance,
-              allowShortSelling,
-              allowLimitOrders,
-              allowStopOrders,
-              allowBracketOrders,
-              allowGTC,
-              achievementsEnabled,
-              visibility,
-              inviteCode: generateInviteCode(),
-              createdBy: userId,
-            })
-            .returning();
-        } catch (err: unknown) {
-          if (!isUniqueConstraintError(err)) throw err;
-        }
+      const created = await lifecycle.create(
+        {
+          name,
+          startDate,
+          endDate,
+          startingBalance,
+          allowShortSelling,
+          allowLimitOrders,
+          allowStopOrders,
+          allowBracketOrders,
+          allowGTC,
+          achievementsEnabled,
+          visibility,
+        },
+        userId,
+      );
+      if (created.kind === 'invite_code_exhausted') {
+        return reply.status(500).send({ error: 'Failed to create game' });
       }
 
-      if (!game) return reply.status(500).send({ error: 'Failed to create game' });
-
-      const [creatorPlayer] = await db
-        .insert(gamePlayers)
-        .values({ gameId: game.id, userId, cashBalance: startingBalance })
-        .returning();
-
-      const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
-
-      if (bus && creatorPlayer) {
-        void bus.emit({
-          type: 'game.created',
-          gameId: game.id,
-          createdByUserId: userId,
-          visibility: game.visibility,
-          allowShortSelling: game.allowShortSelling,
-          allowGTC: game.allowGTC,
-          createdAt: game.createdAt,
-        });
-        void bus.emit({
-          type: 'player.joined',
-          gameId: game.id,
-          gamePlayerId: creatorPlayer.id,
-          userId,
-          joinedAt: creatorPlayer.joinedAt,
-          joinSource: 'creator',
-        });
-      }
-
-      return reply.status(201).send({ ...game, startingBalance: Number(game.startingBalance), status });
+      const { game } = created;
+      return reply.status(201).send({ ...game, startingBalance: Number(game.startingBalance) });
     });
 
     app.get('/games/browse', {
@@ -280,7 +212,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
 
       // Recompute so a game that has just passed its endDate is filtered out
       // here rather than being offered and then rejected with 409 on join.
-      const statusMap = await recomputeMany(db, candidates);
+      const statusMap = await lifecycle.recomputeStatuses(candidates);
 
       const counts = await db
         .select({ gameId: gamePlayers.gameId, players: count() })
@@ -339,7 +271,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
 
       // Recompute for the same reason browse does: the join prompt must not
       // offer a game whose endDate has passed only to have join answer 409.
-      const status = await recomputeGameStatus(db, row, new Date().toISOString(), bus);
+      const status = await lifecycle.recomputeStatus(row);
 
       const [{ players } = { players: 0 }] = await db
         .select({ players: count() })
@@ -377,68 +309,30 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
       const userId = request.user.id;
       const suppliedCode = request.body?.inviteCode?.toUpperCase();
 
-      const [game] = await db.select().from(games).where(eq(games.id, gameId)).limit(1);
-      if (!game) return reply.status(404).send({ error: 'Game not found' });
-
-      // Private games are join-by-invite-only: a public listing can go stale in
-      // an open tab, so re-check visibility here rather than trusting the caller
-      // already saw an up-to-date state. 403 (not 404) because the caller already
-      // proved the game exists by knowing its id.
-      if (game.visibility === 'private' && (!suppliedCode || suppliedCode !== game.inviteCode)) {
-        return reply.status(403).send({ error: 'This game is private' });
-      }
-
-      const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
-      if (status === 'ended') return reply.status(409).send({ error: 'Game has ended' });
-
-      // Answered before the caps so a member at their limit still hears the
-      // accurate reason rather than a quota error for a seat they already hold.
-      const [already] = await db
-        .select({ id: gamePlayers.id })
-        .from(gamePlayers)
-        .where(and(eq(gamePlayers.gameId, gameId), eq(gamePlayers.userId, userId)))
-        .limit(1);
-      if (already) return reply.status(409).send({ error: 'Already joined this game' });
-
-      // Count-then-insert can overshoot by one under concurrent joins; the cap
-      // exists to stop leaderboard flooding, which one extra seat does not enable.
-      const [{ players } = { players: 0 }] = await db
-        .select({ players: count() })
-        .from(gamePlayers)
-        .where(eq(gamePlayers.gameId, gameId));
-      if (Number(players) >= limits.config.get('GAME_MAX_PLAYERS')) {
-        return reply.status(409).send({ error: 'Game is full', code: 'GAME_FULL' });
-      }
-
-      await enforceSeatLimits(db, limits, request, userId);
-
-      let player: typeof gamePlayers.$inferSelect | undefined;
-      try {
-        const [inserted] = await db
-          .insert(gamePlayers)
-          .values({ gameId, userId, cashBalance: game.startingBalance })
-          .returning();
-        player = inserted;
-      } catch (err: unknown) {
-        if (isUniqueConstraintError(err)) {
+      // Seat quotas run last, just before the insert and outside any
+      // transaction, so every refusal the game itself gives comes first.
+      const result = await lifecycle.join(gameId, userId, {
+        inviteCode: suppliedCode,
+        admit: () => enforceSeatLimits(db, limits, request, userId),
+      });
+      switch (result.kind) {
+        case 'not_found':
+          return reply.status(404).send({ error: 'Game not found' });
+        // 403 (not 404) because the caller already proved the game exists by
+        // knowing its id.
+        case 'private':
+          return reply.status(403).send({ error: 'This game is private' });
+        case 'ended':
+          return reply.status(409).send({ error: 'Game has ended' });
+        case 'already_joined':
           return reply.status(409).send({ error: 'Already joined this game' });
-        }
-        throw err;
+        case 'full':
+          return reply.status(409).send({ error: 'Game is full', code: 'GAME_FULL' });
+        case 'joined':
+          break;
       }
 
-      if (!player) return reply.status(500).send({ error: 'Failed to join game' });
-
-      if (bus) {
-        void bus.emit({
-          type: 'player.joined',
-          gameId: player.gameId,
-          gamePlayerId: player.id,
-          userId,
-          joinedAt: player.joinedAt,
-          joinSource: suppliedCode === game.inviteCode ? 'invite_code' : 'public',
-        });
-      }
-
+      const { player } = result;
       return reply.status(201).send({
         playerId: player.id,
         gameId: player.gameId,
@@ -517,7 +411,7 @@ export function gameRoutes(db: Db, limits: Limits, bus?: EventBus) {
         .limit(1);
       if (!membership) return reply.status(404).send({ error: 'Game not found' });
 
-      const status = await recomputeGameStatus(db, game, new Date().toISOString(), bus);
+      const status = await lifecycle.recomputeStatus(game);
       const leaderboard = await computeLeaderboard(db, gameId);
 
       return reply.status(200).send({

@@ -396,6 +396,45 @@ describe('CachedProvider', () => {
       expect(out.get('GOOD')?.price).toBe(42);
       expect(out.has('BAD')).toBe(false);
     });
+
+    // A caller looks its quote up by the ticker it asked for (an order waits on
+    // its stored symbol); a quote filed under the upstream's spelling is lost.
+    it('keys a quote by the symbol requested when a no-batch upstream spells it differently', async () => {
+      delete inner.getQuotes;
+      inner.getQuote = async (symbol: string) =>
+        batchQuote(symbol === 'BRK.B' ? 'BRK-B' : symbol.toLowerCase(), 7);
+
+      const out = await provider.getQuotes(['AAPL', 'BRK.B']);
+
+      expect([...out.keys()].sort()).toEqual(['AAPL', 'BRK.B']);
+      expect(out.get('AAPL')?.price).toBe(7);
+      expect(out.get('BRK.B')?.price).toBe(7);
+    });
+
+    it('keys a quote by the symbol requested when the batch upstream files it under another spelling', async () => {
+      inner.getQuotesImpl = async (symbols) =>
+        new Map(symbols.map((s) => [s === 'BRK.B' ? 'BRK-B' : s.toLowerCase(), batchQuote(s.toLowerCase(), 9)]));
+      inner.getQuote = async (symbol: string) => batchQuote(symbol === 'BRK.B' ? 'BRK-B' : symbol, 11);
+
+      const out = await provider.getQuotes(['AAPL', 'BRK.B']);
+
+      expect([...out.keys()].sort()).toEqual(['AAPL', 'BRK.B']);
+      // A case-only difference is matched in the batch answer; a symbol the
+      // batch answered under no recognisable key is fetched on its own.
+      expect(out.get('AAPL')?.price).toBe(9);
+      expect(out.get('BRK.B')?.price).toBe(11);
+    });
+
+    it('never returns a key that was not requested', async () => {
+      inner.getQuotesImpl = async () => new Map([['ZZZZ', batchQuote('ZZZZ', 1)]]);
+      inner.getQuote = async () => {
+        throw new StockProviderError('SYMBOL_NOT_FOUND', 'nope');
+      };
+
+      const out = await provider.getQuotes(['AAPL']);
+
+      expect([...out.keys()]).toEqual([]);
+    });
   });
 
   describe('searchSymbols cache', () => {

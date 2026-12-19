@@ -1,7 +1,7 @@
 import type { LimitKey } from './limits.js';
 import type { StockQuote } from './stock.js';
 import type { LeaderboardEntry } from './game.js';
-import type { TradeDirection, WorkingOrder } from './player.js';
+import type { PendingTrade, TradeDirection, WorkingOrder } from './player.js';
 import type { IndexQuote } from './system-settings.js';
 import type { WsAchievementUnlockedEvent } from './achievement.js';
 
@@ -14,7 +14,7 @@ export interface WsPriceUpdateEvent {
   data: StockQuote[];
 }
 
-/** Pushed to all players in the game immediately after a trade is executed. */
+/** Pushed to the trader's own sockets only, immediately after their trade is executed. */
 export interface WsTradeExecutedEvent {
   event: 'trade_executed';
   data: {
@@ -34,15 +34,19 @@ export interface WsLeaderboardUpdateEvent {
   data: LeaderboardEntry[];
 }
 
-/** Pushed when a limit/stop/bracket order is placed and starts resting. */
+/**
+ * Pushed to the owner's sockets only when an order starts resting (a limit,
+ * stop or bracket {@link WorkingOrder}) or is queued for the open ({@link PendingTrade}).
+ */
 export interface WsOrderPlacedEvent {
   event: 'order_placed';
-  data: { playerId: string; order: WorkingOrder };
+  data: { playerId: string; order: WorkingOrder | PendingTrade };
 }
 
 /**
- * Pushed when a working/pending order is cancelled — by user action, TIF
- * expiry, OCO sibling fill, or insufficient resources at fill time.
+ * Pushed to the owner's sockets only when a working/pending order is
+ * cancelled — by user action, TIF expiry, OCO sibling fill, a parent's cancel,
+ * the game's end, an admin, or insufficient resources at fill time.
  */
 export interface WsOrderCancelledEvent {
   event: 'order_cancelled';
@@ -50,8 +54,8 @@ export interface WsOrderCancelledEvent {
 }
 
 /**
- * Pushed when a stop_limit's stop has crossed and the order is now resting
- * as a limit. The order itself remains `working`; a `trade_executed` event
+ * Pushed to the owner's sockets only when a stop_limit's stop has crossed
+ * and the order is now resting as a limit. The order itself remains `working`; a `trade_executed` event
  * follows when the limit fills.
  */
 export interface WsOrderTriggeredEvent {
@@ -78,15 +82,34 @@ export interface WsErrorEvent {
 }
 
 /** Union of all event shapes the server can push to a connected client. */
+/**
+ * Pushed to one player's sockets only when something other than their own
+ * trading changed their cash, holdings, orders or trade history: an admin
+ * edit, a game reset, or their removal from the game. It carries no detail —
+ * the client re-reads its own data.
+ */
+export interface WsPortfolioChangedEvent {
+  event: 'portfolio_changed';
+  data: { playerId: string };
+}
+
 export type WsServerEvent =
   | WsPriceUpdateEvent
   | WsTradeExecutedEvent
+  | WsPortfolioChangedEvent
   | WsLeaderboardUpdateEvent
   | WsOrderPlacedEvent
   | WsOrderCancelledEvent
   | WsOrderTriggeredEvent
   | WsAchievementUnlockedEvent
   | WsErrorEvent;
+
+/**
+ * The events every player in a game may receive — the only ones a whole-game
+ * broadcast accepts. Everything about one player's orders and trades goes to
+ * that player's sockets alone.
+ */
+export type WsGameWideEvent = WsLeaderboardUpdateEvent | WsAchievementUnlockedEvent;
 
 /** Union of all event shapes a client can send to the server. */
 export type WsClientEvent = WsSubscribeEvent;

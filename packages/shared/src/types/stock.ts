@@ -170,8 +170,14 @@ export interface MarketStatusResult {
   asOf: string;
   /** ISO 8601 timestamp of the next session transition, if the source knows it. */
   nextChangeAt?: string;
+  /**
+   * ISO 8601 instant the running session began, when `state` is a session that
+   * trades and the source knows its start. A fill outside the regular session
+   * needs a price no older than this; without it there is none to fill at.
+   */
+  sessionStart?: string;
   /** Which implementation produced this status (`static` = the clock schedule) — for diagnostics. */
-  source: 'yahoo' | 'alpaca' | 'static';
+  source: 'yahoo' | 'alpaca' | 'static' | 'mock';
 }
 
 /** Response body for GET /market/status. */

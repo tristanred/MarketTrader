@@ -1,12 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { and, count, desc, eq, inArray, like, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like } from 'drizzle-orm';
 import type { Db } from '../../db/index.js';
 import { schema } from '../../db/index.js';
 import { recordAdminAction } from '../../services/admin-audit.js';
-import { recomputeGameStatus } from '../../services/game-status.js';
-import { cancelWorkingOrder, WorkingOrderNotFoundError } from '../../services/working-order.js';
+import type { GameLifecycle } from '../../services/game-lifecycle.js';
+import { cancelOpenOrdersInGame } from '../../services/order-lifecycle.js';
+import type { OrderAnnouncer } from '../../services/order-announcer.js';
 
 const idParams = z.object({ id: z.string() });
 const playerParams = z.object({ id: z.string(), playerId: z.string() });
@@ -38,22 +39,25 @@ const addPlayerBody = z.object({ userId: z.string() });
 const deleteQuery = z.object({ force: z.coerce.boolean().optional().default(false) });
 
 /**
- * Registers admin game-management routes (all require requireAdmin):
+ * Registers admin game-management routes (all require requireAdmin). Status
+ * override, reset and enrolment go through `lifecycle`, which audits each in
+ * the mutation's transaction:
  *   GET    /admin/games
  *   GET    /admin/games/:id
  *   PATCH  /admin/games/:id                — edit settings
  *   PATCH  /admin/games/:id/owner          — transfer ownership (auto-enrol new owner)
- *   POST   /admin/games/:id/status         — force-override status
+ *   POST   /admin/games/:id/status         — force an end (ended is final)
  *   POST   /admin/games/:id/reset          — wipe trades + restore cash
  *   DELETE /admin/games/:id                — cascade-delete
  *   POST   /admin/games/:id/players        — enrol a user
  *   DELETE /admin/games/:id/players/:playerId — remove a player
- *   POST   /admin/games/:id/cancel-working-orders
+ *   POST   /admin/games/:id/cancel-working-orders — each cancel is announced through `announcer`;
+ *                                        answers `{ cancelled, failed }`, an order that fails left open
  */
-export function adminGamesRoutes(db: Db) {
+export function adminGamesRoutes(db: Db, lifecycle: GameLifecycle, announcer: OrderAnnouncer) {
   return async function (rawApp: FastifyInstance): Promise<void> {
     const app = rawApp.withTypeProvider<ZodTypeProvider>();
-    const { games, gamePlayers, trades, portfolios, users } = schema;
+    const { games, gamePlayers, trades, users } = schema;
 
     app.get('/admin/games', {
       onRequest: rawApp.requireAdmin,
@@ -112,7 +116,7 @@ export function adminGamesRoutes(db: Db) {
       const [game] = await db.select().from(games).where(eq(games.id, id)).limit(1);
       if (!game) return reply.status(404).send({ error: 'Game not found' });
       const playersRow = await db.select({ c: count() }).from(gamePlayers).where(eq(gamePlayers.gameId, id));
-      const status = await recomputeGameStatus(db, game);
+      const status = await lifecycle.recomputeStatus(game);
       return reply.status(200).send({
         ...game,
         status,
@@ -151,7 +155,7 @@ export function adminGamesRoutes(db: Db) {
 
       // Recompute may move status pending→active or active→ended after date change.
       const [refreshed] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (refreshed) await recomputeGameStatus(db, refreshed);
+      if (refreshed) await lifecycle.recomputeStatus(refreshed);
 
       return reply.status(204).send();
     });
@@ -204,28 +208,29 @@ export function adminGamesRoutes(db: Db) {
 
     app.post('/admin/games/:id/status', {
       onRequest: rawApp.requireAdmin,
-      schema: { tags: ['Admin'], summary: 'Force-override game status.', security: [{ bearerAuth: [] }], params: idParams, body: statusBody },
+      schema: { tags: ['Admin'], summary: 'Force a game to end, or catch its status up with its dates; ended is final.', security: [{ bearerAuth: [] }], params: idParams, body: statusBody },
     }, async (request, reply) => {
       const { id } = request.params;
       const { status } = request.body;
-      const adminId = request.user.id;
-
-      const [existing] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (!existing) return reply.status(404).send({ error: 'Game not found' });
-
-      await db.transaction(async (tx) => {
-        await tx.update(games).set({ status }).where(eq(games.id, id));
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'game.set_status',
-          targetType: 'game',
-          targetId: id,
-          before: { status: existing.status },
-          after: { status },
-        });
-      });
-
-      return reply.status(204).send();
+      const result = await lifecycle.forceStatus(request.user.id, id, status);
+      switch (result.kind) {
+        case 'not_found':
+          return reply.status(404).send({ error: 'Game not found' });
+        case 'ended_is_final':
+          return reply.status(409).send({
+            error: 'game_ended',
+            message: 'This game has ended, and an ended game cannot be reopened.',
+          });
+        case 'dates_disagree':
+          return reply.status(409).send({
+            error: 'status_contradicts_dates',
+            message: `This game's dates make it ${result.datesSay}. Edit its start or end date instead.`,
+            datesSay: result.datesSay,
+          });
+        case 'unchanged':
+        case 'changed':
+          return reply.status(204).send();
+      }
     });
 
     app.post('/admin/games/:id/reset', {
@@ -234,46 +239,15 @@ export function adminGamesRoutes(db: Db) {
     }, async (request, reply) => {
       const { id } = request.params;
       const { force } = request.query;
-      const adminId = request.user.id;
-
-      const [game] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (!game) return reply.status(404).send({ error: 'Game not found' });
-
-      const tradesRow = await db
-        .select({ c: count() })
-        .from(trades)
-        .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-        .where(eq(gamePlayers.gameId, id));
-      const tradeCount = Number(tradesRow[0]?.c ?? 0);
-
-      if (!force && tradeCount > 0) {
+      const result = await lifecycle.reset(request.user.id, id, force);
+      if (result.kind === 'not_found') return reply.status(404).send({ error: 'Game not found' });
+      if (result.kind === 'has_dependents') {
         return reply.status(409).send({
           error: 'has_dependents',
           message: 'Game has trades; pass ?force=true to wipe.',
-          dependents: { executedTrades: tradeCount },
+          dependents: { executedTrades: result.executedTrades },
         });
       }
-
-      await db.transaction(async (tx) => {
-        const playerRows = await tx.select({ id: gamePlayers.id }).from(gamePlayers).where(eq(gamePlayers.gameId, id));
-        const playerIds = playerRows.map((p) => p.id);
-        if (playerIds.length > 0) {
-          await tx.delete(trades).where(inArray(trades.gamePlayerId, playerIds));
-          await tx.delete(portfolios).where(inArray(portfolios.gamePlayerId, playerIds));
-          await tx
-            .update(gamePlayers)
-            .set({ cashBalance: Number(game.startingBalance) })
-            .where(eq(gamePlayers.gameId, id));
-        }
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'game.reset',
-          targetType: 'game',
-          targetId: id,
-          metadata: { wipedTrades: tradeCount, playerCount: playerIds.length, force },
-        });
-      });
-
       return reply.status(204).send();
     });
 
@@ -319,36 +293,17 @@ export function adminGamesRoutes(db: Db) {
     }, async (request, reply) => {
       const { id } = request.params;
       const { userId } = request.body;
-      const adminId = request.user.id;
-
-      const [game] = await db.select().from(games).where(eq(games.id, id)).limit(1);
-      if (!game) return reply.status(404).send({ error: 'Game not found' });
-      const [user] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, userId)).limit(1);
-      if (!user) return reply.status(404).send({ error: 'User not found' });
-
-      const [existing] = await db
-        .select({ id: gamePlayers.id })
-        .from(gamePlayers)
-        .where(and(eq(gamePlayers.gameId, id), eq(gamePlayers.userId, userId)))
-        .limit(1);
-      if (existing) return reply.status(409).send({ error: 'User already enrolled' });
-
-      const inserted = await db.transaction(async (tx) => {
-        const rows = await tx
-          .insert(gamePlayers)
-          .values({ gameId: id, userId, cashBalance: Number(game.startingBalance) })
-          .returning({ id: gamePlayers.id });
-        await recordAdminAction(tx, {
-          adminUserId: adminId,
-          action: 'game.add_player',
-          targetType: 'game',
-          targetId: id,
-          metadata: { userId },
-        });
-        return rows[0];
-      });
-
-      return reply.status(201).send({ playerId: inserted?.id });
+      const result = await lifecycle.addPlayer(request.user.id, id, userId);
+      switch (result.kind) {
+        case 'game_not_found':
+          return reply.status(404).send({ error: 'Game not found' });
+        case 'user_not_found':
+          return reply.status(404).send({ error: 'User not found' });
+        case 'already_enrolled':
+          return reply.status(409).send({ error: 'User already enrolled' });
+        case 'added':
+          return reply.status(201).send({ playerId: result.playerId });
+      }
     });
 
     app.delete('/admin/games/:id/players/:playerId', {
@@ -376,6 +331,8 @@ export function adminGamesRoutes(db: Db) {
         });
       });
 
+      // The row is gone, so the announcer is told who it belonged to.
+      await announcer.announce({ kind: 'removed', gameId: id, userId: existing.userId });
       return reply.status(204).send();
     });
 
@@ -471,49 +428,10 @@ export function adminGamesRoutes(db: Db) {
       const { id } = request.params;
       const adminId = request.user.id;
 
-      const open = await db
-        .select({ id: trades.id, gamePlayerId: trades.gamePlayerId, status: trades.status })
-        .from(trades)
-        .innerJoin(gamePlayers, eq(trades.gamePlayerId, gamePlayers.id))
-        .where(
-          and(
-            eq(gamePlayers.gameId, id),
-            or(eq(trades.status, 'working'), eq(trades.status, 'pending')),
-          ),
-        );
-
-      let cancelled = 0;
-      for (const row of open) {
-        if (row.status === 'working') {
-          try {
-            await cancelWorkingOrder(db, row.gamePlayerId, row.id, 'admin_bulk_cancel');
-            cancelled++;
-          } catch (err) {
-            if (!(err instanceof WorkingOrderNotFoundError)) throw err;
-          }
-        } else {
-          // Pending market-hours orders: flip status + release reservation inline.
-          await db.transaction(async (tx) => {
-            const [r] = await tx
-              .select()
-              .from(trades)
-              .where(and(eq(trades.id, row.id), eq(trades.status, 'pending')))
-              .limit(1);
-            if (!r) return;
-            // Refund any reservedCash that was locked at order placement (buy side).
-            if (r.direction === 'buy' && r.reservedCash != null) {
-              await tx
-                .update(gamePlayers)
-                .set({ cashBalance: sql`${gamePlayers.cashBalance} + ${r.reservedCash}` })
-                .where(eq(gamePlayers.id, r.gamePlayerId));
-            }
-            await tx
-              .update(trades)
-              .set({ status: 'cancelled', cancelledAt: new Date().toISOString(), cancelReason: 'admin_bulk_cancel' })
-              .where(and(eq(trades.id, row.id), eq(trades.status, 'pending')));
-            cancelled++;
-          });
-        }
+      const { cancelled, considered, orders, failures } = await cancelOpenOrdersInGame(db, id, 'admin_bulk_cancel');
+      await announcer.announce({ kind: 'cancelled', orders });
+      for (const f of failures) {
+        request.log.error({ err: f.error, tradeId: f.tradeId, gameId: id }, 'admin bulk cancel could not cancel an order; left open');
       }
 
       await db.transaction(async (tx) => {
@@ -522,11 +440,11 @@ export function adminGamesRoutes(db: Db) {
           action: 'game.cancel_working_orders',
           targetType: 'game',
           targetId: id,
-          metadata: { cancelled, considered: open.length },
+          metadata: { cancelled, considered, failed: failures.length },
         });
       });
 
-      return reply.status(200).send({ cancelled });
+      return reply.status(200).send({ cancelled, failed: failures.length });
     });
   };
 }

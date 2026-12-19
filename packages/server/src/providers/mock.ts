@@ -68,18 +68,32 @@ function daysFromToday(days: number): string {
 /**
  * In-process {@link StockProvider} with hardcoded prices, used exclusively by
  * the e2e integration test suite. Avoids external network calls and keeps
- * portfolio math deterministic.
+ * portfolio math deterministic. A test moves a price with {@link setPrice}
+ * (reached through `routes/mock-control.ts`).
  */
 export class MockProvider implements StockProvider {
-  private readonly prices: Record<string, number>;
+  private readonly initialPrices: ReadonlyMap<string, number>;
+  // A Map, not an object: `setPrice` takes its key from a request.
+  private prices: Map<string, number>;
 
   constructor(overrides: Record<string, number> = {}) {
-    this.prices = { ...MOCK_PRICE_MAP, ...overrides };
+    this.initialPrices = new Map(Object.entries({ ...MOCK_PRICE_MAP, ...overrides }));
+    this.prices = new Map(this.initialPrices);
+  }
+
+  /** Makes every later quote for `symbol` report `price`. */
+  setPrice(symbol: string, price: number): void {
+    this.prices.set(symbol.toUpperCase(), price);
+  }
+
+  /** Restores the prices this provider was constructed with. */
+  resetPrices(): void {
+    this.prices = new Map(this.initialPrices);
   }
 
   async getQuote(symbol: string): Promise<StockQuote> {
     const sym = symbol.toUpperCase();
-    const price = this.prices[sym] ?? 100;
+    const price = this.prices.get(sym) ?? 100;
     const fetchedAt = new Date().toISOString();
     return {
       symbol: sym,
@@ -98,14 +112,14 @@ export class MockProvider implements StockProvider {
     return MOCK_MOVERS[kind].slice(0, count).map(([symbol, changePct]) => ({
       symbol,
       name: `${symbol} Mock Corp.`,
-      price: this.prices[symbol] ?? 100,
+      price: this.prices.get(symbol) ?? 100,
       changePct,
     }));
   }
 
   async searchSymbols(query: string): Promise<StockSearchResult[]> {
     const q = query.trim().toUpperCase();
-    const symbols = Object.keys(this.prices);
+    const symbols = [...this.prices.keys()];
     const matches = q === '' ? symbols : symbols.filter((s) => s.includes(q));
     return matches.slice(0, 10).map((symbol) => ({
       symbol,
@@ -132,7 +146,7 @@ export class MockProvider implements StockProvider {
       return rand / 233280;
     };
 
-    const base = this.prices[sym] ?? 100;
+    const base = this.prices.get(sym) ?? 100;
     const nowSec = Math.floor(Date.now() / 1000);
     const stepSec = RANGE_BAR_SECONDS[range];
 
@@ -159,7 +173,7 @@ export class MockProvider implements StockProvider {
 
   async getDetails(symbol: string): Promise<StockDetails> {
     const sym = symbol.toUpperCase();
-    const price = this.prices[sym] ?? 100;
+    const price = this.prices.get(sym) ?? 100;
     return {
       symbol: sym,
       price,
@@ -178,7 +192,7 @@ export class MockProvider implements StockProvider {
   /** Plausible fundamentals derived from a hash of the symbol, so each ticker is stable. */
   async getFundamentals(symbol: string): Promise<StockFundamentals> {
     const sym = symbol.toUpperCase();
-    const price = this.prices[sym] ?? 100;
+    const price = this.prices.get(sym) ?? 100;
     const seed = [...sym].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 10_007, 7);
     const frac = (salt: number) => ((seed * (salt + 1) * 7_919) % 1_000) / 1_000;
     const round = (v: number, dp: number) => +v.toFixed(dp);

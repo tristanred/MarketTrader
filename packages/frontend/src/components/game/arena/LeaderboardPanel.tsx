@@ -64,9 +64,9 @@ const DELTA_CELL = 'hidden sm:block';
  * Centre-column leaderboard. Defaults to showing the top {@link VISIBLE_ROWS} with the current
  * user pinned to the top regardless of rank. An expand widget at the foot
  * reveals the full field. Each row carries a 240×24 sparkline derived from
- * `GET /games/:id/leaderboard/history`. Sparklines refresh automatically on
- * every `leaderboard_update` WS event via the React Query invalidation in
- * `useGameSocket`.
+ * `GET /games/:id/leaderboard/history`. On every `leaderboard_update` WS event
+ * `applyGameEvent` writes the new standings into the game-detail cache that
+ * `entries` comes from and refreshes the sparklines.
  */
 export function LeaderboardPanel({
   gameId,

@@ -1,5 +1,5 @@
 {
-  "id": "6c21a0eb-1b5b-4463-9cba-57608479aaea",
+  "id": "ec8bcb66-12df-4556-9ee1-e608baf019af",
   "prevId": "7af54609-1c10-4ac4-b286-dc9c735f2a81",
   "version": "7",
   "dialect": "postgresql",
@@ -1272,6 +1272,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "reserved_quantity": {
+          "name": "reserved_quantity",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "avg_cost_basis": {
           "name": "avg_cost_basis",
           "type": "numeric(15, 2)",
@@ -1625,18 +1632,6 @@
         "low": {
           "name": "low",
           "type": "numeric(15, 4)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "price_at": {
-          "name": "price_at",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "price_session": {
-          "name": "price_session",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

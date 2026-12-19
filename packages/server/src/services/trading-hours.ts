@@ -24,7 +24,7 @@ export function isTradingOpen(state: MarketState, policy: SessionPolicy): boolea
   return state === 'PRE' || state === 'POST';
 }
 
-/** Options shared by the two services that fill resting orders from a worker tick. */
+/** What the order sweep (`sweepOpenOrders`) is told about the quotes it may fill at. */
 export interface FillOptions {
   /**
    * Whether a fetched quote may fill an order right now. Omitted means any quote

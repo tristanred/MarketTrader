@@ -7,7 +7,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "dev": "node scripts/bootstrap-dev.mjs && pnpm -r --parallel dev",
+    "dev": "node scripts/bootstrap-dev.mjs && pnpm build:shared && pnpm -r --parallel dev",
     "bootstrap": "node scripts/bootstrap-dev.mjs",
     "build": "pnpm -r build",
     "build:shared": "pnpm --filter @markettrader/shared build",
@@ -15,6 +15,7 @@
     "typecheck": "pnpm build:shared && pnpm -r typecheck",
     "lint": "pnpm -r lint",
     "e2e": "pnpm --filter frontend e2e",
+    "smoke:dev": "node scripts/smoke-dev.mjs",
     "release:tag": "node scripts/tag-release.mjs",
     "seed:history": "pnpm --filter @markettrader/tools-seed-game-history start",
     "docs:achievements": "pnpm --filter @markettrader/frontend exec node ./scripts/generate-achievement-docs.mjs"

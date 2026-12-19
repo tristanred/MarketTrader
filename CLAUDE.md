@@ -507,7 +507,10 @@ pnpm install
 
 # Start everything (server + frontend in parallel).
 # Runs scripts/bootstrap-dev.mjs first — auto-creates .env from .env.example
-# and fills in a random JWT_SECRET if the placeholder is present.
+# and fills in a random JWT_SECRET if the placeholder is present. It then builds
+# @markettrader/shared before the parallel start: the server imports the built
+# package, and on a fresh checkout it would otherwise start before `tsc --watch`
+# has written it, crash, and not be restarted.
 pnpm dev
 
 # Or run a single package
@@ -523,9 +526,17 @@ pnpm --filter frontend dev
 # Note: `pnpm test` and `pnpm typecheck` build @markettrader/shared first.
 # Running `pnpm --filter server test` directly can fail on stale shared types —
 # run `pnpm build:shared` first, or just use the root script.
+# CI runs `pnpm test` on Linux, Windows and macOS, so a test must not assume one
+# system's paths, line endings or process behaviour. Typecheck, lint and the e2e
+# suite run on Linux only.
 pnpm test
 pnpm typecheck
 pnpm lint
+
+# Starts the real `pnpm dev` and waits for /api/health to answer through Vite.
+# Needs ports 3000 and 5173 free. CI runs it on Linux, Windows and macOS, because
+# no test launches the app the way a developer does.
+pnpm smoke:dev
 
 # Frontend Playwright e2e (starts its own API + Vite servers; see End-to-End Tests)
 pnpm --filter frontend e2e

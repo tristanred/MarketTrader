@@ -515,6 +515,9 @@ pnpm --filter frontend dev
 # Note: `pnpm test` and `pnpm typecheck` build @markettrader/shared first.
 # Running `pnpm --filter server test` directly can fail on stale shared types —
 # run `pnpm build:shared` first, or just use the root script.
+# CI runs `pnpm test` on Linux, Windows and macOS, so a test must not assume one
+# system's paths, line endings or process behaviour. Typecheck, lint and the e2e
+# suite run on Linux only.
 pnpm test
 pnpm typecheck
 pnpm lint

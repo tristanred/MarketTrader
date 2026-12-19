@@ -186,11 +186,13 @@ export class MockProvider implements StockProvider {
   async getDetails(symbol: string): Promise<StockDetails> {
     const sym = symbol.toUpperCase();
     const price = this.prices.get(sym) ?? 100;
+    const print = this.prints.get(sym);
     return {
       symbol: sym,
       price,
       change: 0,
       changePercent: 0,
+      ...(print && { priceAt: print.at, priceSession: print.session }),
       previousClose: price,
       dayVolume: 1_000_000,
       avgVolume: 1_000_000,

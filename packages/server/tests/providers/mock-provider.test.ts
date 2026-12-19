@@ -29,6 +29,7 @@ describe('MockProvider.getQuote', () => {
     expect(printed).toMatchObject({ price: 150, priceSession: 'REGULAR' });
     expect(printed.priceAt! >= before).toBe(true);
     expect(printed.priceAt! <= printed.fetchedAt).toBe(true);
+    expect(await p.getDetails('AAPL')).toMatchObject({ price: 150, priceSession: 'REGULAR', priceAt: printed.priceAt });
 
     p.setPrice('AAPL', 151);
     expect((await p.getQuote('AAPL')).priceSession).toBeUndefined();

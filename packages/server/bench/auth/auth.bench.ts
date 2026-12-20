@@ -1,11 +1,12 @@
 import { hash, verify } from '@node-rs/argon2';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, bench, describe } from 'vitest';
+import { afterAll, beforeAll, describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { signAccessToken, signRefreshToken } from '../../src/plugins/jwt.js';
 import { FailedLoginTracker } from '../../src/services/failed-login.js';
 import { bearer, createBenchApp, injectOk } from '../helpers/app.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions } from '../helpers/options.js';
 import { SEED_PASSWORD, seedWorld } from '../helpers/seed.js';
 

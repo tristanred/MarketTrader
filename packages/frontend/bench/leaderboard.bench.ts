@@ -1,10 +1,11 @@
 import type { LeaderboardHistoryResponse, LeaderboardHistorySeries, Trade } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { delta24hPct } from '@/components/game/arena/LeaderboardPanel';
 import { analyseHistory } from '@/components/leaderboard/analyse-history';
 import { buildFieldEnvelope } from '@/components/leaderboard/PortfolioRaceChart';
 import { deriveStats } from '@/components/leaderboard/StandingsTable';
 import { groupTrades } from '@/components/TradeHistoryTable';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 

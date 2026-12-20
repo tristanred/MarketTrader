@@ -275,6 +275,8 @@ Browser OTel tracing ignores `/relay`, or every replay post would become a span.
 
 `vite.config.ts` adds `@posthog/rollup-plugin` only when both `POSTHOG_PERSONAL_API_KEY` and
 `POSTHOG_PROJECT_ID` are set at build time; it uploads and then deletes the maps so they are
-never served. The CLI binary it shells out to is downloaded on first upload, not at install
-(`allowBuilds` in `pnpm-workspace.yaml`).
+never served. The upload is done by PostHog's `hog` CLI, which the plugin depends on: its binary
+arrives as a per-platform optional dependency, so nothing is downloaded or built at install or
+at upload. `hog` also reports its own usage to PostHog; set `HOG_NO_TELEMETRY=1` or
+`DO_NOT_TRACK=1` in the build environment to turn that off.
 

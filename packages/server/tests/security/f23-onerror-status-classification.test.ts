@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
-import { node, tracing } from '@opentelemetry/sdk-node';
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { attachErrorCapture } from '../../src/observability/error-capture.js';
 
 /**
@@ -19,14 +20,15 @@ import { attachErrorCapture } from '../../src/observability/error-capture.js';
  * there too — with no route template to classify against.
  */
 describe('onError classifies by error status, not reply status (F23)', () => {
-  const exporter = new tracing.InMemorySpanExporter();
-  const provider = new node.NodeTracerProvider({
-    spanProcessors: [new tracing.SimpleSpanProcessor(exporter)],
+  const exporter = new InMemorySpanExporter();
+  const provider = new TracerProvider({
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
   });
   const spans = new WeakMap<FastifyRequest, Span>();
 
   beforeAll(() => {
-    provider.register();
+    trace.setGlobalTracerProvider(provider);
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
   });
 
   afterAll(async () => {

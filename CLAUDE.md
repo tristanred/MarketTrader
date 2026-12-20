@@ -211,6 +211,14 @@ Every exported function, class, and interface must have a JSDoc comment unless t
   client answers it by refreshing its token, and a malformed frame answered that way burns a refresh
   that cannot help. 4400 rather than 1003/1007 because `ws` emits those itself and would re-create
   the overlap.
+- **The plugin's `errorHandler` is set, not defaulted** — `@fastify/websocket` (≥ 11.3.1) calls it
+  for a route handler that failed *and* for every `error` a socket emits, and its default answers
+  both with an error-level log and `terminate()`. `registerWebsocket` passes `handleSocketError`
+  (`plugins/websocket.ts`): a peer's protocol error (`ws`'s `WS_ERR_*` codes — a frame over
+  `maxPayload`, bad UTF-8) is left to `ws`, which has already sent its close code, and logged at
+  debug because the peer chooses how many there are; anything else is logged as an error and the
+  socket terminated. Without it the peer reads 1006 where `ws` sent 1009, and every bad frame is an
+  error log shipped to PostHog.
 - **Per-user socket limits** — a socket past `LIMIT_WS_CONNECTIONS_PER_USER` is closed at upgrade with
   `WS_LIMIT_EXCEEDED_CLOSE_CODE` (4429, `ws/close-codes.ts`, mirrored in `frontend/src/lib/wsAuth.ts`).
   Keep it disjoint from 1008 and 4400: the client treats 4429 as a plain backoff, never a refresh. A
@@ -602,11 +610,15 @@ pnpm bench --compare main       # ... and show a later run against it. Same flag
 pnpm bench:smoke                # what CI runs: everything once, no timings compared
 ```
 
-- **Seed in a file-level `beforeAll`.** Vitest's bench runner does not run a hook declared inside
-  a `describe`; the benchmark then throws on an undefined fixture, on every iteration.
-- **A benchmark that throws is not a failed run to Vitest**: it prints an empty row and exits 0.
-  `scripts/bench.mjs` fails on any benchmark without samples, so run through `pnpm bench`, not
-  `vitest bench` directly, when the exit code matters.
+- **Seed in a file-level `beforeAll`**, once for the file's one database; `describe` only groups
+  rows. (Vitest 4 ran no hook declared inside a `describe`. Vitest 5 does, as a row is a test.)
+- **A row is `bench(name, fn, benchOptions())` from the package's own helper**
+  (`bench/helpers/bench.ts`, `frontend/bench/bench.ts`), never Vitest's `bench` fixture used
+  directly. In Vitest 5 a benchmark runs inside a test; the helper is that test, so a row that
+  throws fails the run. It also makes tinybench's "is this function async?" call itself, awaited:
+  tinybench 6 makes it without waiting, and the stray call overlaps the timed ones (two write
+  transactions: `SQLITE_BUSY`). `scripts/bench.mjs` fails a test in a bench file that timed
+  nothing, and prints the `--compare` table — Vitest 5 has no compare mode.
 - **Never time a refusal.** A DB or HTTP benchmark checks its result and throws (`injectOk` takes
   the expected status); a load scenario fails on any error or non-2xx response. A route that
   starts answering 4xx is otherwise reported as a speed-up.

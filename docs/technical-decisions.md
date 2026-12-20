@@ -680,6 +680,12 @@ Two things the old setup claimed did not hold:
 - A regression is only caught if someone runs the suite. `docs/benchmarks.md` says when to: before merging a change to the database client, the order paths, the poller or the leaderboard.
 - `autocannon` and `@types/autocannon` are new server devDependencies.
 
+**Amended 2026-12-19 (Vitest 5):** the bench API did change shape, with the upgrade to Vitest 5. `bench` is no longer exported: it is a fixture handed to a test, a benchmark is registered and then run with `.run(options)`, and the JSON output and the compare mode are gone. The suite stays on Vitest. Hooks declared inside a `describe` now run, so seeding in a file-level `beforeAll` is a convention and no longer a workaround; the rest changed as follows:
+- **Each package has one `bench(name, fn, options)` helper** (`bench/helpers/bench.ts`, `frontend/bench/bench.ts`) that is the test around one row, so the bench files kept their rows and only changed an import. A row that throws now fails its test and the exit code.
+- **The helper decides whether a row is async, not tinybench.** tinybench 6 calls a function not declared `async` once to see whether it returns a promise, before `setup` and without waiting for it; that call then overlaps the timed ones, and two write transactions at once fail with `SQLITE_BUSY`. The helper makes the call after `setup`, awaits it, and passes the answer on, which is what tinybench 2 did.
+- **Results come from Vitest's JSON reporter**, and `scripts/bench.mjs` prints the `--compare` table from two such files. It still fails a run on a test that timed nothing, which is now a test in a bench file that never ran a benchmark. A result saved under Vitest 4 cannot be read.
+- **`benchOptions()` states the minimum iterations** (10, after 5 of warmup). They were tinybench 2's defaults; tinybench 6 raised them to 64 and 16, which turned a row of most of a second into a minute.
+
 **Revisit when:** a dedicated, quiet runner is available (timings could then be tracked per commit), or Vitest's bench API changes shape.
 
 **See also:** `docs/benchmarks.md`; ADR-023.

@@ -5,7 +5,7 @@ import type {
   WsLeaderboardUpdateEvent,
   WsTradeExecutedEvent,
 } from '@markettrader/shared';
-import { beforeAll, bench, describe } from 'vitest';
+import { beforeAll, describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import type { Db } from '../../src/db/index.js';
 import { CachedProvider } from '../../src/providers/index.js';
@@ -16,6 +16,7 @@ import { GameClientRegistry } from '../../src/ws/registry.js';
 import { WS_AUTH_SUBPROTOCOL, extractSubprotocolToken } from '../../src/ws/subprotocol.js';
 import { openBenchDb } from '../helpers/db.js';
 import { fakeSocket, type FakeSocket } from '../helpers/fake-socket.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { SEED_SYMBOLS, seedPriceOf, seedWorld } from '../helpers/seed.js';
 

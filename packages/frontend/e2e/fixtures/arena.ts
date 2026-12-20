@@ -77,3 +77,53 @@ export function toast(page: Page, title: string | RegExp): Locator {
   // `aria-hidden`, toasts included, though they stay on screen above it.
   return page.getByRole('status', { includeHidden: true }).filter({ hasText: title });
 }
+
+/** The chart's Line / Area / Candles, Volume and My trades buttons. */
+export function chartOption(page: Page, name: 'Line' | 'Area' | 'Candles' | 'Volume' | 'My trades'): Locator {
+  return page.getByRole('toolbar', { name: 'Chart options' }).getByRole('button', { name, exact: true });
+}
+
+/**
+ * The colours the price chart draws in, as RGB: `CHART_UP_COLOR` and
+ * `CHART_DOWN_COLOR` (`lib/chart-data.ts`) and the average-cost line
+ * (`StockChart.tsx`).
+ */
+const CHART_INK = {
+  up: [34, 197, 94],
+  down: [239, 68, 68],
+  avgCost: [161, 161, 170],
+} as const;
+
+/**
+ * How many pixels the price chart has painted in one of its colours. The chart
+ * is a canvas, so its marks have no DOM to query; counting ink is what tells a
+ * drawn series from a blank pane. `solid` ink is a line, a candle, a marker or
+ * a label; `faint` ink is the translucent volume bars and the area fill.
+ */
+export function chartInk(
+  page: Page,
+  ink: keyof typeof CHART_INK,
+  weight: 'solid' | 'faint' = 'solid',
+): Promise<number> {
+  return panel(page, /^Chart/)
+    .locator('canvas')
+    .evaluateAll(
+      (canvases, { rgb, faint }) => {
+        let count = 0;
+        for (const canvas of canvases as HTMLCanvasElement[]) {
+          if (canvas.width === 0 || canvas.height === 0) continue;
+          const context = canvas.getContext('2d');
+          if (!context) continue;
+          const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+          for (let i = 0; i < data.length; i += 4) {
+            const alpha = data[i + 3]!;
+            if (faint ? alpha < 30 || alpha > 150 : alpha < 200) continue;
+            const near = (channel: number, want: number) => Math.abs(data[i + channel]! - want) <= 10;
+            if (near(0, rgb[0]) && near(1, rgb[1]) && near(2, rgb[2])) count += 1;
+          }
+        }
+        return count;
+      },
+      { rgb: CHART_INK[ink], faint: weight === 'faint' },
+    );
+}

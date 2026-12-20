@@ -1,5 +1,5 @@
 import type { LimitBasis, LimitKey } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import type { RequestAccount } from '../../src/limits/account.js';
 import { parseCidrList } from '../../src/limits/cidr.js';
@@ -8,6 +8,7 @@ import { isMatureUser, isPrivilegedConnection } from '../../src/limits/policy.js
 import { LimitResolver, type LimitSubject } from '../../src/limits/resolver.js';
 import { SlidingWindowCounter } from '../../src/limits/sliding-window.js';
 import { UsageTracker, type UsageSubject } from '../../src/limits/usage-tracker.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions } from '../helpers/options.js';
 
 // A row marked "(1,000 calls)" loops inside the iteration. One call of these

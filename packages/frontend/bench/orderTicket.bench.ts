@@ -1,5 +1,5 @@
 import type { OrderType, TradeDirection } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import {
   allowedOrderTypes,
   buyReservationPrice,
@@ -15,6 +15,7 @@ import {
 import { projectAllocation, projectPositionAfter, type PositionSnapshot } from '@/lib/positionMath';
 import type { MarketPrice } from '@/lib/positionView';
 import reservationTable from '../../shared/fixtures/order-reservation-cases.json?raw';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { keep, requireInput } from './support';
 

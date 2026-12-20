@@ -1,15 +1,16 @@
 import { eq } from 'drizzle-orm';
-import { beforeAll, bench, describe } from 'vitest';
+import { beforeAll, describe } from 'vitest';
 import { schema, type Db } from '../../src/db/index.js';
 import { creditCash, debitCash } from '../../src/services/cash.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions } from '../helpers/options.js';
 import { seedWorld } from '../helpers/seed.js';
 
 class Rollback extends Error {}
 
-// Vitest's bench runner calls only file-level hooks: a `beforeAll` inside a
-// `describe` never runs, so every bench file seeds at the top level.
+// Seeded once for the file, at the top level like every bench file: all rows
+// share the one database.
 let db: Db;
 let userId: string;
 let gamePlayerId: string;

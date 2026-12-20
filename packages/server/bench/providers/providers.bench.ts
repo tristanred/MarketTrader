@@ -1,6 +1,6 @@
 import type { MarketStatusResult, StockDetails, StockHistoryBar, StockQuote, StockSearchResult } from '@markettrader/shared';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, bench, describe } from 'vitest';
+import { afterAll, beforeAll, describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { CachedProvider } from '../../src/providers/index.js';
 import { ScriptedLlmClient } from '../../src/providers/llm/scripted.js';
@@ -8,6 +8,7 @@ import { CachedMarketStatus, MockMarketStatus } from '../../src/providers/market
 import { MockProvider } from '../../src/providers/mock.js';
 import { bearer, createBenchApp, injectOk } from '../helpers/app.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { SEED_SYMBOLS, seedWorld } from '../helpers/seed.js';
 

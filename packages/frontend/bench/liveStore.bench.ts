@@ -1,6 +1,7 @@
 import type { StockQuote, WsServerEvent } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { useLiveStore } from '@/stores/liveStore';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 
@@ -57,7 +58,7 @@ requireInput(
 
 // `setup` is tinybench's hook, run before a row's warmup and again before its
 // timed run. A row cannot reset the store itself without timing the reset, and
-// Vitest runs no hook of its own per benchmark.
+// a Vitest `beforeEach` runs once per row, not before each of the two.
 describe('liveStore: applyPriceUpdate, every history at its 200-tick limit', () => {
   bench(
     '10 quotes',

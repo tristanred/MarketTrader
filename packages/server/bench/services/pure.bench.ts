@@ -1,5 +1,5 @@
 import type { LeaderboardHistoryPoint, StockDetails, StockQuote, TradeDirection } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import type { StockFundamentals } from '../../src/providers/interface.js';
 import { DAILY_PICKS_COUNT, sampleDailyPicks } from '../../src/services/discover/picks.js';
@@ -26,6 +26,7 @@ import {
 } from '../../src/services/trade.js';
 import { bracketExitIssues, stopPriceIssue } from '../../src/services/working-order.js';
 import { dailySeries } from '../../tests/helpers/bars.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions } from '../helpers/options.js';
 
 // A row marked "(1,000 calls)" loops inside the iteration. One call of those

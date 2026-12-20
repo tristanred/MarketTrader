@@ -45,21 +45,21 @@ const placeTradeSchema = z
   .superRefine((v, ctx) => {
     if ((v.orderType === 'limit' || v.orderType === 'stop_limit') && v.limitPrice == null) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'limitPrice is required for limit and stop_limit orders',
         path: ['limitPrice'],
       });
     }
     if ((v.orderType === 'stop' || v.orderType === 'stop_limit') && v.stopPrice == null) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'stopPrice is required for stop and stop_limit orders',
         path: ['stopPrice'],
       });
     }
     if (v.orderType === 'bracket' && (v.takeProfitPrice == null || v.stopLossPrice == null)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'bracket orders require takeProfitPrice and stopLossPrice',
         path: ['orderType'],
       });
@@ -69,12 +69,12 @@ const placeTradeSchema = z
     // validateWorkingOrderShape, where the quote is known.
     if (v.orderType === 'bracket' && v.limitPrice != null) {
       for (const issue of bracketExitIssues(v.direction, v.limitPrice, v.takeProfitPrice, v.stopLossPrice)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: issue.message, path: [issue.field] });
+        ctx.addIssue({ code: 'custom', message: issue.message, path: [issue.field] });
       }
     }
     if (v.orderType === 'market' && (v.limitPrice != null || v.stopPrice != null)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'market orders must not include limitPrice or stopPrice',
         path: ['orderType'],
       });

@@ -55,7 +55,6 @@ const env = {
   ...process.env,
   ...(smoke ? { BENCH_SMOKE: '1' } : {}),
   ...(save ? { BENCH_SAVE: save } : {}),
-  ...(compare ? { BENCH_COMPARE: compare } : {}),
 };
 
 /**
@@ -69,29 +68,74 @@ function pnpm(pnpmArgs) {
 }
 
 /**
- * Names of the benchmarks in a Vitest result file that recorded no sample.
- * Vitest's bench mode reports a benchmark that threw as an empty row and still
- * exits 0, so the exit code alone cannot tell a broken benchmark from a fast one.
+ * The rows of a Vitest JSON report, keyed by bench file and row name. A row is a
+ * test; `hz` is its benchmark's operations per second, or undefined when the
+ * test timed nothing.
  */
-function benchmarksWithoutSamples(file) {
+function readRows(file) {
   const report = JSON.parse(readFileSync(file, 'utf8'));
-  const empty = [];
-  for (const benchFile of report.files) {
-    for (const group of benchFile.groups) {
-      for (const benchmark of group.benchmarks) {
-        if (!(benchmark.sampleCount > 0)) empty.push(`${group.fullName} > ${benchmark.name}`);
-      }
+  if (!Array.isArray(report.testResults)) {
+    console.error(`${path.basename(file)} was saved under Vitest 4, whose results this cannot read. Save it again.`);
+    process.exit(1);
+  }
+  const rows = new Map();
+  for (const benchFile of report.testResults) {
+    // From `bench/` on, so a run saved from another checkout still lines up.
+    const filePath = benchFile.name.replaceAll('\\', '/');
+    const fileName = filePath.slice(filePath.lastIndexOf('/bench/') + 1);
+    for (const row of benchFile.assertionResults) {
+      const name = [...row.ancestorTitles, row.title].join(' > ');
+      const task = (row.benchmarks ?? []).flatMap((benchmark) => benchmark.tasks)[0];
+      const sampled = task?.latency?.samplesCount > 0;
+      rows.set(`${fileName} > ${name}`, { fileName, name, status: row.status, hz: sampled ? task.throughput.mean : undefined });
     }
   }
-  return empty;
+  return rows;
+}
+
+/**
+ * Names of the rows that passed without timing anything. A row that throws fails
+ * its test and the exit code; this catches the one the exit code cannot, a test
+ * in a bench file that never ran a benchmark.
+ */
+function rowsWithoutSamples(rows) {
+  return [...rows].filter(([, row]) => row.status === 'passed' && row.hz === undefined).map(([key]) => key);
+}
+
+const opsPerSecond = (hz) => hz.toLocaleString('en-US', { maximumFractionDigits: hz < 100 ? 2 : 0 });
+
+/** Prints each row of this run beside the same row of the saved one. Vitest 5 has no compare mode of its own. */
+function printComparison(rows, savedRows, label) {
+  const lines = [];
+  for (const [key, row] of rows) {
+    if (row.hz === undefined) continue;
+    const saved = savedRows.get(key)?.hz;
+    const change = saved === undefined ? 'not in the saved run' : `${row.hz >= saved ? '+' : ''}${((row.hz / saved - 1) * 100).toFixed(1)} %`;
+    lines.push([row.fileName, row.name, saved === undefined ? '' : opsPerSecond(saved), opsPerSecond(row.hz), change]);
+  }
+  const width = (column) => Math.max(...lines.map((line) => line[column].length), 8);
+  const [nameWidth, savedWidth, nowWidth] = [width(1), Math.max(width(2), label.length), width(3)];
+  console.log(`\nOperations per second against "${label}" (a positive change is faster)`);
+  let fileName;
+  for (const line of lines) {
+    if (line[0] !== fileName) {
+      fileName = line[0];
+      console.log(`\n${fileName}`);
+      console.log(`  ${'row'.padEnd(nameWidth)}  ${label.padStart(savedWidth)}  ${'this run'.padStart(nowWidth)}  change`);
+    }
+    console.log(`  ${line[1].padEnd(nameWidth)}  ${line[2].padStart(savedWidth)}  ${line[3].padStart(nowWidth)}  ${line[4]}`);
+  }
 }
 
 function runInProcess(suite) {
-  if (compare && !existsSync(path.join(resultsDir, `${suite}-${compare}.json`))) {
+  const savedFile = compare && path.join(resultsDir, `${suite}-${compare}.json`);
+  if (savedFile && !existsSync(savedFile)) {
     console.error(`No saved ${suite} results under "${compare}". Run with --save ${compare} first.`);
     return 1;
   }
   const resultFile = path.join(resultsDir, `${suite}-${save ?? 'last'}.json`);
+  // Read before the run: `--save x --compare x` replaces the file it compares against.
+  const savedRows = savedFile ? readRows(savedFile) : undefined;
   rmSync(resultFile, { force: true });
 
   console.log(`\n=== ${suite}: in-process benchmarks ===`);
@@ -112,9 +156,11 @@ function runInProcess(suite) {
     if (status === 0) console.log(`(${suite}: no benchmark matched)`);
     return status;
   }
-  const empty = benchmarksWithoutSamples(resultFile);
+  const rows = readRows(resultFile);
+  if (savedRows) printComparison(rows, savedRows, compare);
+  const empty = rowsWithoutSamples(rows);
   if (empty.length > 0) {
-    console.error(`\n${suite}: ${empty.length} benchmark(s) threw or never ran:`);
+    console.error(`\n${suite}: ${empty.length} row(s) timed nothing:`);
     for (const name of empty) console.error(`  - ${name}`);
     return 1;
   }

@@ -11,13 +11,20 @@ import { logExportTargets } from './observability/log-transports.js';
 import { shutdownPostHog } from './observability/posthog.js';
 import { buildInfo } from './build-info.js';
 
+// A file URL, which is what pino's worker imports as given on every platform.
+// `../scripts` is the same directory from `src/` and from a built `dist/`.
+const oneLinePrinter = new URL('../scripts/pretty-log.mjs', import.meta.url).href;
+
 const baseLogger =
   env.NODE_ENV === 'test'
     ? false
     : env.NODE_ENV === 'development'
       ? {
           level: 'debug',
-          transport: { target: 'pino-pretty', options: { colorize: true } },
+          transport: {
+            target: env.LOG_VERBOSE ? 'pino-pretty' : oneLinePrinter,
+            options: { colorize: true },
+          },
         }
       : { level: 'info' };
 

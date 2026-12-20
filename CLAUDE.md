@@ -481,7 +481,7 @@ stale-trade policy), the `LOGIN_*` family (per-account login throttle),
 the `WATCHLIST_MAX_*` pair, the `LIMITS_*` policy and `LIMIT_*` per-user limits (User Limits above),
 `USAGE_FLUSH_INTERVAL_MS` / `USAGE_RETENTION_DAYS`, the `GAME_MAX_*` game bounds,
 the `ANALYSIS_*` family (stock-analysis model, cache TTL, timeouts, global ceiling, retention),
-`SQLITE_BUSY_TIMEOUT_MS`, and the `OTEL_*` family. `env.ts` is the source of truth
+`SQLITE_BUSY_TIMEOUT_MS`, `LOG_VERBOSE`, and the `OTEL_*` family. `env.ts` is the source of truth
 for the full set.
 
 **Live-editable options (`/admin/config`).** `env.ts` exports two objects: `env` (read once at
@@ -795,6 +795,22 @@ Keep symbols off metric attributes (unbounded cardinality) — they belong on sp
 The browser sends telemetry to a relative `/otel` path. In dev that is the `/otel` rule in
 `packages/frontend/vite.config.ts`; in a deployed environment the reverse proxy needs an
 equivalent route to the collector.
+
+### Request logs
+
+- **One record per request**, from `RequestLogController` (`observability/request-log.ts`), which
+  `buildApp` passes to Fastify as `logController`: "request completed" carries `req` beside `res`.
+  `LOG_VERBOSE=true` swaps in Fastify's stock controller (two records per request). Change what is
+  logged per request there, never with the deprecated `disableRequestLogging` or an `onResponse` hook.
+- **What `req` and `res` contain is `requestLogSerializers`**, which `buildApp` adds to whatever
+  `logger` it is given. Never add a header: a WebSocket upgrade carries the access token in
+  `Sec-WebSocket-Protocol`. A new field that names a person goes in `docs/pii-inventory.md`.
+- **An accepted WebSocket upgrade never reaches `requestCompleted`** (the reply is hijacked), so it
+  is logged on arrival as "websocket upgrade". Remove that and a socket connecting leaves no trace.
+- **The dev printer is `packages/server/scripts/pretty-log.mjs`**, a pino transport around
+  `pino-pretty`. It is plain JavaScript on purpose: pino runs a transport in a worker thread, passes
+  it only serializable options, and loads a `.ts` target only through ts-node. `pnpm smoke:dev` is
+  what proves the worker can load it. `docs/observability.md` has the record's fields.
 
 ### PostHog (ADR-016)
 

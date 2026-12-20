@@ -65,6 +65,7 @@ import { achievementsRoutes } from './routes/achievements.js';
 import { FailedLoginTracker, type FailedLoginOptions } from './services/failed-login.js';
 import { adminAchievementsRoutes } from './routes/admin/achievements.js';
 import { RuntimeConfig } from './config/runtime-config.js';
+import { createRequestLogController, withRequestLogSerializers } from './observability/request-log.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -118,7 +119,11 @@ export async function buildApp(
     llmClient = createLlmClient(),
     ...fastifyOpts
   } = opts;
-  const app = Fastify(fastifyOpts);
+  const app = Fastify({
+    logController: createRequestLogController(env.LOG_VERBOSE),
+    ...fastifyOpts,
+    ...(fastifyOpts.logger === undefined ? {} : { logger: withRequestLogSerializers(fastifyOpts.logger) }),
+  });
   const upstreamProvider = injectedProvider ?? createProvider(runtimeConfig, app.log);
   const provider = injectedProvider ?? new CachedProvider(db, upstreamProvider, runtimeConfig);
   const upstreamMarketStatus = injectedMarketStatus ?? createMarketStatusProvider(provider);

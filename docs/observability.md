@@ -57,6 +57,7 @@ rest of the deployment configuration.
 | `OTEL_SERVICE_NAME` | `markettrader-server` | `service.name` on every signal. |
 | `OTEL_METRIC_EXPORT_INTERVAL_MS` | `60000` | Metric push interval. |
 | `OTEL_LOG_LEVEL_MIN` | `info` | Minimum pino level shipped over OTLP. Lower levels still reach journald. |
+| `LOG_VERBOSE` | `false` | `true` logs two records per request ("incoming request", "request completed") instead of one, and prints full objects in development. See *Request logs*. |
 | `VITE_OTEL_EXPORTER_URL` | *(empty)* | Build-time. Base path the SPA posts to, normally `/otel`. |
 
 Other standard `OTEL_*` variables (`OTEL_TRACES_SAMPLER`, `OTEL_EXPORTER_OTLP_HEADERS`, …) are
@@ -146,6 +147,38 @@ preference.
 - **Logs** — a pino `mixin` injects `trace_id`/`span_id`, and `pino-opentelemetry-transport`
   ships records. Both are additive: stdout/journald output is unchanged, so a collector outage
   does not take the logs with it.
+- **Request logs** — one `info` record per request, written when the response has been sent
+  (`RequestLogController`, `observability/request-log.ts`):
+
+  | Field | Meaning |
+  |---|---|
+  | `msg` | `request completed`, or `request errored` at `error` when sending the response failed |
+  | `req.method`, `req.url`, `req.host` | As received. `url` includes the query string |
+  | `req.route` | The matched route pattern (`/games/:id/orders`). Absent on a 404. Group by this, not `url` |
+  | `req.remoteAddress`, `req.remotePort` | The client, as `TRUST_PROXY` resolves it |
+  | `req.userId` | `users.id` of the authenticated account. Absent on anonymous requests |
+  | `res.statusCode`, `res.contentLength` | `contentLength` in bytes, when the response set it |
+  | `responseTime` | Milliseconds |
+  | `reqId`, `trace_id`, `span_id` | On every record logged during the request |
+
+  Request headers are never logged. A WebSocket upgrade that is accepted never completes as a
+  request, so it is logged on arrival as `websocket upgrade`, with `req` only; one that is
+  refused also gets its `request completed` record. With `LOG_VERBOSE=true` Fastify's own
+  controller runs instead: an `incoming request` record on arrival (the way to see a request
+  that never finishes) and a `request completed` record without `req`.
+
+  In development the records go through `packages/server/scripts/pretty-log.mjs`, which prints
+  each as one line and a request as columns — status, method, duration, path, response size,
+  the first 8 characters of the user id, request id:
+
+  ```
+  [20:58:01.099] INFO: 200 GET        1ms /watchlists                        412B 3f9a2c1e req-2f
+  [20:58:01.240] INFO: 422 POST      12ms /games/8c1d/orders                  87B 3f9a2c1e req-30
+  [20:58:02.100] INFO:  WS GET          - /games/8c1d/live                       - -        req-33
+  ```
+
+  Status is colored by class (2xx green, 3xx cyan, 4xx yellow, 5xx red) and duration turns
+  yellow at 100 ms and red at 1 s. The trace ids are hidden there; they are still exported.
 - **Manual spans** — `trade.execute` (`services/trade.ts`), `provider.*`
   (`providers/cached-provider.ts`), `worker.tick` (`workers/interval-worker.ts`). Every
   background loop routes through `startIntervalWorker` (registered with `BackgroundWork`, see

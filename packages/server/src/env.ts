@@ -303,6 +303,12 @@ export const env = {
    * (and therefore journald) — this only trims what crosses the network.
    */
   OTEL_LOG_LEVEL_MIN: optional('OTEL_LOG_LEVEL_MIN', 'info'),
+  /**
+   * Restores Fastify's two records per request ("incoming request", "request
+   * completed") and, in development, the multi-line pretty output. Off, each
+   * request is one record, printed as one line in development.
+   */
+  LOG_VERBOSE: parseBool(optional('LOG_VERBOSE', 'false')),
 
   /**
    * PostHog project token (`phc_…`). With {@link env.POSTHOG_HOST} it turns on
@@ -316,7 +322,7 @@ export const env = {
   /**
    * Minimum pino level exported to PostHog Logs. Separate from
    * {@link env.OTEL_LOG_LEVEL_MIN} and stricter by default: PostHog bills logs
-   * by volume, and Fastify writes two info lines per request.
+   * by volume, and every request writes an info record.
    */
   POSTHOG_LOG_LEVEL_MIN: optional('POSTHOG_LOG_LEVEL_MIN', 'warn'),
 } as const;

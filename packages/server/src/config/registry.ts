@@ -391,6 +391,12 @@ export const CONFIG_REGISTRY = {
     description: 'Minimum pino level shipped over OTLP. stdout still gets everything.',
     restartReason: OTEL_BOOT,
   },
+  LOG_VERBOSE: {
+    category: 'observability', kind: 'boolean', mutability: 'restart',
+    description:
+      'Log two records per request (incoming, completed) instead of one, and print full objects in development.',
+    restartReason: 'The logger and its request-log controller are built with the server.',
+  },
 
   // ── analytics ───────────────────────────────────────────────────────────
   POSTHOG_KEY: {

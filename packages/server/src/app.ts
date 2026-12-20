@@ -68,6 +68,7 @@ import { achievementsRoutes } from './routes/achievements.js';
 import { FailedLoginTracker, type FailedLoginOptions } from './services/failed-login.js';
 import { adminAchievementsRoutes } from './routes/admin/achievements.js';
 import { RuntimeConfig } from './config/runtime-config.js';
+import { createRequestLogController, withRequestLogSerializers } from './observability/request-log.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -127,7 +128,11 @@ export async function buildApp(
   const marketStatusProvider =
     injectedMarketStatus ??
     new CachedMarketStatus(upstreamMarketStatus, () => runtimeConfig.get('MARKET_STATUS_CACHE_TTL_MS'));
-  const app = Fastify(fastifyOpts);
+  const app = Fastify({
+    logController: createRequestLogController(env.LOG_VERBOSE),
+    ...fastifyOpts,
+    ...(fastifyOpts.logger === undefined ? {} : { logger: withRequestLogSerializers(fastifyOpts.logger) }),
+  });
 
   // @fastify/websocket MUST be registered before any routes
   await registerWebsocket(app);

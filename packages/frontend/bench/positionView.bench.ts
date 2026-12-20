@@ -1,5 +1,5 @@
 import type { EnrichedHolding, PlayerPortfolio } from '@markettrader/shared';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import {
   derivePositionView,
   findHolding,
@@ -10,6 +10,7 @@ import {
   type PriceInputs,
   type QuotedPrice,
 } from '@/lib/positionView';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 

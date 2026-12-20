@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { metrics as metricsApi } from '@opentelemetry/api';
-import { metrics as metricsSdk } from '@opentelemetry/sdk-node';
+import * as metricsSdk from '@opentelemetry/sdk-metrics';
 import { buildApp } from '../../src/app.js';
 import { createTestAppWithDb, createTestDb, registerAdmin } from '../helpers/app.js';
 import { MockStockProvider } from '../helpers/mock-provider.js';

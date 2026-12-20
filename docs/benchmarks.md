@@ -40,11 +40,14 @@ pnpm bench --save main           # writes bench-results/server-main.json and fro
 pnpm bench:load --save main      # writes bench-results/load-main.json
 
 git switch my-branch
-pnpm bench --compare main        # every row shows its change against the saved run
+pnpm bench --compare main        # after each suite, every row beside the saved run, with its change
 pnpm bench:load --compare main
 ```
 
-`bench-results/` is gitignored. An unlabelled run is kept as `…-last.json`.
+`bench-results/` is gitignored. An unlabelled run is kept as `…-last.json`. The in-process
+comparison is printed by `scripts/bench.mjs` from the two result files (Vitest 5 has no compare
+mode): operations per second in the saved run and in this one, and the change between them, where
+a positive change is faster.
 
 **Measure the noise before you believe a difference.** Save a run, then compare the *same* build
 against it. Whatever change that reports is the noise floor on your machine today. It is larger than
@@ -61,7 +64,7 @@ its own users and games into it, and nothing is cleaned up.
 
 ### Reading the output
 
-Vitest prints one table per group. `hz` is operations per second, the time columns are
+Vitest prints each row under its group, with its own header line. `hz` is operations per second, the time columns are
 milliseconds per operation, `rme` is the relative margin of error, and `samples` is how many
 iterations were timed. A row named "(1,000 calls)" loops a sub-microsecond function 1,000 times
 per iteration, because one call is shorter than the runner's own clock reads; divide its mean by
@@ -137,18 +140,28 @@ poller period, and reads as "admitted within one period", not as an admission la
   takes the status it expects. A load scenario fails on any connection error, any non-2xx
   response, any socket the server closed and any frame that did not arrive. A route that starts
   answering 4xx would otherwise be reported as a speed-up.
-- **It seeds in a file-level `beforeAll`.** Vitest's bench runner skips hooks declared inside a
-  `describe`. `describe` only groups rows.
-- **It runs through `pnpm bench` when the exit code matters.** Vitest reports a benchmark that
-  throws as an empty row and exits 0; `scripts/bench.mjs` reads the JSON report and fails on any
-  benchmark without samples.
+- **It seeds in a file-level `beforeAll`**, once for the file's one database. `describe` only
+  groups rows. (Vitest 4 skipped hooks declared inside a `describe`; Vitest 5 runs them, as a row
+  is a test, but a `beforeEach` runs once per row, before its warmup and not again before its
+  timed run. A row that must reset state before both uses tinybench's `setup`.)
+- **It is a row made by the package's `bench()` helper** (`bench/helpers/bench.ts` in the server,
+  `bench/bench.ts` in the frontend), not Vitest's `bench` fixture used directly. Since Vitest 5 a
+  benchmark runs inside a test. The helper is that test, one per row, so a row that throws fails
+  its test and the run. It also finds out itself whether the function is async, with one awaited
+  call after `setup`: tinybench 6 makes that call without waiting for it, and it then overlaps the
+  timed calls, which fails a row that writes with `SQLITE_BUSY`. A function declared `async` is
+  not called for this at all, so a row with an exact budget of calls (`join`) declares it.
+- **It runs through `pnpm bench` when the exit code matters.** `scripts/bench.mjs` reads the JSON
+  report and also fails on a test in a bench file that passed without timing anything.
 - **Server benchmarks use the production client**: `openBenchDb()` returns the `db` singleton from
   `src/db/index.ts` on a fresh file per bench file. Data comes from `seedWorld`
   (`bench/helpers/seed.ts`), which goes through `GameLifecycle`, `executeTrade` and
   `placeWorkingOrder`, so cash and holdings keep their single writers. Backdated snapshot history
   is inserted directly, as `tools/seed-game-history` does.
 - **Timings and sizes go through `benchOptions()` and `sized(full, smoke)`**, so the smoke pass
-  can cut every benchmark to one iteration on a small dataset.
+  can cut every benchmark to one iteration on a small dataset. `benchOptions()` also states the
+  minimum iterations (10, after 5 of warmup): tinybench 6 would otherwise run at least 64, and a
+  row that takes most of a second would last a minute.
 - **A row that writes stays valid for thousands of iterations.** Seeded players have a balance
   of a billion and holdings of a hundred shares or more; writes come in pairs that undo each other
   where they can. A row whose table grows as it runs says so in a comment.
@@ -157,7 +170,8 @@ poller period, and reads as "admitted within one period", not as an admission la
 
 1. Put `something.bench.ts` under the matching directory of `packages/server/bench` or
    `packages/frontend/bench`. Copy the shape of `routes/http.bench.ts`.
-2. Seed in a file-level `beforeAll`; pass `benchOptions()` to every `bench()`.
+2. Seed in a file-level `beforeAll`; import `bench` from the helper and pass `benchOptions()` to
+   every row.
 3. Make each row throw on a wrong result.
 4. Run `pnpm bench <name>` and check every row has samples, then `pnpm bench --smoke <name>`.
 5. Add a line to the tables above.
@@ -185,5 +199,8 @@ catching.
   connection can wait tens of seconds before the request is sent, which reads as server latency.
   Requests outside autocannon go through `bench/load/http.ts` (`node:http`).
 - **Vitest's bench mode is experimental.** A Vitest upgrade needs `pnpm bench:smoke` first.
+  Vitest 5 replaced the whole API (`bench` became a test fixture, the JSON output and the compare
+  mode went away); the `bench()` helpers and `scripts/bench.mjs` absorbed that, and a result
+  saved under Vitest 4 cannot be compared against.
 - **Two concurrent `pnpm bench` runs overwrite each other's `…-last.json`**, and one may then be
   failed for the other's rows. Give each a `--save` label.

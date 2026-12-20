@@ -58,7 +58,8 @@ async function dragCorner(corner: string, dx: number, dy: number) {
   const grip = screen.getByTestId(`note-resize-${corner}`);
   const at = (type: string, x: number, y: number) =>
     grip.dispatchEvent(
-      new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y }),
+      // A real pointer id: jsdom's setPointerCapture refuses one it does not know.
+      new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1 }),
     );
   at('pointerdown', 0, 0);
   at('pointermove', dx, dy);

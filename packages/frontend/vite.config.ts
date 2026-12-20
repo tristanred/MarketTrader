@@ -9,7 +9,7 @@ import { buildInfoDefines, readBuildInfo } from '../../scripts/build-info.mjs';
 // scripts/bootstrap-dev.mjs and read by the server via --env-file). Vite
 // defaults to its own package directory, which would silently ignore it and
 // leave every VITE_* var undefined.
-const envDir = path.resolve(__dirname, '../..');
+const envDir = path.resolve(import.meta.dirname, '../..');
 
 /**
  * Uploads production source maps to PostHog error tracking, then deletes them
@@ -54,7 +54,7 @@ export default defineConfig(async ({ command, mode }) => ({
   ],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src'),
+      '@': path.resolve(import.meta.dirname, './src'),
     },
   },
   server: {

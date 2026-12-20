@@ -1,5 +1,5 @@
 import { count } from 'drizzle-orm';
-import { beforeAll, bench, describe } from 'vitest';
+import { beforeAll, describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { schema, type Db } from '../../src/db/index.js';
 import { CachedProvider } from '../../src/providers/index.js';
@@ -16,6 +16,7 @@ import { reservePendingTrade } from '../../src/services/pending-trade.js';
 import { executeTrade } from '../../src/services/trade.js';
 import { placeWorkingOrder, type PlaceWorkingOrderInput } from '../../src/services/working-order.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { SEED_SYMBOLS, seedPriceOf, seedWorld } from '../helpers/seed.js';
 

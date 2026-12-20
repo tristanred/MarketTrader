@@ -1,6 +1,6 @@
 import type { GameWithLeaderboard, LeaderboardEntry } from '@markettrader/shared';
 import { QueryClient, type QueryKey } from '@tanstack/react-query';
-import { bench, describe } from 'vitest';
+import { describe } from 'vitest';
 import { achievementKeys } from '@/api/achievements';
 import { applyGameEvent, isAnotherPlayersOrder, type GameEvent, type GameEventScope } from '@/api/game-events';
 import { gameKeys } from '@/api/games';
@@ -13,6 +13,7 @@ import {
   WS_POLICY_CLOSE_CODE,
   type CloseKind,
 } from '@/lib/wsAuth';
+import { bench } from './bench';
 import { benchOptions } from './options';
 import { cents, keep, mulberry32, requireInput } from './support';
 

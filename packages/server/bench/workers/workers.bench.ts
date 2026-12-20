@@ -1,6 +1,6 @@
 import type { DiscoverItem, MarketMoverKind, StockQuote } from '@markettrader/shared';
 import { count } from 'drizzle-orm';
-import { afterAll, beforeAll, bench, describe } from 'vitest';
+import { afterAll, beforeAll, describe } from 'vitest';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
 import { schema, type Db } from '../../src/db/index.js';
 import { EventBus } from '../../src/events/bus.js';
@@ -19,6 +19,7 @@ import { runAnalysisPruneTick } from '../../src/workers/stock-analysis-prune.js'
 import { runUsageRollupTick } from '../../src/workers/usage-rollup.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { SEED_SYMBOLS, seedWorld } from '../helpers/seed.js';
 

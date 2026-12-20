@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
-import { node, tracing } from '@opentelemetry/sdk-node';
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { attachErrorCapture } from '../../src/observability/error-capture.js';
 import type { AnalyticsClient } from '../../src/observability/posthog.js';
 
@@ -11,16 +12,17 @@ import type { AnalyticsClient } from '../../src/observability/posthog.js';
  * in Grafana rather than a synonym for "the client sent something invalid".
  */
 describe('attachErrorCapture', () => {
-  const exporter = new tracing.InMemorySpanExporter();
-  // NodeTracerProvider rather than BasicTracerProvider: `.register()` installs
-  // the AsyncLocalStorage context manager, without which `getActiveSpan()`
-  // returns nothing once execution leaves the handler and reaches onError.
-  const provider = new node.NodeTracerProvider({
-    spanProcessors: [new tracing.SimpleSpanProcessor(exporter)],
+  const exporter = new InMemorySpanExporter();
+  // Registered below together with the AsyncLocalStorage context manager,
+  // without which `getActiveSpan()` returns nothing once execution leaves the
+  // handler and reaches onError.
+  const provider = new TracerProvider({
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
   });
 
   beforeAll(() => {
-    provider.register();
+    trace.setGlobalTracerProvider(provider);
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
   });
 
   afterAll(async () => {

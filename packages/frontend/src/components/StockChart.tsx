@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AreaSeries,
+  CandlestickSeries,
   createChart,
+  createSeriesMarkers,
+  HistogramSeries,
+  LineSeries,
   LineStyle,
   type CandlestickData,
   type IChartApi,
   type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -115,9 +122,11 @@ export function StockChart({
   );
 }
 
-type MainSeries =
+/** The main series with the markers primitive attached to it; removing the series removes both. */
+type MainSeries = { markers: ISeriesMarkersPluginApi<Time> } & (
   | { kind: 'candles'; api: ISeriesApi<'Candlestick'> }
-  | { kind: 'line'; api: ISeriesApi<'Line'> | ISeriesApi<'Area'> };
+  | { kind: 'line'; api: ISeriesApi<'Line'> | ISeriesApi<'Area'> }
+);
 
 const CHART_TYPES: { key: ChartType; label: string }[] = [
   { key: 'line', label: 'Line' },
@@ -222,7 +231,7 @@ export function ChartCanvas({
     if (!chart) return;
     let main: MainSeries;
     if (chartType === 'candles') {
-      const api = chart.addCandlestickSeries({
+      const api = chart.addSeries(CandlestickSeries, {
         upColor: CHART_UP_COLOR,
         downColor: CHART_DOWN_COLOR,
         wickUpColor: CHART_UP_COLOR,
@@ -232,20 +241,20 @@ export function ChartCanvas({
       const candles = toCandles(bars);
       api.setData(candles);
       lastCandleRef.current = candles[candles.length - 1] ?? null;
-      main = { kind: 'candles', api };
+      main = { kind: 'candles', api, markers: createSeriesMarkers(api, []) };
     } else {
       const api =
         chartType === 'area'
-          ? chart.addAreaSeries({
+          ? chart.addSeries(AreaSeries, {
               lineColor: CHART_UP_COLOR,
               topColor: `${CHART_UP_COLOR}55`,
               bottomColor: `${CHART_UP_COLOR}00`,
               lineWidth: 2,
             })
-          : chart.addLineSeries({ color: CHART_UP_COLOR, lineWidth: 2 });
+          : chart.addSeries(LineSeries, { color: CHART_UP_COLOR, lineWidth: 2 });
       api.setData(toLinePoints(bars));
       lastCandleRef.current = null;
-      main = { kind: 'line', api };
+      main = { kind: 'line', api, markers: createSeriesMarkers(api, []) };
     }
     mainRef.current = main;
     pointTimesRef.current = bars.map((b) => b.time);
@@ -297,7 +306,7 @@ export function ChartCanvas({
       scaleMargins: { top: 0.1, bottom: data.length > 0 ? 0.25 : 0.1 },
     });
     if (data.length === 0) return;
-    const volume = chart.addHistogramSeries({
+    const volume = chart.addSeries(HistogramSeries, {
       priceScaleId: 'volume',
       priceFormat: { type: 'volume' },
       lastValueVisible: false,
@@ -313,7 +322,7 @@ export function ChartCanvas({
   useEffect(() => {
     const main = mainRef.current;
     if (!main) return;
-    main.api.setMarkers(
+    main.markers.setMarkers(
       overlayTrades ? tradesToMarkers(tradeHistory.data ?? [], symbol, pointTimesRef.current) : [],
     );
   }, [overlayTrades, tradeHistory.data, symbol, seriesVersion, pointsVersion]);

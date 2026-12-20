@@ -1,7 +1,7 @@
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 
-// jsdom ships none of these, and Radix's floating layers (Popover) plus the
-// note popover's pointer-capture resize grip both reach for them on mount.
+// jsdom has no ResizeObserver, and Radix's floating layers (Popover) reach
+// for it on mount.
 if (!('ResizeObserver' in globalThis)) {
   globalThis.ResizeObserver = class {
     observe() {}
@@ -9,10 +9,3 @@ if (!('ResizeObserver' in globalThis)) {
     disconnect() {}
   } as unknown as typeof ResizeObserver;
 }
-
-const elementProto = Element.prototype as unknown as Record<string, unknown>;
-elementProto['setPointerCapture'] ??= function () {};
-elementProto['releasePointerCapture'] ??= function () {};
-elementProto['hasPointerCapture'] ??= function () {
-  return false;
-};

@@ -1,6 +1,6 @@
 import { hash } from '@node-rs/argon2';
 import { and, eq, inArray, isNotNull } from 'drizzle-orm';
-import { beforeAll, bench, describe } from 'vitest';
+import { beforeAll, describe } from 'vitest';
 import { achievements as achievementDefinitions } from '../../src/achievements/definitions/index.js';
 import { AchievementEngine } from '../../src/achievements/engine.js';
 import { RuntimeConfig } from '../../src/config/runtime-config.js';
@@ -16,6 +16,7 @@ import { SystemSettingsService } from '../../src/services/system-settings.js';
 import { executeTrade } from '../../src/services/trade.js';
 import { GameClientRegistry } from '../../src/ws/registry.js';
 import { openBenchDb } from '../helpers/db.js';
+import { bench } from '../helpers/bench.js';
 import { benchOptions, sized } from '../helpers/options.js';
 import { SEED_PASSWORD, seedPriceOf, seedWorld, type World } from '../helpers/seed.js';
 

@@ -4,6 +4,7 @@ import type {
   DiscoverItem,
   MarketMoverKind,
   MarketState,
+  PriceSession,
   StockDetails,
   StockHistoryBar,
   StockHistoryRange,
@@ -61,6 +62,18 @@ const MAX_SINGLE_FETCH_CONCURRENCY = 8;
  * operator raises `PRICE_POLLER_MAX_SYMBOLS`.
  */
 const CACHE_READ_CHUNK = 200;
+
+const PRICE_SESSIONS: readonly string[] = [
+  'OVERNIGHT',
+  'PRE',
+  'REGULAR',
+  'POST',
+] satisfies PriceSession[];
+
+/** Narrows a stored `price_session` value; anything unrecognised reads as "not recorded". */
+function asPriceSession(raw: string | null): PriceSession | undefined {
+  return raw !== null && PRICE_SESSIONS.includes(raw) ? (raw as PriceSession) : undefined;
+}
 
 /** Splits `items` into consecutive runs of at most `size`. */
 function chunk<T>(items: T[], size: number): T[][] {
@@ -280,12 +293,15 @@ export class CachedProvider implements StockProvider {
     stale = false,
   ): StockQuote {
     const marketState = this.marketStateBySymbol.get(symbol);
+    const priceSession = asPriceSession(row.priceSession);
     return {
       symbol,
       price: Number(row.price),
       change: Number(row.change),
       changePercent: Number(row.changePercent),
       fetchedAt: row.fetchedAt,
+      ...(row.priceAt != null && { priceAt: row.priceAt }),
+      ...(priceSession && { priceSession }),
       ...(stale && { stale: true }),
       ...(marketState && { marketState }),
       ...(row.volume != null && { volume: Number(row.volume) }),
@@ -422,7 +438,10 @@ export class CachedProvider implements StockProvider {
    * app share it. Shared by {@link getQuote} and search-result enrichment.
    */
   private async cacheQuote(quote: StockQuote): Promise<void> {
+    // A fetch that reports no state must also clear the old one: cache hits
+    // re-attach this value, and the market status reads it off SPY as current.
     if (quote.marketState) this.marketStateBySymbol.set(quote.symbol, quote.marketState);
+    else this.marketStateBySymbol.delete(quote.symbol);
     await this.db
       .insert(schema.stockPriceCache)
       .values({
@@ -434,6 +453,8 @@ export class CachedProvider implements StockProvider {
         open: quote.open ?? null,
         high: quote.high ?? null,
         low: quote.low ?? null,
+        priceAt: quote.priceAt ?? null,
+        priceSession: quote.priceSession ?? null,
         fetchedAt: quote.fetchedAt,
       })
       .onConflictDoUpdate({
@@ -446,6 +467,10 @@ export class CachedProvider implements StockProvider {
           open: quote.open ?? null,
           high: quote.high ?? null,
           low: quote.low ?? null,
+          // Always written, null included: the row must never pair a new price
+          // with the print time of the one it replaced.
+          priceAt: quote.priceAt ?? null,
+          priceSession: quote.priceSession ?? null,
           fetchedAt: quote.fetchedAt,
         },
       });

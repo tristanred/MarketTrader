@@ -10,6 +10,12 @@ test.describe('world and serverConfig fixtures', () => {
     expect((await res.json()).price).toBe(191.25);
   });
 
+  test('world.setPrice can say which session printed the price', async ({ apiClient, playerUser, world }) => {
+    await world.setPrice('AAPL', 191.25, 'POST');
+    const res = await apiClient.get('/stocks/AAPL', { headers: bearer(playerUser) });
+    expect(await res.json()).toMatchObject({ price: 191.25, priceSession: 'POST' });
+  });
+
   test('the price is back to its default in the next test', async ({ apiClient, playerUser }) => {
     const res = await apiClient.get('/stocks/AAPL', { headers: bearer(playerUser) });
     expect((await res.json()).price).toBe(priceOf('AAPL'));

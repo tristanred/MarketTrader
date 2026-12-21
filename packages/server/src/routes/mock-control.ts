@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { MarketState } from '@markettrader/shared';
+import type { MarketState, PriceSession } from '@markettrader/shared';
 import { MockProvider } from '../providers/mock.js';
 import type { StockProvider } from '../providers/index.js';
 import { MockMarketStatus, type MarketStatusProvider } from '../providers/market-status/index.js';
@@ -35,6 +35,7 @@ export function findMockBackends(
 }
 
 const MARKET_STATES = [
+  'OVERNIGHT',
   'PRE',
   'REGULAR',
   'POST',
@@ -57,9 +58,13 @@ const LLM_ERROR_CODES = [
   'ABORTED',
 ] as const satisfies readonly LlmErrorCode[];
 
+const PRICE_SESSIONS = ['OVERNIGHT', 'PRE', 'REGULAR', 'POST'] as const satisfies readonly PriceSession[];
+
 const priceBody = z.object({
   symbol: z.string().trim().min(1).max(16),
   price: z.number().positive().finite(),
+  /** The session the price was printed in; omitted, it reads as just printed. */
+  printedIn: z.enum(PRICE_SESSIONS).optional(),
 });
 
 const marketStateBody = z.object({ state: z.enum(MARKET_STATES) });
@@ -94,7 +99,7 @@ function toScriptedStep(step: z.infer<typeof llmStep>): ScriptedStep {
  * exist only for the mocks in `mocks` — `validateProductionEnv` refuses every
  * `mock` provider, so a production process never has one — and are admin-only.
  *
- *   POST /__e2e/prices        — make a symbol quote at a price
+ *   POST /__e2e/prices        — make a symbol quote at a price, optionally printed in a named session
  *   POST /__e2e/market-state  — set the trading session
  *   POST /__e2e/llm           — queue the outcomes of the next LLM calls
  *   POST /__e2e/reset         — restore every mock to its starting state
@@ -113,7 +118,7 @@ export function mockControlRoutes(mocks: MockBackends) {
         '/__e2e/prices',
         { onRequest: rawApp.requireAdmin, schema: { hide: true, body: priceBody } },
         async (request, reply) => {
-          prices.setPrice(request.body.symbol, request.body.price);
+          prices.setPrice(request.body.symbol, request.body.price, request.body.printedIn);
           return reply.status(204).send();
         },
       );

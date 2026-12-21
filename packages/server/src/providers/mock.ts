@@ -1,6 +1,7 @@
 import type {
   DiscoverItem,
   MarketMoverKind,
+  PriceSession,
   StockDetails,
   StockHistoryBar,
   StockHistoryRange,
@@ -75,31 +76,46 @@ export class MockProvider implements StockProvider {
   private readonly initialPrices: ReadonlyMap<string, number>;
   // A Map, not an object: `setPrice` takes its key from a request.
   private prices: Map<string, number>;
+  private prints = new Map<string, { session: PriceSession; at: string }>();
 
   constructor(overrides: Record<string, number> = {}) {
     this.initialPrices = new Map(Object.entries({ ...MOCK_PRICE_MAP, ...overrides }));
     this.prices = new Map(this.initialPrices);
   }
 
-  /** Makes every later quote for `symbol` report `price`. */
-  setPrice(symbol: string, price: number): void {
-    this.prices.set(symbol.toUpperCase(), price);
+  /**
+   * Makes every later quote for `symbol` report `price`. With `printedIn`, the
+   * quote says the price was printed in that session, at the time of this call;
+   * without it the price reads as just printed, in no named session.
+   */
+  setPrice(symbol: string, price: number, printedIn?: PriceSession): void {
+    const sym = symbol.toUpperCase();
+    this.prices.set(sym, price);
+    if (printedIn) this.prints.set(sym, { session: printedIn, at: new Date().toISOString() });
+    else this.prints.delete(sym);
   }
 
   /** Restores the prices this provider was constructed with. */
   resetPrices(): void {
     this.prices = new Map(this.initialPrices);
+    this.prints.clear();
   }
 
   async getQuote(symbol: string): Promise<StockQuote> {
     const sym = symbol.toUpperCase();
     const price = this.prices.get(sym) ?? 100;
+    const fetchedAt = new Date().toISOString();
+    const print = this.prints.get(sym);
     return {
       symbol: sym,
       price,
       change: 0,
       changePercent: 0,
-      fetchedAt: new Date().toISOString(),
+      fetchedAt,
+      // Unless a test says otherwise a mock price is "just printed", so offline
+      // dev and e2e can fill in whichever session is open.
+      priceAt: print?.at ?? fetchedAt,
+      ...(print && { priceSession: print.session }),
       marketState: 'REGULAR',
     };
   }
@@ -170,11 +186,13 @@ export class MockProvider implements StockProvider {
   async getDetails(symbol: string): Promise<StockDetails> {
     const sym = symbol.toUpperCase();
     const price = this.prices.get(sym) ?? 100;
+    const print = this.prints.get(sym);
     return {
       symbol: sym,
       price,
       change: 0,
       changePercent: 0,
+      ...(print && { priceAt: print.at, priceSession: print.session }),
       previousClose: price,
       dayVolume: 1_000_000,
       avgVolume: 1_000_000,

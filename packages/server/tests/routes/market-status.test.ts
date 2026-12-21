@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { createTestApp } from '../helpers/app.js';
+import { createTestAppWithDb } from '../helpers/app.js';
 import { MockMarketStatusProvider } from '../helpers/mock-market-status.js';
+import type { RuntimeConfig } from '../../src/config/runtime-config.js';
 
 describe('GET /market/status', () => {
   let app: FastifyInstance;
+  let config: RuntimeConfig;
   let marketStatus: MockMarketStatusProvider;
 
   beforeEach(async () => {
     marketStatus = new MockMarketStatusProvider();
-    app = await createTestApp(undefined, marketStatus);
+    ({ app, config } = await createTestAppWithDb(undefined, marketStatus));
   });
 
   afterEach(async () => {
@@ -26,6 +28,24 @@ describe('GET /market/status', () => {
       asOf: '2026-05-12T14:00:00Z',
       source: 'static',
     });
+  });
+
+  it('says whether the session counts as open under the live policy', async () => {
+    const tradingOpen = async () =>
+      (await app.inject({ method: 'GET', url: '/market/status' })).json<{ tradingOpen: boolean }>()
+        .tradingOpen;
+
+    marketStatus.setResult({ state: 'REGULAR' });
+    expect(await tradingOpen()).toBe(true);
+
+    marketStatus.setResult({ state: 'OVERNIGHT' });
+    expect(await tradingOpen()).toBe(false);
+
+    config.set('MARKET_HOURS_INCLUDE_EXTENDED', true);
+    expect(await tradingOpen()).toBe(false);
+
+    config.set('MARKET_HOURS_INCLUDE_OVERNIGHT', true);
+    expect(await tradingOpen()).toBe(true);
   });
 
   it('returns 429 with Retry-After on RATE_LIMITED', async () => {

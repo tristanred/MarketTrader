@@ -93,6 +93,12 @@ export interface PendingTrade {
 }
 
 /**
+ * What a queued market order is waiting for: the market to open, or — in a
+ * session that is open — the first price its stock prints there.
+ */
+export type PendingWait = 'market_open' | 'session_price';
+
+/**
  * A resting limit/stop/stop_limit/bracket order awaiting a price trigger.
  * Returned by the trade endpoint with HTTP 202 when an advanced order is
  * placed, and by `GET /games/:id/trades?status=working`.

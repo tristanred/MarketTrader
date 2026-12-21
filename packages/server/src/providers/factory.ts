@@ -1,18 +1,19 @@
 import { env } from '../env.js';
 import type { ConfigReader } from '../config/runtime-config.js';
 import type { StockProvider } from './interface.js';
-import { YahooProvider } from './yahoo.js';
+import { YahooProvider, type YahooProviderLogger } from './yahoo.js';
 import { AlpacaProvider } from './alpaca.js';
 import { MockProvider } from './mock.js';
 
 /**
  * Instantiates the correct {@link StockProvider} based on the `STOCK_PROVIDER`
  * environment variable. Wrapped by {@link CachedProvider} in `app.ts`.
- * `config` feeds the providers' live tunables (rate-limit backoff).
+ * `config` feeds the providers' live tunables (rate-limit backoff); `logger`
+ * receives the Yahoo provider's schema-drift warnings.
  *
  * @throws {Error} if `STOCK_PROVIDER=alpaca` and the Alpaca key pair is missing.
  */
-export function createProvider(config: ConfigReader): StockProvider {
+export function createProvider(config: ConfigReader, logger?: YahooProviderLogger): StockProvider {
   switch (env.STOCK_PROVIDER) {
     case 'mock': {
       const overrides = parseMockPrices(process.env.MOCK_PRICES);
@@ -27,7 +28,7 @@ export function createProvider(config: ConfigReader): StockProvider {
       return new AlpacaProvider(env.ALPACA_API_KEY_ID, env.ALPACA_API_SECRET_KEY);
     }
     default:
-      return new YahooProvider(config);
+      return new YahooProvider(config, logger);
   }
 }
 

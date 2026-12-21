@@ -125,7 +125,10 @@ export type OrderInput = {
 };
 
 /** Trading sessions the mock market clock accepts. */
-export type MarketSession = 'PRE' | 'REGULAR' | 'POST' | 'CLOSED';
+export type MarketSession = 'OVERNIGHT' | 'PRE' | 'REGULAR' | 'POST' | 'CLOSED';
+
+/** A session a mock price can be said to have been printed in. */
+export type PrintSession = Exclude<MarketSession, 'CLOSED'>;
 
 /** One scripted outcome of the next stock-analysis LLM call. */
 export type AnalysisStep = {
@@ -142,8 +145,14 @@ export type AnalysisStep = {
  * Everything set through it is undone when the test ends.
  */
 export type World = {
-  /** Every later quote for `symbol` reports `price`; live pages learn it on the next 5 s poll. */
-  setPrice: (symbol: string, price: number) => Promise<void>;
+  /**
+   * Every later quote for `symbol` reports `price`; live pages learn it on the next 5 s poll.
+   * With `printedIn` the quote says which session printed the price, as of this
+   * call — outside the regular session an order fills only at a price from the
+   * session that is open. Without it the price reads as just printed.
+   */
+  setPrice: (symbol: string, price: number, printedIn?: PrintSession) => Promise<void>;
+  /** Starts `state` now: a price printed before this call is not a price of the new session. */
   setMarketState: (state: MarketSession) => Promise<void>;
   queueAnalysis: (...steps: AnalysisStep[]) => Promise<void>;
 };
@@ -498,7 +507,7 @@ export const testFixtures = base.extend<Fixtures, WorkerFixtures>({
       expect(res.status(), `/__e2e/${path} failed: ${await res.text()}`).toBe(204);
     };
     await use({
-      setPrice: (symbol, price) => control('prices', { symbol, price }),
+      setPrice: (symbol, price, printedIn) => control('prices', { symbol, price, ...(printedIn && { printedIn }) }),
       setMarketState: (state) => control('market-state', { state }),
       queueAnalysis: (...steps) => control('llm', { steps }),
     });
